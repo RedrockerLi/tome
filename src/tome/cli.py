@@ -1,0 +1,401 @@
+"""Unified CLI entrypoint (`tome`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from tome.agent import TomeSolver
+from tome.benchmark import run_benchmark
+from tome.config import (
+    get_yaml_value,
+    init_kb,
+    load_global_config,
+    load_kb_profile,
+    parse_typed_value,
+    resolve_llm_profile,
+    set_yaml_value,
+)
+from tome.embeddings import create_embedding_backend, download_embedding_model
+from tome.kb import HybridRetriever, KnowledgeStore, build_kb
+from tome.llm import OpenAICompatClient
+
+
+def _split_csv(raw: str | None) -> list[str] | None:
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    return parts or None
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    gcfg = load_global_config()
+    gcfg.kb_root.mkdir(parents=True, exist_ok=True)
+    gcfg.runs_dir.mkdir(parents=True, exist_ok=True)
+    (gcfg.root / "models" / "embeddings").mkdir(parents=True, exist_ok=True)
+
+    env_path = gcfg.root / ".env"
+    env_example = gcfg.root / ".env.example"
+    if not env_path.exists() and env_example.is_file():
+        shutil.copy2(env_example, env_path)
+        print(f"[init] Created {env_path} from .env.example (fill in your API keys).")
+    elif env_path.exists():
+        print(f"[init] Existing .env preserved: {env_path}")
+
+    backend = str(gcfg.embedding.get("backend") or "llama_cpp").strip()
+    print(f"[init] Embedding backend: {backend}")
+    if backend == "llama_cpp":
+        lcfg = gcfg.embedding.get("llama_cpp") or {}
+        server_bin = str(lcfg.get("server_bin") or "llama-server")
+        bin_path = Path(server_bin)
+        resolved = str(bin_path.resolve()) if bin_path.is_file() else (shutil.which(server_bin) or "")
+        if resolved:
+            print(f"[init] llama-server found: {resolved}")
+        else:
+            print(f"[init] WARNING: llama-server not found ({server_bin!r}). Install llama.cpp or switch embedding.backend to openai_api.")
+        if not args.skip_model:
+            dest = download_embedding_model(
+                gcfg,
+                mirror_override=args.mirror,
+                verify_sha256=not args.no_sha256,
+                force=bool(args.force),
+            )
+            print(f"[init] Embedding model ready: {dest}")
+        else:
+            print("[init] Skipped embedding model download (--skip-model).")
+    print("[init] Workspace initialization complete.")
+    return 0
+
+
+def _cmd_kb_init(args: argparse.Namespace) -> int:
+    gcfg = load_global_config()
+    profile = init_kb(args.name, domain=args.domain, global_cfg=gcfg)
+    print(f"Initialized KB '{profile.name}' at {profile.kb_dir}")
+    print(f"Edit {profile.profile_path} and place documents under {profile.sources_dir}")
+    return 0
+
+
+def _cmd_build(args: argparse.Namespace) -> int:
+    gcfg = load_global_config()
+    build_kb(
+        args.kb,
+        gcfg,
+        full=bool(args.full),
+        backend_override=args.embedding_backend,
+    )
+    return 0
+
+
+def _cmd_search(args: argparse.Namespace) -> int:
+    gcfg = load_global_config()
+    profile = load_kb_profile(args.kb, global_cfg=gcfg)
+    store = KnowledgeStore(profile.index_dir)
+    backend = None
+    try:
+        if not args.lexical_only:
+            backend = create_embedding_backend(gcfg, backend_override=args.embedding_backend)
+        retriever = HybridRetriever(profile, store, backend)
+        hits = retriever.retrieve(
+            args.query,
+            top_k=args.top_k,
+            collection=args.collection,
+        )
+        if args.json:
+            payload = [
+                {
+                    **h.to_source_dict(),
+                    "body": h.chunk.body,
+                    "neighbors": [n.chunk_id for n in h.neighbors],
+                }
+                for h in hits
+            ]
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        if not hits:
+            print("(no results)")
+            return 0
+        for idx, h in enumerate(hits, 1):
+            print(
+                f"[{idx}] ({h.via}, score={h.score:.4f}) "
+                f"[{h.chunk.collection}] {h.chunk.title}  ({h.chunk.source})"
+            )
+            preview = " ".join(h.chunk.body.split())[:220]
+            print(f"    {preview}")
+            if h.neighbors:
+                nb_names = ", ".join(n.title or str(n.seq) for n in h.neighbors)
+                print(f"    neighbors: {nb_names}")
+        return 0
+    finally:
+        if backend is not None:
+            backend.close()
+        store.close()
+
+
+def _cmd_solve(args: argparse.Namespace) -> int:
+    if args.file:
+        q_text = Path(args.file).read_text(encoding="utf-8")
+    elif args.question:
+        q_text = args.question
+    else:
+        print("Error: provide a question string or --file <path>.", file=sys.stderr)
+        return 2
+
+    gcfg = load_global_config()
+    profile = load_kb_profile(args.kb, global_cfg=gcfg)
+    llm_prof = resolve_llm_profile(gcfg, args.llm)
+    store = KnowledgeStore(profile.index_dir)
+    backend = create_embedding_backend(gcfg, backend_override=args.embedding_backend)
+    client = OpenAICompatClient(llm_prof)
+    try:
+        retriever = HybridRetriever(profile, store, backend)
+        solver = TomeSolver(profile, retriever, client)
+
+        def _on_event(ev: dict[str, Any]) -> None:
+            kind = ev.get("event")
+            if args.stream and kind == "delta" and ev.get("type") == "content":
+                print(ev.get("text", ""), end="", flush=True)
+            elif kind == "tool_call":
+                print(
+                    f"\n[tool r{ev['round']}] {ev['name']}({ev['arguments']}) -> ok={ev['ok']}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        res = solver.solve(
+            q_text,
+            stream=bool(args.stream),
+            on_event=_on_event,
+        )
+        if args.stream:
+            print()
+        else:
+            print(res.answer)
+
+        print(
+            f"\n--- status={res.status} | pick={res.pick or '-'} | "
+            f"tool_rounds={res.tool_rounds} | tool_calls={len(res.tool_calls)} | "
+            f"tokens={res.usage.total_tokens} | elapsed={res.elapsed_sec}s ---",
+            file=sys.stderr,
+        )
+        if res.warning:
+            print(f"warning: {res.warning}", file=sys.stderr)
+        srcs = res.all_sources()
+        if srcs:
+            print("sources:", file=sys.stderr)
+            for s in srcs:
+                print(f"  - [{s['collection']}] {s['title']} ({s['source']})", file=sys.stderr)
+        return 0
+    finally:
+        client.close()
+        backend.close()
+        store.close()
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    gcfg = load_global_config()
+    profile = load_kb_profile(args.kb, global_cfg=gcfg)
+    llm_prof = resolve_llm_profile(gcfg, args.llm)
+    dataset = Path(args.dataset)
+    if not dataset.is_absolute():
+        dataset = (Path.cwd() / dataset).resolve()
+
+    store = KnowledgeStore(profile.index_dir)
+    if args.dry_run:
+        try:
+            run_benchmark(
+                kb_profile=profile,
+                dataset_path=dataset,
+                runs_dir=gcfg.runs_dir,
+                llm_profile=llm_prof,
+                embedding_model=str(store.manifest.get("embedding_model") or ""),
+                collections=store.list_collections(),
+                suites=_split_csv(args.suites),
+                tags=_split_csv(args.tags),
+                limit=args.limit,
+                concurrency=args.concurrency,
+                max_retries=args.max_retries,
+                dry_run=True,
+            )
+            return 0
+        finally:
+            store.close()
+
+    backend = create_embedding_backend(gcfg, backend_override=args.embedding_backend)
+    client = OpenAICompatClient(llm_prof)
+    try:
+        retriever = HybridRetriever(profile, store, backend)
+        solver = TomeSolver(profile, retriever, client)
+        run_benchmark(
+            kb_profile=profile,
+            dataset_path=dataset,
+            runs_dir=gcfg.runs_dir,
+            solver=solver,
+            llm_profile=llm_prof,
+            embedding_model=str(store.manifest.get("embedding_model") or ""),
+            collections=store.list_collections(),
+            suites=_split_csv(args.suites),
+            tags=_split_csv(args.tags),
+            limit=args.limit,
+            concurrency=args.concurrency,
+            max_retries=args.max_retries,
+            resume_dir=Path(args.resume) if args.resume else None,
+            dry_run=False,
+        )
+        return 0
+    finally:
+        client.close()
+        backend.close()
+        store.close()
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    gcfg = load_global_config()
+    action = args.config_action
+
+    if action == "show":
+        target_path = (
+            load_kb_profile(args.kb, global_cfg=gcfg).profile_path
+            if args.kb
+            else gcfg.config_path
+        )
+        val = get_yaml_value(target_path, args.key)
+        if isinstance(val, (dict, list)):
+            print(yaml.safe_dump(val, allow_unicode=True, sort_keys=False).rstrip())
+        else:
+            print(val)
+        return 0
+
+    if action == "set":
+        target_path = (
+            load_kb_profile(args.kb, global_cfg=gcfg).profile_path
+            if args.kb
+            else gcfg.config_path
+        )
+        parsed_val = parse_typed_value(args.value)
+        set_yaml_value(target_path, args.key, parsed_val)
+        print(f"Updated {target_path}: {args.key} = {parsed_val!r}")
+        return 0
+
+    if action == "toggle-tool":
+        profile = load_kb_profile(args.kb, global_cfg=gcfg)
+        state = args.state.strip().lower()
+        if state not in ("on", "off", "true", "false"):
+            print("Error: state must be on|off|true|false", file=sys.stderr)
+            return 2
+        enabled = state in ("on", "true")
+        set_yaml_value(profile.profile_path, f"tools.{args.tool_name}.enabled", enabled)
+        print(f"Set tool '{args.tool_name}' enabled={enabled} in {profile.profile_path}")
+        return 0
+
+    if action == "use-llm":
+        if args.profile_name not in gcfg.llm_profiles:
+            avail = ", ".join(sorted(gcfg.llm_profiles)) or "(none)"
+            print(f"Error: unknown LLM profile '{args.profile_name}'. Available: {avail}", file=sys.stderr)
+            return 2
+        set_yaml_value(gcfg.config_path, "default_llm", args.profile_name)
+        print(f"Set default_llm = {args.profile_name!r} in {gcfg.config_path}")
+        return 0
+
+    print(f"Unknown config action: {action}", file=sys.stderr)
+    return 2
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tome",
+        description="Domain-agnostic LLM + RAG problem-solving harness.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_sys_init = sub.add_parser("init", help="Initialize workspace directories, .env, and download local embedding model.")
+    p_sys_init.add_argument("--skip-model", action="store_true", help="Skip downloading the local GGUF embedding model.")
+    p_sys_init.add_argument("--mirror", default=None, help="Override primary download mirror URL.")
+    p_sys_init.add_argument("--no-sha256", action="store_true", help="Skip SHA256 checksum verification.")
+    p_sys_init.add_argument("--force", action="store_true", help="Force re-download even if a valid file exists.")
+    p_sys_init.set_defaults(func=_cmd_init)
+
+    p_init = sub.add_parser("kb-init", help="Initialize a new exam knowledge base directory.")
+    p_init.add_argument("name", help="Knowledge base identifier (e.g. os_exam).")
+    p_init.add_argument("--domain", default="", help="Subject/domain description.")
+    p_init.set_defaults(func=_cmd_kb_init)
+
+    p_build = sub.add_parser("build", help="Build or incrementally update a KB index.")
+    p_build.add_argument("--kb", required=True, help="Knowledge base name.")
+    p_build.add_argument("--full", action="store_true", help="Force full from-scratch rebuild.")
+    p_build.add_argument("--embedding-backend", choices=["llama_cpp", "openai_api"], default=None)
+    p_build.set_defaults(func=_cmd_build)
+
+    p_search = sub.add_parser("search", help="Run hybrid search against a built KB.")
+    p_search.add_argument("--kb", required=True)
+    p_search.add_argument("query")
+    p_search.add_argument("--top-k", type=int, default=5)
+    p_search.add_argument("--collection", default="all")
+    p_search.add_argument("--lexical-only", action="store_true")
+    p_search.add_argument("--embedding-backend", choices=["llama_cpp", "openai_api"], default=None)
+    p_search.add_argument("--json", action="store_true")
+    p_search.set_defaults(func=_cmd_search)
+
+    p_solve = sub.add_parser("solve", help="Solve a single question using RAG + Tool Calling.")
+    p_solve.add_argument("--kb", required=True)
+    p_solve.add_argument("question", nargs="?", default="")
+    p_solve.add_argument("--file", default="", help="Read question text from a file.")
+    p_solve.add_argument("--llm", default=None, help="LLM profile name from config.yaml.")
+    p_solve.add_argument("--embedding-backend", choices=["llama_cpp", "openai_api"], default=None)
+    p_solve.add_argument("--stream", action="store_true")
+    p_solve.set_defaults(func=_cmd_solve)
+
+    p_bench = sub.add_parser("bench", help="Run concurrent batch benchmark evaluation.")
+    p_bench.add_argument("--kb", required=True)
+    p_bench.add_argument("--dataset", required=True, help="Path to generic JSONL benchmark dataset.")
+    p_bench.add_argument("--llm", default=None)
+    p_bench.add_argument("--embedding-backend", choices=["llama_cpp", "openai_api"], default=None)
+    p_bench.add_argument("--suites", default=None, help="Comma-separated suite filter.")
+    p_bench.add_argument("--tags", default=None, help="Comma-separated tag filter.")
+    p_bench.add_argument("--limit", type=int, default=None)
+    p_bench.add_argument("--concurrency", type=int, default=4)
+    p_bench.add_argument("--max-retries", type=int, default=2)
+    p_bench.add_argument("--resume", default=None, help="Resume an existing run directory.")
+    p_bench.add_argument("--dry-run", action="store_true")
+    p_bench.set_defaults(func=_cmd_bench)
+
+    p_cfg = sub.add_parser("config", help="Inspect or modify YAML configuration.")
+    cfg_sub = p_cfg.add_subparsers(dest="config_action", required=True)
+
+    p_show = cfg_sub.add_parser("show", help="Show global or KB config.")
+    p_show.add_argument("--kb", default=None)
+    p_show.add_argument("--key", default=None)
+    p_show.set_defaults(func=_cmd_config)
+
+    p_set = cfg_sub.add_parser("set", help="Set a dotted YAML config key.")
+    p_set.add_argument("key")
+    p_set.add_argument("value")
+    p_set.add_argument("--kb", default=None)
+    p_set.set_defaults(func=_cmd_config)
+
+    p_tog = cfg_sub.add_parser("toggle-tool", help="Enable or disable a tool in KB profile.")
+    p_tog.add_argument("tool_name")
+    p_tog.add_argument("state", choices=["on", "off", "true", "false"])
+    p_tog.add_argument("--kb", required=True)
+    p_tog.set_defaults(func=_cmd_config)
+
+    p_use = cfg_sub.add_parser("use-llm", help="Switch default_llm in global config.yaml.")
+    p_use.add_argument("profile_name")
+    p_use.set_defaults(func=_cmd_config)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

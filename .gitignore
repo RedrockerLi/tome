@@ -1,0 +1,30 @@
+# Python & Build Artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+
+# Testing & Cache
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Secrets & Local Env
+.env
+.env.*
+!.env.example
+
+# Project Data, Models & Run Outputs
+/kb/
+/models/
+/runs/
+
+# Local Reference
+/ref/
+
+# Editor & OS
+.DS_Store
+.vscode/
+.idea/

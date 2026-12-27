@@ -1,0 +1,151 @@
+"""End-to-end tests for TomeSolver: direct answer, multi-tool loop, and max_tool_rounds wrap-up."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from tome.agent.solver import TomeSolver
+from tome.config import init_kb, load_global_config, load_kb_profile, set_yaml_value
+from tome.kb.builder import build_kb
+from tome.kb.retriever import HybridRetriever
+from tome.kb.store import KnowledgeStore
+from tome.models import ChatResponse, ChatUsage, ToolCall
+from tests.test_kb_build_and_retrieve import HashEmbeddingBackend
+
+
+class FakeLLM:
+    def __init__(self, responses: list[ChatResponse]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    def chat_completions(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] = "auto",
+        stream: bool = False,
+        on_delta=None,
+    ) -> ChatResponse:
+        self.calls.append({"messages": list(messages), "tools": tools})
+        return self._responses.pop(0)
+
+
+def _setup_kb(tmp_path: Path, *, calc_enabled: bool = True, max_rounds: int = 4):
+    (tmp_path / "config.yaml").write_text(
+        "default_llm: fake\n"
+        "llm_profiles:\n"
+        "  fake:\n"
+        "    base_url: https://example.com/v1\n"
+        "    model: fake\n"
+        "runtime:\n"
+        "  kb_root: kb\n"
+        "  runs_dir: runs\n",
+        encoding="utf-8",
+    )
+    gcfg = load_global_config(root=tmp_path)
+    profile = init_kb("math_exam", domain="Discrete Math", global_cfg=gcfg)
+    set_yaml_value(profile.profile_path, "tools.calculator.enabled", calc_enabled)
+    set_yaml_value(profile.profile_path, "agent.max_tool_rounds", max_rounds)
+    cards = profile.sources_dir / "formulas"
+    cards.mkdir(parents=True)
+    (cards / "combo.md").write_text(
+        "## choose | Binomial Coefficient\n\nC(n, k) = n! / (k! * (n-k)!)\n",
+        encoding="utf-8",
+    )
+    emb = HashEmbeddingBackend()
+    build_kb("math_exam", gcfg, full=True, embedding_backend=emb)
+    reloaded = load_kb_profile("math_exam", global_cfg=gcfg)
+    store = KnowledgeStore(reloaded.index_dir)
+    retriever = HybridRetriever(reloaded, store, emb)
+    return reloaded, store, retriever
+
+
+def test_solver_direct_answer(tmp_path: Path) -> None:
+    profile, store, retriever = _setup_kb(tmp_path, calc_enabled=False)
+    try:
+        llm = FakeLLM(
+            [
+                ChatResponse(
+                    content="A 正确，B 错误。\n最终答案 A",
+                    usage=ChatUsage(10, 5, 15),
+                )
+            ]
+        )
+        solver = TomeSolver(profile, retriever, llm)  # type: ignore[arg-type]
+        res = solver.solve("Which formula is C(n,k)?\nA. n!/(k!(n-k)!)\nB. n^k")
+        assert res.status == "done"
+        assert res.pick == "A"
+        assert res.tool_rounds == 0
+        assert res.usage.total_tokens == 15
+        # Calculator must not be exposed when disabled.
+        tool_names = [t["function"]["name"] for t in (llm.calls[0]["tools"] or [])]
+        assert "search_knowledge" in tool_names
+        assert "calculate" not in tool_names
+    finally:
+        store.close()
+
+
+def test_solver_search_and_calculator_tools(tmp_path: Path) -> None:
+    profile, store, retriever = _setup_kb(tmp_path, calc_enabled=True)
+    try:
+        llm = FakeLLM(
+            [
+                ChatResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="t1",
+                            name="search_knowledge",
+                            arguments_json=json.dumps({"query": "binomial", "collection": "formulas"}),
+                        ),
+                        ToolCall(
+                            id="t2",
+                            name="calculate",
+                            arguments_json=json.dumps({"expression": "comb(5, 2)"}),
+                        ),
+                    ],
+                    usage=ChatUsage(20, 10, 30),
+                ),
+                ChatResponse(
+                    content="A 错误，B 正确（C(5,2)=10）。\n最终答案 B",
+                    usage=ChatUsage(30, 12, 42),
+                ),
+            ]
+        )
+        solver = TomeSolver(profile, retriever, llm)  # type: ignore[arg-type]
+        res = solver.solve("Compute C(5,2).\nA. 8\nB. 10")
+        assert res.pick == "B"
+        assert res.tool_rounds == 1
+        assert len(res.tool_calls) == 2
+        assert res.tool_calls[1].ok is True
+        assert "10" in res.tool_calls[1].result_preview
+        assert res.usage.total_tokens == 72
+        assert res.tool_sources
+    finally:
+        store.close()
+
+
+def test_solver_max_tool_rounds_wrapup(tmp_path: Path) -> None:
+    profile, store, retriever = _setup_kb(tmp_path, calc_enabled=True, max_rounds=2)
+    try:
+        loop_call = ChatResponse(
+            tool_calls=[ToolCall(id="x", name="calculate", arguments_json='{"expression":"1+1"}')],
+            usage=ChatUsage(5, 2, 7),
+        )
+        llm = FakeLLM(
+            [
+                loop_call,
+                loop_call,
+                ChatResponse(content="A 正确，B 错误。\n最终答案 A", usage=ChatUsage(8, 4, 12)),
+            ]
+        )
+        solver = TomeSolver(profile, retriever, llm)  # type: ignore[arg-type]
+        res = solver.solve("1+1=?\nA. 2\nB. 3")
+        assert res.pick == "A"
+        assert res.tool_rounds == 2
+        # Final forced wrap-up call must pass tools=None.
+        assert llm.calls[-1]["tools"] is None
+    finally:
+        store.close()

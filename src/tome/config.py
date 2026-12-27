@@ -1,0 +1,371 @@
+"""Configuration loading, KB initialization, and atomic YAML read/write helpers."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+from dotenv import load_dotenv
+
+DEFAULT_CONFIG_PATH = "config.yaml"
+DEFAULT_KB_ROOT = "kb"
+DEFAULT_RUNS_DIR = "runs"
+
+_KB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+DEFAULT_RETRIEVAL: dict[str, Any] = {
+    "prefetch_enabled": True,
+    "per_option_prefetch": True,
+    "prefetch_top_k": 8,
+    "prefetch_char_budget": 6000,
+    "per_snippet_chars": 1000,
+    "rrf_k": 40,
+    "dense_weight": 1.15,
+    "lexical_weight": 1.0,
+}
+
+DEFAULT_TOOLS: dict[str, Any] = {
+    "search_knowledge": {
+        "enabled": True,
+        "default_top_k": 5,
+        "max_top_k": 12,
+    },
+    "calculator": {
+        "enabled": False,
+    },
+}
+
+DEFAULT_AGENT: dict[str, Any] = {
+    "max_tool_rounds": 4,
+    "choice_system_prompt": "",
+    "open_system_prompt": "",
+}
+
+
+@dataclass
+class LLMProfileConfig:
+    name: str
+    base_url: str
+    model: str
+    api_key_env: str = "OPENAI_API_KEY"
+    api_key: str = field(default="", repr=False)
+    timeout_sec: float = 120.0
+    temperature: float = 0.0
+    max_tokens: int = 4096
+    extra_body: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class GlobalConfig:
+    root: Path
+    config_path: Path
+    default_llm: str
+    llm_profiles: dict[str, dict[str, Any]]
+    embedding: dict[str, Any]
+    kb_root: Path
+    runs_dir: Path
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class CollectionConfig:
+    name: str
+    chunker: str | None = None
+    chunk_size: int = 900
+    overlap: int = 120
+    heading_level: int = 2
+    max_section_chars: int = 3000
+    neighbor_window: int = 0
+    weight: float = 1.0
+    description: str = ""
+
+
+@dataclass
+class KBProfile:
+    name: str
+    domain: str
+    kb_dir: Path
+    profile_path: Path
+    query_instruction: str = ""
+    collections: dict[str, CollectionConfig] = field(default_factory=dict)
+    retrieval: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_RETRIEVAL))
+    tools: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_TOOLS))
+    agent: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_AGENT))
+    synonyms: list[list[str]] = field(default_factory=list)
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def sources_dir(self) -> Path:
+        return self.kb_dir / "sources"
+
+    @property
+    def index_dir(self) -> Path:
+        return self.kb_dir / "index"
+
+    @property
+    def benchmarks_dir(self) -> Path:
+        return self.kb_dir / "benchmarks"
+
+    def collection_config(self, name: str) -> CollectionConfig:
+        if name in self.collections:
+            return self.collections[name]
+        return CollectionConfig(name=name)
+
+    def tool_enabled(self, tool_name: str) -> bool:
+        cfg = self.tools.get(tool_name)
+        if not isinstance(cfg, dict):
+            return False
+        return bool(cfg.get("enabled", False))
+
+
+def find_project_root(start: Path | None = None) -> Path:
+    base = (start or Path.cwd()).resolve()
+    for candidate in (base, *base.parents):
+        if (candidate / "pyproject.toml").is_file() or (candidate / DEFAULT_CONFIG_PATH).is_file():
+            return candidate
+    return base
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _read_yaml(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected YAML mapping in {path}, got {type(data).__name__}")
+    return data
+
+
+def _write_yaml_atomic(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def parse_typed_value(raw: str) -> Any:
+    """Parse CLI string into bool, null, int, float, JSON container, or string."""
+    s = raw.strip()
+    low = s.lower()
+    if low in ("true", "on", "yes"):
+        return True
+    if low in ("false", "off", "no"):
+        return False
+    if low in ("null", "none"):
+        return None
+    if re.fullmatch(r"[+-]?\d+", s):
+        return int(s)
+    if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", s):
+        return float(s)
+    if (s.startswith("[") and s.endswith("]")) or (s.startswith("{") and s.endswith("}")):
+        try:
+            return json.loads(s)
+        except json.JSONDecodeError:
+            pass
+    return raw
+
+
+def get_yaml_value(path: Path, dotted_key: str | None = None) -> Any:
+    data = _read_yaml(path)
+    if not dotted_key:
+        return data
+    cur: Any = data
+    for part in dotted_key.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            raise KeyError(f"Key '{dotted_key}' not found in {path}")
+        cur = cur[part]
+    return cur
+
+
+def set_yaml_value(path: Path, dotted_key: str, value: Any) -> dict[str, Any]:
+    parts = [p.strip() for p in dotted_key.split(".") if p.strip()]
+    if not parts:
+        raise ValueError("Configuration key must not be empty.")
+    data = _read_yaml(path)
+    cur = data
+    for part in parts[:-1]:
+        nxt = cur.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[part] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
+    _write_yaml_atomic(path, data)
+    return data
+
+
+def _resolve_path(root: Path, raw: str | Path) -> Path:
+    p = Path(raw)
+    return p if p.is_absolute() else (root / p).resolve()
+
+
+def load_global_config(root: Path | None = None, config_file: Path | None = None) -> GlobalConfig:
+    project_root = find_project_root(root)
+    env_file = project_root / ".env"
+    if env_file.is_file():
+        load_dotenv(env_file, override=False)
+
+    cfg_path = (config_file or (project_root / DEFAULT_CONFIG_PATH)).resolve()
+    raw = _read_yaml(cfg_path)
+
+    runtime = raw.get("runtime") if isinstance(raw.get("runtime"), dict) else {}
+    kb_root = _resolve_path(project_root, runtime.get("kb_root", DEFAULT_KB_ROOT))
+    runs_dir = _resolve_path(project_root, runtime.get("runs_dir", DEFAULT_RUNS_DIR))
+
+    llm_profiles = raw.get("llm_profiles") if isinstance(raw.get("llm_profiles"), dict) else {}
+    default_llm = str(raw.get("default_llm") or (next(iter(llm_profiles), "openai-default")))
+
+    embedding = copy.deepcopy(raw.get("embedding") if isinstance(raw.get("embedding"), dict) else {})
+    if "llama_cpp" in embedding and isinstance(embedding["llama_cpp"], dict):
+        mp = embedding["llama_cpp"].get("model_path", "")
+        if mp:
+            embedding["llama_cpp"]["model_path"] = str(_resolve_path(project_root, mp))
+    embedding.setdefault("backend", "llama_cpp")
+
+    return GlobalConfig(
+        root=project_root,
+        config_path=cfg_path,
+        default_llm=default_llm,
+        llm_profiles=copy.deepcopy(llm_profiles),
+        embedding=embedding,
+        kb_root=kb_root,
+        runs_dir=runs_dir,
+        raw=raw,
+    )
+
+
+def resolve_llm_profile(global_cfg: GlobalConfig, profile_name: str | None = None) -> LLMProfileConfig:
+    name = profile_name or global_cfg.default_llm
+    entry = global_cfg.llm_profiles.get(name)
+    if not isinstance(entry, dict):
+        available = ", ".join(sorted(global_cfg.llm_profiles)) or "(none)"
+        raise ValueError(f"LLM profile '{name}' not found. Available profiles: {available}")
+
+    api_key_env = str(entry.get("api_key_env") or "OPENAI_API_KEY").strip()
+    api_key = os.environ.get(api_key_env, "").strip()
+    if not api_key and api_key_env != "OPENAI_API_KEY":
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+
+    extra = entry.get("extra_body")
+    return LLMProfileConfig(
+        name=name,
+        base_url=str(entry.get("base_url") or "https://api.openai.com/v1").rstrip("/"),
+        model=str(entry.get("model") or ""),
+        api_key_env=api_key_env,
+        api_key=api_key,
+        timeout_sec=float(entry.get("timeout_sec", 120.0)),
+        temperature=float(entry.get("temperature", 0.0)),
+        max_tokens=int(entry.get("max_tokens", 4096)),
+        extra_body=copy.deepcopy(extra) if isinstance(extra, dict) else {},
+    )
+
+
+def _validate_kb_name(kb_name: str) -> str:
+    name = kb_name.strip()
+    if not _KB_NAME_RE.fullmatch(name):
+        raise ValueError(f"Invalid knowledge base name: {kb_name!r}")
+    return name
+
+
+def load_kb_profile(kb_name: str, root: Path | None = None, global_cfg: GlobalConfig | None = None) -> KBProfile:
+    name = _validate_kb_name(kb_name)
+    gcfg = global_cfg or load_global_config(root)
+    kb_dir = gcfg.kb_root / name
+    profile_path = kb_dir / "profile.yaml"
+    if not profile_path.is_file():
+        raise FileNotFoundError(f"KB profile not found: {profile_path}")
+
+    raw = _read_yaml(profile_path)
+    collections: dict[str, CollectionConfig] = {}
+    raw_cols = raw.get("collections")
+    if isinstance(raw_cols, dict):
+        for col_name, col_val in raw_cols.items():
+            cfg = col_val if isinstance(col_val, dict) else {}
+            collections[str(col_name)] = CollectionConfig(
+                name=str(col_name),
+                chunker=str(cfg["chunker"]) if cfg.get("chunker") else None,
+                chunk_size=int(cfg.get("chunk_size", 900)),
+                overlap=int(cfg.get("overlap", 120)),
+                heading_level=int(cfg.get("heading_level", 2)),
+                max_section_chars=int(cfg.get("max_section_chars", 3000)),
+                neighbor_window=int(cfg.get("neighbor_window", 0)),
+                weight=float(cfg.get("weight", 1.0)),
+                description=str(cfg.get("description", "")),
+            )
+
+    retrieval = _deep_merge(DEFAULT_RETRIEVAL, raw.get("retrieval") or {})
+    tools = _deep_merge(DEFAULT_TOOLS, raw.get("tools") or {})
+    agent = _deep_merge(DEFAULT_AGENT, raw.get("agent") or {})
+
+    synonyms: list[list[str]] = []
+    if isinstance(raw.get("synonyms"), list):
+        for grp in raw["synonyms"]:
+            if isinstance(grp, list):
+                cleaned = [str(x).strip() for x in grp if str(x).strip()]
+                if len(cleaned) >= 2:
+                    synonyms.append(cleaned)
+            elif isinstance(grp, str):
+                cleaned = [x.strip() for x in grp.split() if x.strip()]
+                if len(cleaned) >= 2:
+                    synonyms.append(cleaned)
+
+    return KBProfile(
+        name=str(raw.get("name") or name),
+        domain=str(raw.get("domain") or name),
+        kb_dir=kb_dir,
+        profile_path=profile_path,
+        query_instruction=str(raw.get("query_instruction") or ""),
+        collections=collections,
+        retrieval=retrieval,
+        tools=tools,
+        agent=agent,
+        synonyms=synonyms,
+        raw=raw,
+    )
+
+
+def init_kb(kb_name: str, domain: str, root: Path | None = None, global_cfg: GlobalConfig | None = None) -> KBProfile:
+    name = _validate_kb_name(kb_name)
+    gcfg = global_cfg or load_global_config(root)
+    kb_dir = gcfg.kb_root / name
+    profile_path = kb_dir / "profile.yaml"
+    if profile_path.exists():
+        raise FileExistsError(f"KB profile already exists: {profile_path}")
+
+    (kb_dir / "sources").mkdir(parents=True, exist_ok=True)
+    (kb_dir / "index").mkdir(parents=True, exist_ok=True)
+    (kb_dir / "benchmarks").mkdir(parents=True, exist_ok=True)
+
+    template: dict[str, Any] = {
+        "name": name,
+        "domain": domain.strip() or name,
+        "query_instruction": (
+            "Instruct: Given an exam question, retrieve the most relevant study materials, "
+            "notes, reference excerpts, and formula/method cards.\nQuery: "
+        ),
+        "collections": {},
+        "retrieval": copy.deepcopy(DEFAULT_RETRIEVAL),
+        "tools": copy.deepcopy(DEFAULT_TOOLS),
+        "agent": copy.deepcopy(DEFAULT_AGENT),
+        "synonyms": [],
+    }
+    _write_yaml_atomic(profile_path, template)
+    return load_kb_profile(name, global_cfg=gcfg)

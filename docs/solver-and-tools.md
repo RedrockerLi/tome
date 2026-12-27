@@ -1,0 +1,120 @@
+# 解题引擎与工具系统
+
+`TomeSolver` 负责将单块题目文本送入统一的「预检索 + 多轮 Tool Calling + 答案规范化」流程，单题 CLI（`tome solve`）与批量评测（`tome bench`）共用同一实现。
+
+---
+
+## 1. 单块题目解析与答案规范化
+
+### 单块输入
+题目始终作为**一个完整文本块**输入（背景材料、代码段、题干与选项放在同一字符串中），框架不做「公共材料 / 题干」拆分。
+
+### 选择题识别规则
+- 自动剥离开头题型标记（如 `（单选题）`、`[多选]`、`(不定项)`）；
+- 识别末尾连续选项 `A`–`H`（支持 `A.`、`A、`、`A:`、`(A)`、`[A]` 等多行或行内格式）；
+- 自动检测反向题干（如「不正确」「错误的是」「不属于」「不符合」「false」「incorrect」「except」等）；
+- **所有选择题统一按不定项选择处理**（提示词不透露正确答案数量，要求逐项判断并选全）。
+
+### 答案规范化
+选择题模型输出通过 `normalize_choice_answer()` 处理：
+1. 从末行提取 `最终答案 <字母>`（同时兼容 `答案：`、`正确选项：` 与纯字母末行）；
+2. 解析正文中的逐项判断（如 `A 正确 ... B 错误 ...`）；
+3. 若所有选项均给出唯一判断且与末行冲突，按完整逐项判断纠正并附提示；若同一选项自相矛盾或未提取出有效字母，则清空 `pick` 并写入 `warning`（Benchmark 中记为 `unparsed_pick`）。
+
+---
+
+## 2. 解题执行流程（`TomeSolver`）
+
+```text
+1. parse_question(question_text)
+2. 若 retrieval.prefetch_enabled == true：
+     执行 1 次 batched HybridRetriever.prefetch() -> 拼入用户消息
+3. 根据 kb_profile.tools 构建 ToolRegistry（按开关动态注册工具）
+4. 循环最多 agent.max_tool_rounds 轮：
+     调用 OpenAICompatClient.chat_completions(messages, tools=...)
+     - 若无 tool_calls：结束循环，取最终正文
+     - 若有 tool_calls：逐个执行工具，回填 role="tool" 消息并记录 ToolTraceEntry
+5. 若达到轮次上限仍有未决 tool_calls：
+     追加收尾提示并发起 1 次 tools=None 的最终调用
+6. 选择题执行 normalize_choice_answer()，返回 SolveResult
+```
+
+`SolveResult` 包含：`status`、`answer`、`pick`、`reasoning`、`warning`、`prefetch_sources`、`tool_sources`、`tool_calls`、`tool_rounds`、`usage`、`elapsed_sec`、`error`。
+
+---
+
+## 3. 内置工具
+
+### `search_knowledge`
+- 开关：`tools.search_knowledge.enabled`（默认 `true`）
+- 参数：
+  - `query`（必填，string）：检索查询（概念、公式、API、条款或单个选项）
+  - `top_k`（可选，integer）：返回条数，范围 `1..max_top_k`（默认 `default_top_k`）
+  - `collection`（可选，string）：动态枚举 `["all", ...当前知识库实际存在的集合]`
+- 特性：当前知识库的集合名称、条目数与 `profile.yaml` 中的 `description` 会自动注入工具描述；所有新命中的来源都会追加到 `tool_sources`。
+
+### `calculate`
+- 开关：`tools.calculator.enabled`（默认 `false`）
+- 通过命令行一键开关：
+  ```bash
+  tome config toggle-tool calculator on --kb operating_systems
+  tome config toggle-tool calculator off --kb operating_systems
+  ```
+- 基于 Python `ast` 白名单的安全求值器（禁用 `eval`、属性访问、导入、关键字参数）：
+  - 运算符：`+`、`-`、`*`、`/`、`//`、`%`、`**`（同时兼容 `×`、`÷`、`−`、`^`）
+  - 函数：`ceil`、`floor`、`round`、`abs`、`sqrt`、`log`、`log2`、`log10`、`gcd`、`lcm`、`min`、`max`、`pow`、`comb`、`perm`
+  - 常量：`pi`、`e`
+  - 安全限制：表达式长度 `<= 500`、指数绝对值 `<= 1000`、底数绝对值过大时禁止高于 2 次幂。
+
+---
+
+## 4. 扩展自定义工具
+
+在 `src/tome/tools/registry.py` 中使用 `ToolSpec` 与 `ToolRegistry` 注册任意工具：
+
+```python
+from tome.tools import ToolRegistry, ToolSpec
+
+registry = ToolRegistry()
+registry.register(
+    ToolSpec(
+        name="my_tool",
+        description="Describe when the model should call this tool.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "arg": {"type": "string", "description": "Input value."},
+            },
+            "required": ["arg"],
+        },
+        handler=lambda arg: {"output": arg},
+    )
+)
+```
+
+`registry.execute(name, arguments_json)` 捕获参数 JSON 错误与处理器异常，始终返回合法 JSON 字符串，不会中断推理循环。
+
+---
+
+## 5. LLM 客户端与流式/思考兼容
+
+`OpenAICompatClient`（`src/tome/llm/client.py`）支持任意 OpenAI-compatible `/chat/completions` 接口：
+- **非流式与 SSE 流式**：流式模式下按 `index` 自动累积分片 `delta.tool_calls`（`id`、`name`、`arguments`），并通过 `on_delta` 回调实时输出 `content` 与 `reasoning`；
+- **思考内容分离**：同时兼容 `reasoning_content` / `reasoning` 字段以及正文中的 `<think>...</think>` 标签，剥离后存入 `ChatResponse.reasoning`；
+- **异常分类**：
+  - `RetryableAPIError`：超时、传输错误、HTTP `408` / `425` / `429` / `500` / `502` / `503` / `504`
+  - `NonRetryableAPIError`：缺少 API Key、缺少模型名、无效 `base_url`、其他 4xx 错误
+
+---
+
+## 6. 单题求解命令行
+
+```bash
+# 直接传入题目文本
+tome solve --kb operating_systems "关于虚拟内存分页机制，下列正确的是？\nA. 按需分页\nB. 无需页表"
+
+# 从文件读取完整题目，启用流式输出并指定模型 profile
+tome solve --kb operating_systems --file question.txt --llm openai-default --stream
+```
+
+标准输出打印最终答案；标准错误打印工具调用轨迹、`status`、`pick`、`tool_rounds`、`tool_calls`、`tokens`、`elapsed` 与引用来源列表。

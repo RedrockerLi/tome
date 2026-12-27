@@ -1,0 +1,86 @@
+"""OpenAI-compatible /v1/embeddings HTTP backend."""
+
+from __future__ import annotations
+
+import time
+
+import httpx
+import numpy as np
+
+from .base import EmbeddingBackend, l2_normalize
+
+_RETRYABLE = frozenset({408, 429, 500, 502, 503, 504})
+
+
+class OpenAIEmbeddingBackend(EmbeddingBackend):
+    """Calls any OpenAI-compatible /embeddings endpoint with retries and L2 normalization."""
+
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        api_key: str,
+        *,
+        batch_size: int = 32,
+        timeout_sec: float = 60.0,
+        max_retries: int = 3,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        if self._base_url.endswith("/embeddings"):
+            self._base_url = self._base_url[: -len("/embeddings")].rstrip("/")
+        self._model = model
+        self._api_key = api_key
+        self._batch_size = max(1, int(batch_size))
+        self._max_retries = max(0, int(max_retries))
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.Client(timeout=timeout_sec)
+
+    @property
+    def model_id(self) -> str:
+        return f"openai_api:{self._model}"
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def _embed_chunk(self, chunk: list[str]) -> np.ndarray:
+        if not self._api_key:
+            raise ValueError("Missing API key for OpenAI-compatible embedding backend.")
+        url = f"{self._base_url}/embeddings"
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {"model": self._model, "input": chunk}
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                resp = self._client.post(url, headers=headers, json=payload)
+                if resp.status_code == 200:
+                    data = sorted(resp.json()["data"], key=lambda x: x["index"])
+                    return l2_normalize(
+                        np.asarray([item["embedding"] for item in data], dtype=np.float32)
+                    )
+                if resp.status_code in _RETRYABLE and attempt < self._max_retries:
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                raise RuntimeError(
+                    f"Embedding API HTTP {resp.status_code}: {resp.text[:300]}"
+                )
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+                if attempt < self._max_retries:
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                raise RuntimeError(f"Embedding API transport error: {exc}") from exc
+        raise RuntimeError(f"Embedding API failed: {last_exc}")
+
+    def embed_batch(self, texts: list[str]) -> np.ndarray:
+        if not texts:
+            return np.empty((0, 0), dtype=np.float32)
+        parts: list[np.ndarray] = []
+        for i in range(0, len(texts), self._batch_size):
+            batch = [t if t else " " for t in texts[i : i + self._batch_size]]
+            parts.append(self._embed_chunk(batch))
+        return np.vstack(parts)

@@ -1,0 +1,206 @@
+"""Unified TomeSolver agent: batched prefetch + bounded Tool Calling loop."""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Callable
+
+from tome.config import KBProfile
+from tome.kb.retriever import HybridRetriever
+from tome.llm.client import APIError, OpenAICompatClient
+from tome.models import (
+    ChatUsage,
+    SolveResult,
+    ToolTraceEntry,
+)
+from tome.question import normalize_choice_answer, parse_question
+from tome.tools import (
+    ToolRegistry,
+    create_calculator_tool,
+    create_search_knowledge_tool,
+)
+
+from .prompts import build_system_prompt, build_user_prompt
+
+
+class TomeSolver:
+    """Domain-agnostic RAG + Tool Calling exam solver."""
+
+    def __init__(
+        self,
+        kb_profile: KBProfile,
+        retriever: HybridRetriever,
+        llm_client: OpenAICompatClient,
+    ) -> None:
+        self.profile = kb_profile
+        self.retriever = retriever
+        self.llm = llm_client
+
+    def _build_registry(self, tool_sources: list[dict[str, Any]]) -> ToolRegistry:
+        registry = ToolRegistry()
+        if self.profile.tool_enabled("search_knowledge"):
+            registry.register(
+                create_search_knowledge_tool(self.retriever, self.profile, tool_sources)
+            )
+        if self.profile.tool_enabled("calculator"):
+            registry.register(create_calculator_tool())
+        return registry
+
+    def solve(
+        self,
+        question_text: str,
+        *,
+        stream: bool = False,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> SolveResult:
+        t0 = time.monotonic()
+        emit = on_event or (lambda _: None)
+
+        parsed_q = parse_question(question_text)
+        prefetch_context = ""
+        prefetch_sources: list[dict[str, Any]] = []
+        if bool(self.profile.retrieval.get("prefetch_enabled", True)):
+            emit({"event": "stage", "stage": "prefetch"})
+            prefetch_context, hits = self.retriever.prefetch(parsed_q)
+            prefetch_sources = [h.to_source_dict() for h in hits]
+            emit({"event": "sources", "stage": "prefetch", "items": prefetch_sources})
+
+        tool_sources: list[dict[str, Any]] = []
+        registry = self._build_registry(tool_sources)
+        openai_tools = registry.openai_tools()
+        enabled_names = registry.names()
+
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": build_system_prompt(self.profile, parsed_q, enabled_names),
+            },
+            {
+                "role": "user",
+                "content": build_user_prompt(parsed_q, prefetch_context),
+            },
+        ]
+
+        max_rounds = max(0, int(self.profile.agent.get("max_tool_rounds", 4)))
+        total_usage = ChatUsage()
+        tool_traces: list[ToolTraceEntry] = []
+        tool_rounds = 0
+        final_content = ""
+        final_reasoning = ""
+
+        def _delta_cb(delta: dict[str, str]) -> None:
+            emit({"event": "delta", **delta})
+
+        try:
+            emit({"event": "stage", "stage": "reasoning"})
+            # Allow up to max_rounds of tool calls, plus 1 final wrap-up turn if needed.
+            if max_rounds == 0 or not openai_tools:
+                resp = self.llm.chat_completions(
+                    messages,
+                    tools=None,
+                    stream=stream,
+                    on_delta=_delta_cb if stream else None,
+                )
+                total_usage.add(resp.usage)
+                final_content = resp.content
+                final_reasoning = resp.reasoning
+            else:
+                pending_tool_calls = False
+                for round_idx in range(1, max_rounds + 1):
+                    resp = self.llm.chat_completions(
+                        messages,
+                        tools=openai_tools,
+                        tool_choice="auto",
+                        stream=stream,
+                        on_delta=_delta_cb if stream else None,
+                    )
+                    total_usage.add(resp.usage)
+                    if resp.reasoning:
+                        final_reasoning = (
+                            f"{final_reasoning}\n\n{resp.reasoning}".strip()
+                            if final_reasoning
+                            else resp.reasoning
+                        )
+
+                    if not resp.tool_calls:
+                        final_content = resp.content
+                        pending_tool_calls = False
+                        break
+
+                    tool_rounds += 1
+                    pending_tool_calls = True
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": resp.content or "",
+                            "tool_calls": [tc.to_openai_dict() for tc in resp.tool_calls],
+                        }
+                    )
+                    for tc in resp.tool_calls:
+                        result_json, ok = registry.execute(tc.name, tc.arguments_json)
+                        preview = result_json[:300]
+                        entry = ToolTraceEntry(
+                            round_index=round_idx,
+                            tool_call_id=tc.id,
+                            name=tc.name,
+                            arguments_json=tc.arguments_json,
+                            result_preview=preview,
+                            ok=ok,
+                        )
+                        tool_traces.append(entry)
+                        emit({"event": "tool_call", **entry.to_dict()})
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": result_json,
+                            }
+                        )
+
+                if pending_tool_calls:
+                    wrap_msg = (
+                        "已达到工具调用轮次上限。请停止调用工具，直接基于已有信息完成最终作答；"
+                        "如为选择题，末行严格按“最终答案 <字母>”格式输出。"
+                    )
+                    messages.append({"role": "user", "content": wrap_msg})
+                    resp = self.llm.chat_completions(
+                        messages,
+                        tools=None,
+                        stream=stream,
+                        on_delta=_delta_cb if stream else None,
+                    )
+                    total_usage.add(resp.usage)
+                    final_content = resp.content
+                    if resp.reasoning:
+                        final_reasoning = (
+                            f"{final_reasoning}\n\n{resp.reasoning}".strip()
+                            if final_reasoning
+                            else resp.reasoning
+                        )
+        except APIError:
+            raise
+
+        answer_text = final_content.strip()
+        pick = ""
+        warning = ""
+        if parsed_q.is_choice:
+            answer_text, pick, warning = normalize_choice_answer(
+                answer_text,
+                parsed_q.labels,
+                select_false=parsed_q.select_false,
+            )
+
+        elapsed = round(time.monotonic() - t0, 3)
+        return SolveResult(
+            status="done",
+            answer=answer_text,
+            pick=pick,
+            reasoning=final_reasoning,
+            warning=warning,
+            prefetch_sources=prefetch_sources,
+            tool_sources=tool_sources,
+            tool_calls=tool_traces,
+            tool_rounds=tool_rounds,
+            usage=total_usage,
+            elapsed_sec=elapsed,
+        )
