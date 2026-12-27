@@ -135,6 +135,27 @@ def _solve_with_retry(
     return rec
 
 
+def _format_status(rec: dict[str, Any]) -> str:
+    if rec.get("correct"):
+        return "right"
+    error_type = str(rec.get("error_type") or "")
+    if error_type == "wrong_choice":
+        return "wrong"
+    return error_type or "error"
+
+
+def _format_progress_line(
+    done_count: int,
+    total_pending: int,
+    item_id: str,
+    rec: dict[str, Any],
+) -> str:
+    mark = _format_status(rec)
+    pred = rec.get("pred") or "-"
+    gold = rec.get("gold") or "-"
+    return f"  [{done_count}/{total_pending}] {item_id} | {mark} | pred={pred} gold={gold} | {rec['elapsed_sec']}s"
+
+
 def run_benchmark(
     *,
     kb_profile: KBProfile,
@@ -205,9 +226,9 @@ def run_benchmark(
     existing = _read_existing_results(results_path) if resume_dir is not None else {}
     pending = [it for it in items if it.id not in existing]
     if existing:
-        log(f"[bench] Resuming from {run_dir}: {len(existing)} done, {len(pending)} pending")
+        log(f"[bench] Resuming in {run_dir} | {len(existing)} done | {len(pending)} pending | concurrency={meta['concurrency']}")
     else:
-        log(f"[bench] Starting run in {run_dir}: {len(pending)} items (concurrency={meta['concurrency']})")
+        log(f"[bench] Starting run in {run_dir} | {len(pending)} items | concurrency={meta['concurrency']}")
 
     write_lock = threading.Lock()
     records_by_id: dict[str, dict[str, Any]] = dict(existing)
@@ -225,8 +246,7 @@ def run_benchmark(
             rec = _solve_with_retry(it, solver, eff_grader, meta["max_retries"], log)
             _record(rec)
             done_count += 1
-            mark = "OK" if rec["correct"] else (rec["error_type"] or "ERR")
-            log(f"  [{done_count}/{total_pending}] {it.id} -> {mark} (pred={rec['pred']} gold={rec['gold']}, {rec['elapsed_sec']}s)")
+            log(_format_progress_line(done_count, total_pending, it.id, rec))
     else:
         with ThreadPoolExecutor(max_workers=meta["concurrency"]) as pool:
             futs = {
@@ -238,14 +258,13 @@ def run_benchmark(
                 rec = fut.result()
                 _record(rec)
                 done_count += 1
-                mark = "OK" if rec["correct"] else (rec["error_type"] or "ERR")
-                log(f"  [{done_count}/{total_pending}] {it.id} -> {mark} (pred={rec['pred']} gold={rec['gold']}, {rec['elapsed_sec']}s)")
+                log(_format_progress_line(done_count, total_pending, it.id, rec))
 
     ordered_records = [records_by_id[it.id] for it in items if it.id in records_by_id]
     summary = write_reports(run_dir, ordered_records, meta)
     ov = summary["overall"]
     log(
-        f"[bench] Finished: {ov['correct']}/{ov['total']} ({ov['accuracy'] * 100:.2f}%) | "
+        f"[bench] Finished: {ov['correct']}/{ov['total']} | {ov['accuracy'] * 100:.2f}% | "
         f"Report: {run_dir / 'report.md'}"
     )
     return {"run_dir": str(run_dir), "summary": summary}

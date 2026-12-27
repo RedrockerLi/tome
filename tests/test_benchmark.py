@@ -123,3 +123,71 @@ def test_benchmark_retry_resume_and_sanitized_meta(tmp_path: Path) -> None:
         log_fn=lambda _: None,
     )
     assert solver.call_counts["Q1"] == before_q1
+
+
+def test_benchmark_log_format(tmp_path: Path) -> None:
+    (tmp_path / "config.yaml").write_text(
+        "default_llm: p\n"
+        "llm_profiles:\n"
+        "  p:\n"
+        "    base_url: https://example.com/v1\n"
+        "    model: m1\n"
+        "runtime:\n"
+        "  kb_root: kb\n"
+        "  runs_dir: runs\n",
+        encoding="utf-8",
+    )
+    gcfg = load_global_config(root=tmp_path)
+    profile = init_kb("demo_kb", domain="Demo", global_cfg=gcfg)
+    ds = tmp_path / "bench.jsonl"
+    _write_dataset(ds)
+
+    llm_prof = LLMProfileConfig(
+        name="p", base_url="https://example.com/v1", model="m1", api_key="KEY"
+    )
+    solver = MockSolver(
+        {
+            "Q1": [SolveResult(status="done", answer="ok", pick="A", elapsed_sec=1.25)],
+            "Q2": [SolveResult(status="done", answer="wrong", pick="A", elapsed_sec=2.5)],
+            "Q3": [SolveResult(status="done", answer="no pick", pick="", elapsed_sec=3.0)],
+        }
+    )
+
+    logs: list[str] = []
+    out = run_benchmark(
+        kb_profile=profile,
+        dataset_path=ds,
+        runs_dir=gcfg.runs_dir,
+        solver=solver,  # type: ignore[arg-type]
+        llm_profile=llm_prof,
+        concurrency=1,
+        log_fn=logs.append,
+    )
+    run_dir = Path(out["run_dir"])
+
+    assert logs[0] == f"[bench] Starting run in {run_dir} | 3 items | concurrency=1"
+    assert logs[1] == "  [1/3] i1 | right | pred=A gold=A | 1.25s"
+    assert logs[2] == "  [2/3] i2 | wrong | pred=A gold=B | 2.5s"
+    assert logs[3] == "  [3/3] i3 | unparsed_pick | pred=- gold=AC | 3.0s"
+    assert logs[4] == f"[bench] Finished: 1/3 | 33.33% | Report: {run_dir / 'report.md'}"
+    for line in logs:
+        assert "OK" not in line
+        assert "(" not in line
+        assert ")" not in line
+
+    resume_logs: list[str] = []
+    run_benchmark(
+        kb_profile=profile,
+        dataset_path=ds,
+        runs_dir=gcfg.runs_dir,
+        solver=solver,  # type: ignore[arg-type]
+        llm_profile=llm_prof,
+        concurrency=1,
+        resume_dir=run_dir,
+        log_fn=resume_logs.append,
+    )
+    assert resume_logs[0] == f"[bench] Resuming in {run_dir} | 3 done | 0 pending | concurrency=1"
+    assert resume_logs[1] == f"[bench] Finished: 1/3 | 33.33% | Report: {run_dir / 'report.md'}"
+    for line in resume_logs:
+        assert "(" not in line
+        assert ")" not in line
