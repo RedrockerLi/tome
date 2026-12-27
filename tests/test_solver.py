@@ -47,8 +47,9 @@ def _setup_kb(tmp_path: Path, *, calc_enabled: bool = True, max_rounds: int = 4)
     )
     gcfg = load_global_config(root=tmp_path)
     profile = init_kb("math_exam", domain="Discrete Math", global_cfg=gcfg)
-    set_yaml_value(profile.profile_path, "tools.calculator.enabled", calc_enabled)
+    set_yaml_value(gcfg.config_path, "tools.calculator.enabled", calc_enabled)
     set_yaml_value(profile.profile_path, "agent.max_tool_rounds", max_rounds)
+    gcfg = load_global_config(root=tmp_path)
     cards = profile.sources_dir / "formulas"
     cards.mkdir(parents=True)
     (cards / "combo.md").write_text(
@@ -60,11 +61,11 @@ def _setup_kb(tmp_path: Path, *, calc_enabled: bool = True, max_rounds: int = 4)
     reloaded = load_kb_profile("math_exam", global_cfg=gcfg)
     store = KnowledgeStore(reloaded.index_dir)
     retriever = HybridRetriever(reloaded, store, emb)
-    return reloaded, store, retriever
+    return gcfg, reloaded, store, retriever
 
 
 def test_solver_direct_answer(tmp_path: Path) -> None:
-    profile, store, retriever = _setup_kb(tmp_path, calc_enabled=False)
+    gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=False)
     try:
         llm = FakeLLM(
             [
@@ -74,7 +75,7 @@ def test_solver_direct_answer(tmp_path: Path) -> None:
                 )
             ]
         )
-        solver = TomeSolver(profile, retriever, llm)  # type: ignore[arg-type]
+        solver = TomeSolver(profile, retriever, llm, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
         res = solver.solve("Which formula is C(n,k)?\nA. n!/(k!(n-k)!)\nB. n^k")
         assert res.status == "done"
         assert res.pick == "A"
@@ -89,7 +90,7 @@ def test_solver_direct_answer(tmp_path: Path) -> None:
 
 
 def test_solver_search_and_calculator_tools(tmp_path: Path) -> None:
-    profile, store, retriever = _setup_kb(tmp_path, calc_enabled=True)
+    gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=True)
     try:
         llm = FakeLLM(
             [
@@ -114,7 +115,7 @@ def test_solver_search_and_calculator_tools(tmp_path: Path) -> None:
                 ),
             ]
         )
-        solver = TomeSolver(profile, retriever, llm)  # type: ignore[arg-type]
+        solver = TomeSolver(profile, retriever, llm, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
         res = solver.solve("Compute C(5,2).\nA. 8\nB. 10")
         assert res.pick == "B"
         assert res.tool_rounds == 1
@@ -128,7 +129,7 @@ def test_solver_search_and_calculator_tools(tmp_path: Path) -> None:
 
 
 def test_solver_max_tool_rounds_wrapup(tmp_path: Path) -> None:
-    profile, store, retriever = _setup_kb(tmp_path, calc_enabled=True, max_rounds=2)
+    gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=True, max_rounds=2)
     try:
         loop_call = ChatResponse(
             tool_calls=[ToolCall(id="x", name="calculate", arguments_json='{"expression":"1+1"}')],
@@ -141,7 +142,7 @@ def test_solver_max_tool_rounds_wrapup(tmp_path: Path) -> None:
                 ChatResponse(content="A 正确，B 错误。\n最终答案 A", usage=ChatUsage(8, 4, 12)),
             ]
         )
-        solver = TomeSolver(profile, retriever, llm)  # type: ignore[arg-type]
+        solver = TomeSolver(profile, retriever, llm, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
         res = solver.solve("1+1=?\nA. 2\nB. 3")
         assert res.pick == "A"
         assert res.tool_rounds == 2

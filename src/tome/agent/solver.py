@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import time
 from typing import Any, Callable
 
-from tome.config import KBProfile
+from tome.config import DEFAULT_TOOLS, KBProfile
 from tome.kb.retriever import HybridRetriever
 from tome.llm.client import APIError, OpenAICompatClient
 from tome.models import (
@@ -31,18 +32,32 @@ class TomeSolver:
         kb_profile: KBProfile,
         retriever: HybridRetriever,
         llm_client: OpenAICompatClient,
+        *,
+        tools_cfg: dict[str, Any] | None = None,
     ) -> None:
         self.profile = kb_profile
         self.retriever = retriever
         self.llm = llm_client
+        self.tools_cfg = copy.deepcopy(tools_cfg if tools_cfg is not None else DEFAULT_TOOLS)
+
+    def _tool_enabled(self, tool_name: str) -> bool:
+        cfg = self.tools_cfg.get(tool_name)
+        if not isinstance(cfg, dict):
+            return False
+        return bool(cfg.get("enabled", False))
 
     def _build_registry(self, tool_sources: list[dict[str, Any]]) -> ToolRegistry:
         registry = ToolRegistry()
-        if self.profile.tool_enabled("search_knowledge"):
+        if self._tool_enabled("search_knowledge"):
             registry.register(
-                create_search_knowledge_tool(self.retriever, self.profile, tool_sources)
+                create_search_knowledge_tool(
+                    self.retriever,
+                    self.profile,
+                    tool_sources,
+                    tools_cfg=self.tools_cfg,
+                )
             )
-        if self.profile.tool_enabled("calculator"):
+        if self._tool_enabled("calculator"):
             registry.register(create_calculator_tool())
         return registry
 

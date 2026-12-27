@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from tome.config import KBProfile
+from tome.config import DEFAULT_TOOLS, KBProfile
 from tome.kb.retriever import HybridRetriever
 from tome.tools.registry import ToolSpec
 
@@ -13,9 +13,12 @@ def create_search_knowledge_tool(
     retriever: HybridRetriever,
     kb_profile: KBProfile,
     source_tracker: list[dict[str, Any]],
+    *,
+    tools_cfg: dict[str, Any] | None = None,
 ) -> ToolSpec:
     """Build search_knowledge ToolSpec with live collection enum and descriptions."""
-    tool_cfg = kb_profile.tools.get("search_knowledge") or {}
+    effective_tools = tools_cfg if tools_cfg is not None else DEFAULT_TOOLS
+    tool_cfg = effective_tools.get("search_knowledge") or {}
     default_top_k = int(tool_cfg.get("default_top_k", 5))
     max_top_k = int(tool_cfg.get("max_top_k", 12))
     snippet_limit = int(kb_profile.retrieval.get("per_snippet_chars", 1000))

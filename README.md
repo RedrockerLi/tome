@@ -88,10 +88,8 @@ tome kb-init operating_systems --domain "操作系统"
 {"id": "s1", "doc_id": "ch1", "seq": 1, "title": "标题", "body": "正文内容", "source": "来源说明", "meta": {}}
 ```
 
-`profile.yaml` 中检索、工具与 Agent 的主要配置项：
+`profile.yaml` 中检索与 Agent 的主要配置项（工具开关位于全局 `config.yaml`）：
 - `retrieval`：`prefetch_enabled`、`per_option_prefetch`、`prefetch_top_k`、`prefetch_char_budget`、`per_snippet_chars`、`rrf_k`、`dense_weight`、`lexical_weight`
-- `tools.search_knowledge`：`enabled`、`default_top_k`、`max_top_k`
-- `tools.calculator`：`enabled`（默认 `false`）
 - `agent`：`max_tool_rounds`（默认 `4`）、`choice_system_prompt`、`open_system_prompt`
 - `synonyms`：可选同义词组列表，仅用于查询扩展
 
@@ -138,15 +136,15 @@ tome solve --kb operating_systems --file question.txt --llm openai-default --str
 # 查看全局或指定知识库配置
 tome config show
 tome config show --kb operating_systems
-tome config show --kb operating_systems --key tools
+tome config show --key tools
 
 # 修改任意点分配置键（自动推断 bool / int / float / JSON / str）
 tome config set retrieval.prefetch_top_k 10 --kb operating_systems
 tome config set llm_profiles.openai-default.model gpt-4o-mini
 
-# 开关工具（例如开启/关闭安全数学计算器）
-tome config toggle-tool calculator on --kb operating_systems
-tome config toggle-tool calculator off --kb operating_systems
+# 开关工具（修改全局 config.yaml，例如开启/关闭安全数学计算器）
+tome config toggle-tool calculator on
+tome config toggle-tool calculator off
 
 # 切换默认 LLM profile
 tome config use-llm openai-default

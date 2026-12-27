@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from tome.agent.solver import TomeSolver
-from tome.config import KBProfile, LLMProfileConfig
+from tome.config import DEFAULT_TOOLS, KBProfile, LLMProfileConfig
 from tome.models import BenchmarkItem, SolveResult
 
 from .grading import ChoiceExactGrader, Grader
@@ -33,6 +33,13 @@ def _read_existing_results(path: Path) -> dict[str, dict[str, Any]]:
     return done
 
 
+def _tool_enabled(tools_cfg: dict[str, Any], tool_name: str) -> bool:
+    cfg = tools_cfg.get(tool_name)
+    if not isinstance(cfg, dict):
+        return False
+    return bool(cfg.get("enabled", False))
+
+
 def _sanitize_meta(
     *,
     kb_profile: KBProfile,
@@ -45,6 +52,7 @@ def _sanitize_meta(
     limit: int | None,
     concurrency: int,
     max_retries: int,
+    tools_cfg: dict[str, Any],
 ) -> dict[str, Any]:
     """Build sanitized metadata without ever storing API keys or secrets."""
     return {
@@ -57,7 +65,7 @@ def _sanitize_meta(
         "embedding_model": embedding_model,
         "collections": dict(collections),
         "prefetch_enabled": bool(kb_profile.retrieval.get("prefetch_enabled", True)),
-        "calculator_enabled": kb_profile.tool_enabled("calculator"),
+        "calculator_enabled": _tool_enabled(tools_cfg, "calculator"),
         "max_tool_rounds": int(kb_profile.agent.get("max_tool_rounds", 4)),
         "suites": list(suites) if suites else [],
         "tags": list(tags) if tags else [],
@@ -143,10 +151,12 @@ def run_benchmark(
     max_retries: int = 2,
     resume_dir: Path | None = None,
     dry_run: bool = False,
+    tools_cfg: dict[str, Any] | None = None,
     grader: Grader | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     log = log_fn or (lambda msg: print(msg, flush=True))
+    eff_tools = tools_cfg if tools_cfg is not None else DEFAULT_TOOLS
     items = load_benchmark(dataset_path, suites=suites, tags=tags, limit=limit)
     meta = _sanitize_meta(
         kb_profile=kb_profile,
@@ -159,6 +169,7 @@ def run_benchmark(
         limit=limit,
         concurrency=max(1, int(concurrency)),
         max_retries=max(0, int(max_retries)),
+        tools_cfg=eff_tools,
     )
 
     if dry_run:
@@ -171,7 +182,7 @@ def run_benchmark(
         log(f"Embedding Model : {meta['embedding_model'] or '(none)'}")
         log(f"LLM Profile     : {meta['llm_profile'] or '(none)'} / model={meta['model'] or '(none)'}")
         log(f"API Key Present : {bool(llm_profile and llm_profile.api_key)}")
-        log(f"Tools           : search_knowledge={kb_profile.tool_enabled('search_knowledge')}, calculator={kb_profile.tool_enabled('calculator')}")
+        log(f"Tools           : search_knowledge={_tool_enabled(eff_tools, 'search_knowledge')}, calculator={_tool_enabled(eff_tools, 'calculator')}")
         log(f"Dataset         : {dataset_path}")
         log(f"Items Loaded    : {len(items)} | Suites: {suite_counts}")
         return {"dry_run": True, "item_count": len(items), "suites": suite_counts, "meta": meta}

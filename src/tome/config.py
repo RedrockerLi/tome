@@ -70,7 +70,14 @@ class GlobalConfig:
     embedding: dict[str, Any]
     kb_root: Path
     runs_dir: Path
+    tools: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_TOOLS))
     raw: dict[str, Any] = field(default_factory=dict)
+
+    def tool_enabled(self, tool_name: str) -> bool:
+        cfg = self.tools.get(tool_name)
+        if not isinstance(cfg, dict):
+            return False
+        return bool(cfg.get("enabled", False))
 
 
 @dataclass
@@ -95,7 +102,6 @@ class KBProfile:
     query_instruction: str = ""
     collections: dict[str, CollectionConfig] = field(default_factory=dict)
     retrieval: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_RETRIEVAL))
-    tools: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_TOOLS))
     agent: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_AGENT))
     synonyms: list[list[str]] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
@@ -116,12 +122,6 @@ class KBProfile:
         if name in self.collections:
             return self.collections[name]
         return CollectionConfig(name=name)
-
-    def tool_enabled(self, tool_name: str) -> bool:
-        cfg = self.tools.get(tool_name)
-        if not isinstance(cfg, dict):
-            return False
-        return bool(cfg.get("enabled", False))
 
 
 def find_project_root(start: Path | None = None) -> Path:
@@ -240,6 +240,8 @@ def load_global_config(root: Path | None = None, config_file: Path | None = None
             embedding["llama_cpp"]["model_path"] = str(_resolve_path(project_root, mp))
     embedding.setdefault("backend", "llama_cpp")
 
+    tools = _deep_merge(DEFAULT_TOOLS, raw.get("tools") or {})
+
     return GlobalConfig(
         root=project_root,
         config_path=cfg_path,
@@ -248,6 +250,7 @@ def load_global_config(root: Path | None = None, config_file: Path | None = None
         embedding=embedding,
         kb_root=kb_root,
         runs_dir=runs_dir,
+        tools=tools,
         raw=raw,
     )
 
@@ -312,7 +315,6 @@ def load_kb_profile(kb_name: str, root: Path | None = None, global_cfg: GlobalCo
             )
 
     retrieval = _deep_merge(DEFAULT_RETRIEVAL, raw.get("retrieval") or {})
-    tools = _deep_merge(DEFAULT_TOOLS, raw.get("tools") or {})
     agent = _deep_merge(DEFAULT_AGENT, raw.get("agent") or {})
 
     synonyms: list[list[str]] = []
@@ -335,7 +337,6 @@ def load_kb_profile(kb_name: str, root: Path | None = None, global_cfg: GlobalCo
         query_instruction=str(raw.get("query_instruction") or ""),
         collections=collections,
         retrieval=retrieval,
-        tools=tools,
         agent=agent,
         synonyms=synonyms,
         raw=raw,
@@ -363,7 +364,6 @@ def init_kb(kb_name: str, domain: str, root: Path | None = None, global_cfg: Glo
         ),
         "collections": {},
         "retrieval": copy.deepcopy(DEFAULT_RETRIEVAL),
-        "tools": copy.deepcopy(DEFAULT_TOOLS),
         "agent": copy.deepcopy(DEFAULT_AGENT),
         "synonyms": [],
     }

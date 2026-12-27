@@ -154,7 +154,7 @@ def _cmd_solve(args: argparse.Namespace) -> int:
     client = OpenAICompatClient(llm_prof)
     try:
         retriever = HybridRetriever(profile, store, backend)
-        solver = TomeSolver(profile, retriever, client)
+        solver = TomeSolver(profile, retriever, client, tools_cfg=gcfg.tools)
 
         def _on_event(ev: dict[str, Any]) -> None:
             kind = ev.get("event")
@@ -221,6 +221,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 concurrency=args.concurrency,
                 max_retries=args.max_retries,
                 dry_run=True,
+                tools_cfg=gcfg.tools,
             )
             return 0
         finally:
@@ -230,7 +231,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     client = OpenAICompatClient(llm_prof)
     try:
         retriever = HybridRetriever(profile, store, backend)
-        solver = TomeSolver(profile, retriever, client)
+        solver = TomeSolver(profile, retriever, client, tools_cfg=gcfg.tools)
         run_benchmark(
             kb_profile=profile,
             dataset_path=dataset,
@@ -246,6 +247,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             max_retries=args.max_retries,
             resume_dir=Path(args.resume) if args.resume else None,
             dry_run=False,
+            tools_cfg=gcfg.tools,
         )
         return 0
     finally:
@@ -283,14 +285,13 @@ def _cmd_config(args: argparse.Namespace) -> int:
         return 0
 
     if action == "toggle-tool":
-        profile = load_kb_profile(args.kb, global_cfg=gcfg)
         state = args.state.strip().lower()
         if state not in ("on", "off", "true", "false"):
             print("Error: state must be on|off|true|false", file=sys.stderr)
             return 2
         enabled = state in ("on", "true")
-        set_yaml_value(profile.profile_path, f"tools.{args.tool_name}.enabled", enabled)
-        print(f"Set tool '{args.tool_name}' enabled={enabled} in {profile.profile_path}")
+        set_yaml_value(gcfg.config_path, f"tools.{args.tool_name}.enabled", enabled)
+        print(f"Set tool '{args.tool_name}' enabled={enabled} in {gcfg.config_path}")
         return 0
 
     if action == "use-llm":
@@ -358,7 +359,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--suites", default=None, help="Comma-separated suite filter.")
     p_bench.add_argument("--tags", default=None, help="Comma-separated tag filter.")
     p_bench.add_argument("--limit", type=int, default=None)
-    p_bench.add_argument("--concurrency", type=int, default=4)
+    p_bench.add_argument("--concurrency", type=int, default=1)
     p_bench.add_argument("--max-retries", type=int, default=2)
     p_bench.add_argument("--resume", default=None, help="Resume an existing run directory.")
     p_bench.add_argument("--dry-run", action="store_true")
@@ -378,10 +379,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_set.add_argument("--kb", default=None)
     p_set.set_defaults(func=_cmd_config)
 
-    p_tog = cfg_sub.add_parser("toggle-tool", help="Enable or disable a tool in KB profile.")
+    p_tog = cfg_sub.add_parser("toggle-tool", help="Enable or disable a tool in global config.yaml.")
     p_tog.add_argument("tool_name")
     p_tog.add_argument("state", choices=["on", "off", "true", "false"])
-    p_tog.add_argument("--kb", required=True)
     p_tog.set_defaults(func=_cmd_config)
 
     p_use = cfg_sub.add_parser("use-llm", help="Switch default_llm in global config.yaml.")

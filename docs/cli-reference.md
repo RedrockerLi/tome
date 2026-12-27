@@ -54,7 +54,7 @@ tome bench --kb <name> --dataset PATH [--llm PROFILE] [--embedding-backend {llam
 ```text
 tome config show [--kb NAME] [--key DOTTED_KEY]
 tome config set <key> <value> [--kb NAME]
-tome config toggle-tool <tool_name> {on,off,true,false} --kb <name>
+tome config toggle-tool <tool_name> {on,off,true,false}
 tome config use-llm <profile_name>
 ```
 

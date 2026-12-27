@@ -5,8 +5,8 @@
 | 文件 | 作用范围 | 是否入库 |
 | --- | --- | --- |
 | `.env` | 敏感凭据（API Key） | 否（已忽略） |
-| `config.yaml` | 全局配置：LLM profile 列表、Embedding 后端、模型下载信息、运行目录 | 是 |
-| `kb/<name>/profile.yaml` | 单学科知识库配置：集合与切分器、检索参数、工具开关、提示词、同义词 | 否（`/kb/` 已整体忽略） |
+| `config.yaml` | 全局配置：LLM profile 列表、Embedding 后端、工具开关、模型下载信息、运行目录 | 是 |
+| `kb/<name>/profile.yaml` | 单学科知识库配置：集合与切分器、检索参数、提示词、同义词 | 否（`/kb/` 已整体忽略） |
 
 ---
 
@@ -77,6 +77,14 @@ embedding:
     batch_size: 32
     timeout_sec: 60
 
+tools:
+  search_knowledge:
+    enabled: true
+    default_top_k: 5
+    max_top_k: 12
+  calculator:
+    enabled: false
+
 runtime:
   kb_root: kb
   runs_dir: runs
@@ -124,6 +132,15 @@ runtime:
 | `openai_api.api_key_env` | string | `EMBEDDING_API_KEY` | 在线 Embedding API Key 环境变量名 |
 | `openai_api.batch_size` | int | `32` | 每次请求包含的最大文本条数 |
 | `openai_api.timeout_sec` | float | `60.0` | 请求超时时间（秒） |
+
+#### `tools`
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `tools.search_knowledge.enabled` | bool | `true` | 是否向模型开放 `search_knowledge` 工具 |
+| `tools.search_knowledge.default_top_k` | int | `5` | 工具默认返回条数 |
+| `tools.search_knowledge.max_top_k` | int | `12` | 工具允许请求的最大返回条数 |
+| `tools.calculator.enabled` | bool | `false` | 是否向模型开放安全数学计算器 `calculate` |
 
 #### `runtime`
 
@@ -183,14 +200,6 @@ retrieval:
   dense_weight: 1.15
   lexical_weight: 1.0
 
-tools:
-  search_knowledge:
-    enabled: true
-    default_top_k: 5
-    max_top_k: 12
-  calculator:
-    enabled: false
-
 agent:
   max_tool_rounds: 4
   choice_system_prompt: ""
@@ -241,14 +250,10 @@ synonyms:
 | `dense_weight` | float | `1.15` | 向量检索分支权重 |
 | `lexical_weight` | float | `1.0` | SQLite FTS5 BM25 词法分支权重 |
 
-#### `tools` 与 `agent`
+#### `agent` 与 `synonyms`
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `tools.search_knowledge.enabled` | bool | `true` | 是否向模型开放 `search_knowledge` 工具 |
-| `tools.search_knowledge.default_top_k` | int | `5` | 工具默认返回条数 |
-| `tools.search_knowledge.max_top_k` | int | `12` | 工具允许请求的最大返回条数 |
-| `tools.calculator.enabled` | bool | `false` | 是否向模型开放安全数学计算器 `calculate` |
 | `agent.max_tool_rounds` | int | `4` | 允许工具调用的最大轮次；超限后发起 1 次无工具收尾调用 |
 | `agent.choice_system_prompt` | string | `""` | 自定义选择题系统提示词（留空使用内置模板） |
 | `agent.open_system_prompt` | string | `""` | 自定义非选择题系统提示词（留空使用内置模板） |
@@ -265,16 +270,16 @@ synonyms:
 tome config show
 tome config show --key llm_profiles
 tome config show --kb operating_systems
-tome config show --kb operating_systems --key tools
+tome config show --key tools
 
 # 设置点分键（不传 --kb 修改 config.yaml，传 --kb 修改对应 profile.yaml）
 tome config set llm_profiles.openai-default.max_tokens 16384
 tome config set retrieval.prefetch_top_k 10 --kb operating_systems
-tome config set tools.calculator.enabled true --kb operating_systems
+tome config set tools.calculator.enabled true
 
-# 开关工具（等价于修改 tools.<tool_name>.enabled）
-tome config toggle-tool calculator on --kb operating_systems
-tome config toggle-tool calculator off --kb operating_systems
+# 开关工具（修改全局 config.yaml 中的 tools.<tool_name>.enabled）
+tome config toggle-tool calculator on
+tome config toggle-tool calculator off
 
 # 切换默认 LLM profile
 tome config use-llm backup-api

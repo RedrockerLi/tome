@@ -52,13 +52,14 @@ def test_init_and_load_kb_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert (profile.kb_dir / "sources").is_dir()
     assert (profile.kb_dir / "index").is_dir()
     assert (profile.kb_dir / "benchmarks").is_dir()
-    assert profile.tool_enabled("search_knowledge") is True
-    assert profile.tool_enabled("calculator") is False
+    assert gcfg.tool_enabled("search_knowledge") is True
+    assert gcfg.tool_enabled("calculator") is False
+    assert "tools" not in profile.raw
 
-    set_yaml_value(profile.profile_path, "tools.calculator.enabled", True)
-    reloaded = load_kb_profile("os_exam", global_cfg=gcfg)
+    set_yaml_value(gcfg.config_path, "tools.calculator.enabled", True)
+    reloaded = load_global_config(root=tmp_path)
     assert reloaded.tool_enabled("calculator") is True
-    assert get_yaml_value(profile.profile_path, "tools.calculator.enabled") is True
+    assert get_yaml_value(gcfg.config_path, "tools.calculator.enabled") is True
 
 
 def test_cli_config_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -78,8 +79,8 @@ def test_cli_config_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ca
     )
     monkeypatch.chdir(tmp_path)
     assert cli_main(["kb-init", "bio_exam", "--domain", "Cell Biology"]) == 0
-    assert cli_main(["config", "toggle-tool", "calculator", "on", "--kb", "bio_exam"]) == 0
-    assert cli_main(["config", "show", "--kb", "bio_exam", "--key", "tools.calculator.enabled"]) == 0
+    assert cli_main(["config", "toggle-tool", "calculator", "on"]) == 0
+    assert cli_main(["config", "show", "--key", "tools.calculator.enabled"]) == 0
     out = capsys.readouterr().out
     assert "True" in out or "true" in out
     assert cli_main(["config", "use-llm", "b"]) == 0

@@ -29,7 +29,7 @@
 1. parse_question(question_text)
 2. 若 retrieval.prefetch_enabled == true：
      执行 1 次 batched HybridRetriever.prefetch() -> 拼入用户消息
-3. 根据 kb_profile.tools 构建 ToolRegistry（按开关动态注册工具）
+3. 根据全局 config.yaml 中的 tools 构建 ToolRegistry（按开关动态注册工具）
 4. 循环最多 agent.max_tool_rounds 轮：
      调用 OpenAICompatClient.chat_completions(messages, tools=...)
      - 若无 tool_calls：结束循环，取最终正文
@@ -57,8 +57,8 @@
 - 开关：`tools.calculator.enabled`（默认 `false`）
 - 通过命令行一键开关：
   ```bash
-  tome config toggle-tool calculator on --kb operating_systems
-  tome config toggle-tool calculator off --kb operating_systems
+  tome config toggle-tool calculator on
+  tome config toggle-tool calculator off
   ```
 - 基于 Python `ast` 白名单的安全求值器（禁用 `eval`、属性访问、导入、关键字参数）：
   - 运算符：`+`、`-`、`*`、`/`、`//`、`%`、`**`（同时兼容 `×`、`÷`、`−`、`^`）
