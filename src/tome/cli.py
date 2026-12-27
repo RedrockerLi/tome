@@ -220,6 +220,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 limit=args.limit,
                 concurrency=args.concurrency,
                 max_retries=args.max_retries,
+                retry_backoff_sec=args.retry_backoff,
                 dry_run=True,
                 tools_cfg=gcfg.tools,
             )
@@ -245,6 +246,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             limit=args.limit,
             concurrency=args.concurrency,
             max_retries=args.max_retries,
+            retry_backoff_sec=args.retry_backoff,
             resume_dir=Path(args.resume) if args.resume else None,
             dry_run=False,
             tools_cfg=gcfg.tools,
@@ -361,6 +363,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--limit", type=int, default=None)
     p_bench.add_argument("--concurrency", type=int, default=1)
     p_bench.add_argument("--max-retries", type=int, default=2)
+    p_bench.add_argument(
+        "--retry-backoff",
+        type=float,
+        default=2.0,
+        help="Base exponential backoff seconds before retrying retryable errors.",
+    )
     p_bench.add_argument("--resume", default=None, help="Resume an existing run directory.")
     p_bench.add_argument("--dry-run", action="store_true")
     p_bench.set_defaults(func=_cmd_bench)

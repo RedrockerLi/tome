@@ -47,7 +47,7 @@ tome solve --kb <name> [<question> | --file PATH] [--llm PROFILE] [--embedding-b
 
 ### `tome bench`
 ```text
-tome bench --kb <name> --dataset PATH [--llm PROFILE] [--embedding-backend {llama_cpp,openai_api}] [--suites A,B] [--tags X,Y] [--limit N] [--concurrency 4] [--max-retries 2] [--resume DIR] [--dry-run]
+tome bench --kb <name> --dataset PATH [--llm PROFILE] [--embedding-backend {llama_cpp,openai_api}] [--suites A,B] [--tags X,Y] [--limit N] [--concurrency 4] [--max-retries 2] [--retry-backoff 2.0] [--resume DIR] [--dry-run]
 ```
 
 ### `tome config`

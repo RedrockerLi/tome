@@ -62,7 +62,7 @@ tome bench --kb operating_systems \
   --concurrency 4 \
   --max-retries 2
 
-# 4. 断点续跑（跳过 results.jsonl 中已完成 ID）
+# 4. 断点续跑（跳过已完成题目，自动重跑 retryable_error 并覆盖旧错误行）
 tome bench --kb operating_systems \
   --dataset kb/operating_systems/benchmarks/os_bench.jsonl \
   --resume runs/operating_systems_20261227_210000
@@ -79,7 +79,8 @@ tome bench --kb operating_systems \
 | `--limit` | 截取过滤后的前 `N` 题 | 全部 |
 | `--concurrency` | 并发线程数 | `4` |
 | `--max-retries` | 仅对 `retryable_error` 自动重试的最大次数 | `2` |
-| `--resume` | 指定已有运行目录进行断点续跑 | 无 |
+| `--retry-backoff` | 重试 `retryable_error` 前的指数退避基数（秒，上限 `30.0`） | `2.0` |
+| `--resume` | 指定已有运行目录断点续跑，跳过已完成项，自动重跑 `retryable_error` 并覆盖 `results.jsonl` 中对应的旧错误行 | 无 |
 | `--dry-run` | 仅校验环境与题库，不执行求解 | `false` |
 
 ---

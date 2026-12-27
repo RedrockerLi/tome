@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
@@ -18,19 +20,34 @@ from .grading import ChoiceExactGrader, Grader
 from .metrics import write_reports
 from .schema import format_item_prompt, load_benchmark
 
+_MAX_RETRY_BACKOFF_SEC = 30.0
 
-def _read_existing_results(path: Path) -> dict[str, dict[str, Any]]:
+
+def _read_existing_results(path: Path) -> tuple[dict[str, dict[str, Any]], bool]:
     if not path.is_file():
-        return {}
+        return {}, False
     done: dict[str, dict[str, Any]] = {}
+    had_duplicates = False
     for line in path.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if not line:
             continue
         row = json.loads(line)
         if isinstance(row, dict) and row.get("id"):
-            done[str(row["id"])] = row
-    return done
+            item_id = str(row["id"])
+            if item_id in done:
+                had_duplicates = True
+            done[item_id] = row
+    return done, had_duplicates
+
+
+def _write_results_atomic(path: Path, records: Iterable[dict[str, Any]]) -> None:
+    tmp_path = path.with_name(f"{path.name}.tmp")
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        fh.flush()
+    os.replace(tmp_path, path)
 
 
 def _tool_enabled(tools_cfg: dict[str, Any], tool_name: str) -> bool:
@@ -52,6 +69,7 @@ def _sanitize_meta(
     limit: int | None,
     concurrency: int,
     max_retries: int,
+    retry_backoff_sec: float,
     tools_cfg: dict[str, Any],
 ) -> dict[str, Any]:
     """Build sanitized metadata without ever storing API keys or secrets."""
@@ -72,6 +90,7 @@ def _sanitize_meta(
         "limit": limit,
         "concurrency": concurrency,
         "max_retries": max_retries,
+        "retry_backoff_sec": retry_backoff_sec,
     }
 
 
@@ -122,13 +141,21 @@ def _solve_with_retry(
     grader: Grader,
     max_retries: int,
     log: Callable[[str], None],
+    retry_backoff_sec: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     rec = _solve_one(item, solver, grader)
     attempts = 1
+    base_backoff = max(0.0, float(retry_backoff_sec))
     for idx in range(1, max_retries + 1):
         if rec.get("error_type") != "retryable_error":
             break
-        log(f"  [retry {idx}/{max_retries}] {item.id}: {rec.get('error')}")
+        delay = min(_MAX_RETRY_BACKOFF_SEC, base_backoff * (2 ** (idx - 1))) if base_backoff > 0 else 0.0
+        if delay > 0:
+            log(f"  [retry {idx}/{max_retries}] {item.id} | wait {delay:g}s | {rec.get('error')}")
+            sleep_fn(delay)
+        else:
+            log(f"  [retry {idx}/{max_retries}] {item.id}: {rec.get('error')}")
         rec = _solve_one(item, solver, grader)
         attempts += 1
         rec["attempts"] = attempts
@@ -170,13 +197,16 @@ def run_benchmark(
     limit: int | None = None,
     concurrency: int = 4,
     max_retries: int = 2,
+    retry_backoff_sec: float = 2.0,
     resume_dir: Path | None = None,
     dry_run: bool = False,
     tools_cfg: dict[str, Any] | None = None,
     grader: Grader | None = None,
     log_fn: Callable[[str], None] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
     log = log_fn or (lambda msg: print(msg, flush=True))
+    eff_sleep = sleep_fn or time.sleep
     eff_tools = tools_cfg if tools_cfg is not None else DEFAULT_TOOLS
     items = load_benchmark(dataset_path, suites=suites, tags=tags, limit=limit)
     meta = _sanitize_meta(
@@ -190,6 +220,7 @@ def run_benchmark(
         limit=limit,
         concurrency=max(1, int(concurrency)),
         max_retries=max(0, int(max_retries)),
+        retry_backoff_sec=max(0.0, float(retry_backoff_sec)),
         tools_cfg=eff_tools,
     )
 
@@ -223,15 +254,47 @@ def run_benchmark(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
-    existing = _read_existing_results(results_path) if resume_dir is not None else {}
-    pending = [it for it in items if it.id not in existing]
+    existing: dict[str, dict[str, Any]] = {}
+    had_duplicates = False
+    if resume_dir is not None:
+        existing, had_duplicates = _read_existing_results(results_path)
+
+    completed_existing = {
+        item_id: rec
+        for item_id, rec in existing.items()
+        if rec.get("error_type") != "retryable_error"
+    }
+    retryable_existing = {
+        item_id: rec
+        for item_id, rec in existing.items()
+        if rec.get("error_type") == "retryable_error"
+    }
+    pending = [it for it in items if it.id not in completed_existing]
+    retry_ids = {it.id for it in pending if it.id in retryable_existing}
+    retained_records = {
+        item_id: rec
+        for item_id, rec in existing.items()
+        if item_id not in retry_ids
+    }
+    if resume_dir is not None and (retry_ids or had_duplicates):
+        _write_results_atomic(results_path, retained_records.values())
+
     if existing:
-        log(f"[bench] Resuming in {run_dir} | {len(existing)} done | {len(pending)} pending | concurrency={meta['concurrency']}")
+        if retry_ids:
+            log(
+                f"[bench] Resuming in {run_dir} | {len(completed_existing)} done | "
+                f"{len(pending)} pending | {len(retry_ids)} retryable | concurrency={meta['concurrency']}"
+            )
+        else:
+            log(
+                f"[bench] Resuming in {run_dir} | {len(completed_existing)} done | "
+                f"{len(pending)} pending | concurrency={meta['concurrency']}"
+            )
     else:
         log(f"[bench] Starting run in {run_dir} | {len(pending)} items | concurrency={meta['concurrency']}")
 
     write_lock = threading.Lock()
-    records_by_id: dict[str, dict[str, Any]] = dict(existing)
+    records_by_id: dict[str, dict[str, Any]] = dict(retained_records)
 
     def _record(rec: dict[str, Any]) -> None:
         with write_lock:
@@ -243,14 +306,31 @@ def run_benchmark(
     total_pending = len(pending)
     if meta["concurrency"] <= 1 or total_pending <= 1:
         for it in pending:
-            rec = _solve_with_retry(it, solver, eff_grader, meta["max_retries"], log)
+            rec = _solve_with_retry(
+                it,
+                solver,
+                eff_grader,
+                meta["max_retries"],
+                log,
+                retry_backoff_sec=meta["retry_backoff_sec"],
+                sleep_fn=eff_sleep,
+            )
             _record(rec)
             done_count += 1
             log(_format_progress_line(done_count, total_pending, it.id, rec))
     else:
         with ThreadPoolExecutor(max_workers=meta["concurrency"]) as pool:
             futs = {
-                pool.submit(_solve_with_retry, it, solver, eff_grader, meta["max_retries"], log): it
+                pool.submit(
+                    _solve_with_retry,
+                    it,
+                    solver,
+                    eff_grader,
+                    meta["max_retries"],
+                    log,
+                    meta["retry_backoff_sec"],
+                    eff_sleep,
+                ): it
                 for it in pending
             }
             for fut in as_completed(futs):
