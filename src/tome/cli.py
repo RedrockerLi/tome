@@ -223,6 +223,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 retry_backoff_sec=args.retry_backoff,
                 dry_run=True,
                 tools_cfg=gcfg.tools,
+                stream=bool(args.stream),
             )
             return 0
         finally:
@@ -250,6 +251,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             resume_dir=Path(args.resume) if args.resume else None,
             dry_run=False,
             tools_cfg=gcfg.tools,
+            stream=bool(args.stream),
         )
         return 0
     finally:
@@ -350,7 +352,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_solve.add_argument("--file", default="", help="Read question text from a file.")
     p_solve.add_argument("--llm", default=None, help="LLM profile name from config.yaml.")
     p_solve.add_argument("--embedding-backend", choices=["llama_cpp", "openai_api"], default=None)
-    p_solve.add_argument("--stream", action="store_true")
+    p_solve.add_argument(
+        "--stream",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use SSE streaming for LLM responses (enabled by default; pass --no-stream to disable).",
+    )
     p_solve.set_defaults(func=_cmd_solve)
 
     p_bench = sub.add_parser("bench", help="Run concurrent batch benchmark evaluation.")
@@ -371,6 +378,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_bench.add_argument("--resume", default=None, help="Resume an existing run directory.")
     p_bench.add_argument("--dry-run", action="store_true")
+    p_bench.add_argument(
+        "--stream",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use SSE streaming for LLM responses (enabled by default; pass --no-stream to disable).",
+    )
     p_bench.set_defaults(func=_cmd_bench)
 
     p_cfg = sub.add_parser("config", help="Inspect or modify YAML configuration.")

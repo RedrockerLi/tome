@@ -42,12 +42,12 @@ tome search --kb <name> <query> [--top-k 5] [--collection all] [--lexical-only] 
 
 ### `tome solve`
 ```text
-tome solve --kb <name> [<question> | --file PATH] [--llm PROFILE] [--embedding-backend {llama_cpp,openai_api}] [--stream]
+tome solve --kb <name> [<question> | --file PATH] [--llm PROFILE] [--embedding-backend {llama_cpp,openai_api}] [--stream | --no-stream]
 ```
 
 ### `tome bench`
 ```text
-tome bench --kb <name> --dataset PATH [--llm PROFILE] [--embedding-backend {llama_cpp,openai_api}] [--suites A,B] [--tags X,Y] [--limit N] [--concurrency 4] [--max-retries 2] [--retry-backoff 2.0] [--resume DIR] [--dry-run]
+tome bench --kb <name> --dataset PATH [--llm PROFILE] [--embedding-backend {llama_cpp,openai_api}] [--suites A,B] [--tags X,Y] [--limit N] [--concurrency 4] [--max-retries 2] [--retry-backoff 2.0] [--resume DIR] [--dry-run] [--stream | --no-stream]
 ```
 
 ### `tome config`

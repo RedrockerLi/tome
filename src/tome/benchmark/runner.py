@@ -71,6 +71,7 @@ def _sanitize_meta(
     max_retries: int,
     retry_backoff_sec: float,
     tools_cfg: dict[str, Any],
+    stream: bool = True,
 ) -> dict[str, Any]:
     """Build sanitized metadata without ever storing API keys or secrets."""
     return {
@@ -91,6 +92,7 @@ def _sanitize_meta(
         "concurrency": concurrency,
         "max_retries": max_retries,
         "retry_backoff_sec": retry_backoff_sec,
+        "stream": bool(stream),
     }
 
 
@@ -98,6 +100,7 @@ def _solve_one(
     item: BenchmarkItem,
     solver: TomeSolver,
     grader: Grader,
+    stream: bool = True,
 ) -> dict[str, Any]:
     q_text = format_item_prompt(item)
     t0 = time.monotonic()
@@ -106,7 +109,7 @@ def _solve_one(
     error_exc: BaseException | None = None
 
     try:
-        result = solver.solve(q_text)
+        result = solver.solve(q_text, stream=stream)
     except Exception as exc:  # noqa: BLE001
         error_exc = exc
         error = f"{type(exc).__name__}: {str(exc)[:300]}"
@@ -143,8 +146,9 @@ def _solve_with_retry(
     log: Callable[[str], None],
     retry_backoff_sec: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    stream: bool = True,
 ) -> dict[str, Any]:
-    rec = _solve_one(item, solver, grader)
+    rec = _solve_one(item, solver, grader, stream=stream)
     attempts = 1
     base_backoff = max(0.0, float(retry_backoff_sec))
     for idx in range(1, max_retries + 1):
@@ -156,7 +160,7 @@ def _solve_with_retry(
             sleep_fn(delay)
         else:
             log(f"  [retry {idx}/{max_retries}] {item.id}: {rec.get('error')}")
-        rec = _solve_one(item, solver, grader)
+        rec = _solve_one(item, solver, grader, stream=stream)
         attempts += 1
         rec["attempts"] = attempts
     return rec
@@ -204,6 +208,7 @@ def run_benchmark(
     grader: Grader | None = None,
     log_fn: Callable[[str], None] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
+    stream: bool = True,
 ) -> dict[str, Any]:
     log = log_fn or (lambda msg: print(msg, flush=True))
     eff_sleep = sleep_fn or time.sleep
@@ -222,6 +227,7 @@ def run_benchmark(
         max_retries=max(0, int(max_retries)),
         retry_backoff_sec=max(0.0, float(retry_backoff_sec)),
         tools_cfg=eff_tools,
+        stream=bool(stream),
     )
 
     if dry_run:
@@ -314,6 +320,7 @@ def run_benchmark(
                 log,
                 retry_backoff_sec=meta["retry_backoff_sec"],
                 sleep_fn=eff_sleep,
+                stream=meta["stream"],
             )
             _record(rec)
             done_count += 1
@@ -330,6 +337,7 @@ def run_benchmark(
                     log,
                     meta["retry_backoff_sec"],
                     eff_sleep,
+                    meta["stream"],
                 ): it
                 for it in pending
             }

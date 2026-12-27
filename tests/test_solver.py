@@ -26,10 +26,10 @@ class FakeLLM:
         *,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] = "auto",
-        stream: bool = False,
+        stream: bool = True,
         on_delta=None,
     ) -> ChatResponse:
-        self.calls.append({"messages": list(messages), "tools": tools})
+        self.calls.append({"messages": list(messages), "tools": tools, "stream": stream})
         return self._responses.pop(0)
 
 
@@ -81,6 +81,7 @@ def test_solver_direct_answer(tmp_path: Path) -> None:
         assert res.pick == "A"
         assert res.tool_rounds == 0
         assert res.usage.total_tokens == 15
+        assert llm.calls[0]["stream"] is True
         # Calculator must not be exposed when disabled.
         tool_names = [t["function"]["name"] for t in (llm.calls[0]["tools"] or [])]
         assert "search_knowledge" in tool_names

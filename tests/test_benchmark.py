@@ -18,8 +18,10 @@ class MockSolver:
     def __init__(self, behaviors: dict[str, list[Any]]) -> None:
         self.behaviors = behaviors
         self.call_counts: dict[str, int] = {}
+        self.stream_calls: list[bool] = []
 
-    def solve(self, question_text: str, stream: bool = False, on_event=None) -> SolveResult:
+    def solve(self, question_text: str, stream: bool = True, on_event=None) -> SolveResult:
+        self.stream_calls.append(stream)
         # Identify item by stem token Q1/Q2/Q3.
         key = next(k for k in self.behaviors if k in question_text)
         idx = self.call_counts.get(key, 0)
@@ -463,3 +465,44 @@ def test_benchmark_retry_exponential_backoff(tmp_path: Path) -> None:
         sleep_fn=sleeps_cap.append,
     )
     assert sleeps_cap == [20.0, 30.0]
+
+
+def test_benchmark_stream_default_and_opt_out(tmp_path: Path) -> None:
+    dir_default = tmp_path / "stream_default"
+    gcfg_d, profile_d, ds_d, llm_prof_d = _setup_kb_and_dataset(dir_default)
+    solver_d = MockSolver(
+        {"Q1": [SolveResult(status="done", answer="ok", pick="A", usage=ChatUsage(1, 1, 2))]}
+    )
+    out_d = run_benchmark(
+        kb_profile=profile_d,
+        dataset_path=ds_d,
+        runs_dir=gcfg_d.runs_dir,
+        solver=solver_d,  # type: ignore[arg-type]
+        llm_profile=llm_prof_d,
+        limit=1,
+        concurrency=1,
+        log_fn=lambda _: None,
+    )
+    assert solver_d.stream_calls == [True]
+    meta_d = json.loads((Path(out_d["run_dir"]) / "meta.json").read_text(encoding="utf-8"))
+    assert meta_d["stream"] is True
+
+    dir_off = tmp_path / "stream_off"
+    gcfg_o, profile_o, ds_o, llm_prof_o = _setup_kb_and_dataset(dir_off)
+    solver_o = MockSolver(
+        {"Q1": [SolveResult(status="done", answer="ok", pick="A", usage=ChatUsage(1, 1, 2))]}
+    )
+    out_o = run_benchmark(
+        kb_profile=profile_o,
+        dataset_path=ds_o,
+        runs_dir=gcfg_o.runs_dir,
+        solver=solver_o,  # type: ignore[arg-type]
+        llm_profile=llm_prof_o,
+        limit=1,
+        concurrency=1,
+        stream=False,
+        log_fn=lambda _: None,
+    )
+    assert solver_o.stream_calls == [False]
+    meta_o = json.loads((Path(out_o["run_dir"]) / "meta.json").read_text(encoding="utf-8"))
+    assert meta_o["stream"] is False

@@ -28,6 +28,7 @@ def test_sync_response_with_think_and_tool_calls() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/chat/completions"
         assert request.headers["Authorization"] == "Bearer sk-test-key"
+        assert json.loads(request.content)["stream"] is False
         return httpx.Response(
             200,
             json={
@@ -55,7 +56,7 @@ def test_sync_response_with_think_and_tool_calls() -> None:
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     llm = OpenAICompatClient(_profile(), http_client=client)
-    resp = llm.chat_completions([{"role": "user", "content": "hi"}])
+    resp = llm.chat_completions([{"role": "user", "content": "hi"}], stream=False)
     assert resp.content == "Need lookup"
     assert resp.reasoning == "checking"
     assert resp.finish_reason == "tool_calls"
@@ -76,7 +77,10 @@ def test_sse_stream_accumulates_tool_calls_and_reasoning() -> None:
     ]
     body = "\n\n".join(sse_lines) + "\n\n"
 
-    def handler(_: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body_json = json.loads(request.content)
+        assert body_json["stream"] is True
+        assert body_json["stream_options"] == {"include_usage": True}
         return httpx.Response(200, text=body, headers={"Content-Type": "text/event-stream"})
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
@@ -84,7 +88,6 @@ def test_sse_stream_accumulates_tool_calls_and_reasoning() -> None:
     deltas: list[dict[str, str]] = []
     resp = llm.chat_completions(
         [{"role": "user", "content": "2+2"}],
-        stream=True,
         on_delta=deltas.append,
     )
     assert resp.reasoning == "step1"
@@ -109,3 +112,23 @@ def test_error_classification() -> None:
         make_client(503).chat_completions([{"role": "user", "content": "x"}])
     with pytest.raises(NonRetryableAPIError):
         make_client(401).chat_completions([{"role": "user", "content": "x"}])
+
+
+def test_sse_stream_mid_stream_error_raises_retryable() -> None:
+    body = 'data: {"error": {"message": "upstream busy"}}\n\ndata: [DONE]\n\n'
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, text=body, headers={"Content-Type": "text/event-stream"})
+    )
+    llm = OpenAICompatClient(_profile(), http_client=httpx.Client(transport=transport))
+    with pytest.raises(RetryableAPIError, match="upstream busy"):
+        llm.chat_completions([{"role": "user", "content": "x"}])
+
+
+def test_sse_stream_empty_choices_raises_retryable() -> None:
+    body = "data: [DONE]\n\n"
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, text=body, headers={"Content-Type": "text/event-stream"})
+    )
+    llm = OpenAICompatClient(_profile(), http_client=httpx.Client(transport=transport))
+    with pytest.raises(RetryableAPIError, match="without any choices"):
+        llm.chat_completions([{"role": "user", "content": "x"}])

@@ -99,7 +99,7 @@ registry.register(
 ## 5. LLM 客户端与流式/思考兼容
 
 `OpenAICompatClient`（`src/tome/llm/client.py`）支持任意 OpenAI-compatible `/chat/completions` 接口：
-- **非流式与 SSE 流式**：流式模式下按 `index` 自动累积分片 `delta.tool_calls`（`id`、`name`、`arguments`），并通过 `on_delta` 回调实时输出 `content` 与 `reasoning`；
+- **默认 SSE 流式与可选非流式**：`OpenAICompatClient` 与 `TomeSolver` 默认使用 SSE 流式（`stream=True`），也可通过 `stream=False` 或 CLI `--no-stream` 切换为非流式；流式模式下按 `index` 自动累积分片 `delta.tool_calls`（`id`、`name`、`arguments`），并通过 `on_delta` 回调实时输出 `content` 与 `reasoning`；
 - **思考内容分离**：同时兼容 `reasoning_content` / `reasoning` 字段以及正文中的 `<think>...</think>` 标签，剥离后存入 `ChatResponse.reasoning`；
 - **异常分类**：
   - `RetryableAPIError`：超时、传输错误、HTTP `408` / `425` / `429` / `500` / `502` / `503` / `504`
@@ -113,8 +113,11 @@ registry.register(
 # 直接传入题目文本
 tome solve --kb operating_systems "关于虚拟内存分页机制，下列正确的是？\nA. 按需分页\nB. 无需页表"
 
-# 从文件读取完整题目，启用流式输出并指定模型 profile
-tome solve --kb operating_systems --file question.txt --llm openai-default --stream
+# 从文件读取完整题目，默认流式输出并指定模型 profile
+tome solve --kb operating_systems --file question.txt --llm openai-default
+
+# 关闭流式输出
+tome solve --kb operating_systems --file question.txt --llm openai-default --no-stream
 ```
 
 标准输出打印最终答案；标准错误打印工具调用轨迹、`status`、`pick`、`tool_rounds`、`tool_calls`、`tokens`、`elapsed` 与引用来源列表。

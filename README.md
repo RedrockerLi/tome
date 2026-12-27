@@ -126,8 +126,8 @@ tome search --kb operating_systems "关键词" --lexical-only --json
 # 直接传题目文本
 tome solve --kb operating_systems "关于虚拟内存分页机制的说法，下列正确的是？\nA. ...\nB. ..."
 
-# 从文件读取题目并启用流式输出、指定 LLM profile
-tome solve --kb operating_systems --file question.txt --llm openai-default --stream
+# 从文件读取题目并指定 LLM profile（默认启用流式输出，可传 --no-stream 关闭）
+tome solve --kb operating_systems --file question.txt --llm openai-default
 ```
 
 ### 命令行修改配置

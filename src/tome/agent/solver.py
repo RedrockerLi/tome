@@ -65,7 +65,7 @@ class TomeSolver:
         self,
         question_text: str,
         *,
-        stream: bool = False,
+        stream: bool = True,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> SolveResult:
         t0 = time.monotonic()
@@ -114,7 +114,7 @@ class TomeSolver:
                     messages,
                     tools=None,
                     stream=stream,
-                    on_delta=_delta_cb if stream else None,
+                    on_delta=_delta_cb if (stream and on_event is not None) else None,
                 )
                 total_usage.add(resp.usage)
                 final_content = resp.content
@@ -127,7 +127,7 @@ class TomeSolver:
                         tools=openai_tools,
                         tool_choice="auto",
                         stream=stream,
-                        on_delta=_delta_cb if stream else None,
+                        on_delta=_delta_cb if (stream and on_event is not None) else None,
                     )
                     total_usage.add(resp.usage)
                     if resp.reasoning:
@@ -182,7 +182,7 @@ class TomeSolver:
                         messages,
                         tools=None,
                         stream=stream,
-                        on_delta=_delta_cb if stream else None,
+                        on_delta=_delta_cb if (stream and on_event is not None) else None,
                     )
                     total_usage.add(resp.usage)
                     final_content = resp.content

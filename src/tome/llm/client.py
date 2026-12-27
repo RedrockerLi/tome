@@ -130,7 +130,7 @@ class OpenAICompatClient:
         *,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] = "auto",
-        stream: bool = False,
+        stream: bool = True,
     ) -> dict[str, Any]:
         if not self.profile.model:
             raise NonRetryableAPIError(f"LLM profile '{self.profile.name}' has no model configured.")
@@ -156,7 +156,7 @@ class OpenAICompatClient:
         *,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] = "auto",
-        stream: bool = False,
+        stream: bool = True,
         on_delta: Callable[[dict[str, str]], None] | None = None,
     ) -> ChatResponse:
         url = f"{self.base_url}/chat/completions"
@@ -237,6 +237,7 @@ class OpenAICompatClient:
         tc_acc: dict[int, dict[str, str]] = {}
         finish_reason = "stop"
         usage = ChatUsage()
+        saw_choice = False
 
         with self._client.stream("POST", url, headers=headers, json=payload) as resp:
             if resp.status_code < 200 or resp.status_code >= 300:
@@ -255,12 +256,18 @@ class OpenAICompatClient:
                 except ValueError:
                     continue
 
+                err = chunk.get("error")
+                if err:
+                    err_msg = err.get("message") if isinstance(err, dict) else str(err)
+                    raise RetryableAPIError(f"Stream error: {err_msg or err}")
+
                 if chunk.get("usage"):
                     usage = _parse_usage(chunk["usage"])
 
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
+                saw_choice = True
                 choice = choices[0]
                 if choice.get("finish_reason"):
                     finish_reason = str(choice["finish_reason"])
@@ -290,6 +297,9 @@ class OpenAICompatClient:
                         slot["name"] += str(fn["name"])
                     if fn.get("arguments"):
                         slot["arguments"] += str(fn["arguments"])
+
+        if not saw_choice:
+            raise RetryableAPIError("API stream ended without any choices.")
 
         clean_content, reasoning = extract_think_blocks(
             "".join(content_parts), "".join(reasoning_parts)
