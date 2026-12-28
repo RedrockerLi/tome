@@ -46,7 +46,12 @@ class TomeSolver:
             return False
         return bool(cfg.get("enabled", False))
 
-    def _build_registry(self, tool_sources: list[dict[str, Any]]) -> ToolRegistry:
+    def _build_registry(
+        self,
+        tool_sources: list[dict[str, Any]],
+        *,
+        seen_chunk_ids: set[str] | None = None,
+    ) -> ToolRegistry:
         registry = ToolRegistry()
         if self._tool_enabled("search_knowledge"):
             registry.register(
@@ -55,6 +60,7 @@ class TomeSolver:
                     self.profile,
                     tool_sources,
                     tools_cfg=self.tools_cfg,
+                    seen_chunk_ids=seen_chunk_ids,
                 )
             )
         if self._tool_enabled("calculator"):
@@ -81,7 +87,8 @@ class TomeSolver:
             emit({"event": "sources", "stage": "prefetch", "items": prefetch_sources})
 
         tool_sources: list[dict[str, Any]] = []
-        registry = self._build_registry(tool_sources)
+        seen_chunk_ids = {str(s["chunk_id"]) for s in prefetch_sources if s.get("chunk_id")}
+        registry = self._build_registry(tool_sources, seen_chunk_ids=seen_chunk_ids)
         openai_tools = registry.openai_tools()
         enabled_names = registry.names()
 
@@ -180,7 +187,8 @@ class TomeSolver:
                     messages.append({"role": "user", "content": wrap_msg})
                     resp = self.llm.chat_completions(
                         messages,
-                        tools=None,
+                        tools=openai_tools,
+                        tool_choice="none",
                         stream=stream,
                         on_delta=_delta_cb if (stream and on_event is not None) else None,
                     )

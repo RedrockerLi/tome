@@ -32,7 +32,14 @@ class FakeLLM:
         stream: bool = True,
         on_delta=None,
     ) -> ChatResponse:
-        self.calls.append({"messages": list(messages), "tools": tools, "stream": stream})
+        self.calls.append(
+            {
+                "messages": list(messages),
+                "tools": tools,
+                "tool_choice": tool_choice,
+                "stream": stream,
+            }
+        )
         return self._responses.pop(0)
 
 
@@ -59,6 +66,11 @@ def _setup_kb(tmp_path: Path, *, calc_enabled: bool = True, max_rounds: int = 4)
         "## choose | Binomial Coefficient\n\nC(n, k) = n! / (k! * (n-k)!)\n",
         encoding="utf-8",
     )
+    (cards / "perm.md").write_text(
+        "## perm | Permutation Formula\n\nP(n, k) = n! / (n-k)! distinct arrangements.\n",
+        encoding="utf-8",
+    )
+    set_yaml_value(profile.profile_path, "retrieval.prefetch_top_k", 1)
     emb = HashEmbeddingBackend()
     build_kb("math_exam", gcfg, full=True, embedding_backend=emb)
     reloaded = load_kb_profile("math_exam", global_cfg=gcfg)
@@ -103,7 +115,7 @@ def test_solver_search_and_calculator_tools(tmp_path: Path) -> None:
                         ToolCall(
                             id="t1",
                             name="search_knowledge",
-                            arguments_json=json.dumps({"query": "binomial", "collection": "formulas"}),
+                            arguments_json=json.dumps({"query": "permutation arrangements", "collection": "formulas"}),
                         ),
                         ToolCall(
                             id="t2",
@@ -150,8 +162,44 @@ def test_solver_max_tool_rounds_wrapup(tmp_path: Path) -> None:
         res = solver.solve("1+1=?\nA. 2\nB. 3")
         assert res.pick == "A"
         assert res.tool_rounds == 2
-        # Final forced wrap-up call must pass tools=None.
-        assert llm.calls[-1]["tools"] is None
+        # Final forced wrap-up call keeps tools schema for KV cache while disallowing tool calls.
+        assert llm.calls[-1]["tools"] is not None
+        assert llm.calls[-1]["tool_choice"] == "none"
+    finally:
+        store.close()
+
+
+def test_solver_deduplicates_prefetched_chunks_in_tool_calls(tmp_path: Path) -> None:
+    gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=False)
+    try:
+        llm = FakeLLM(
+            [
+                ChatResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="t1",
+                            name="search_knowledge",
+                            arguments_json=json.dumps({"query": "binomial coefficient", "top_k": 1}),
+                        )
+                    ],
+                    usage=ChatUsage(10, 5, 15),
+                ),
+                ChatResponse(
+                    content="A 正确，B 错误。\n最终答案 A",
+                    usage=ChatUsage(12, 4, 16),
+                ),
+            ]
+        )
+        solver = TomeSolver(profile, retriever, llm, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
+        res = solver.solve("Which formula is binomial C(n,k)?\nA. n!/(k!(n-k)!)\nB. n^k")
+        assert res.pick == "A"
+        tool_msg = next(m for m in llm.calls[1]["messages"] if m["role"] == "tool")
+        payload = json.loads(tool_msg["content"])
+        assert payload["skipped_duplicates"] >= 1
+        assert "note" in payload
+        prefetch_ids = {s["chunk_id"] for s in res.prefetch_sources}
+        returned_ids = {r["chunk_id"] for r in payload["results"]}
+        assert not (prefetch_ids & returned_ids)
     finally:
         store.close()
 

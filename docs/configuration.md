@@ -248,6 +248,7 @@ synonyms:
 | `per_option_prefetch` | bool | `true` | 选择题预检索时是否为实质性选项构造子查询 |
 | `prefetch_top_k` | int | `8` | 预检索最终保留的最大片段数 |
 | `prefetch_char_budget` | int | `6000` | 预检索拼入提示词的总字符预算 |
+| `tool_char_budget` | int | `4000` | 单次 `search_knowledge` 工具调用返回正文的总字符预算（最小 `500`） |
 | `per_snippet_chars` | int | `1000` | 单个检索片段最大字符数（预检索与工具返回共用） |
 | `rrf_k` | float | `40` | RRF 平滑常数 `1 / (rrf_k + rank)` |
 | `dense_weight` | float | `1.15` | 向量检索分支权重 |

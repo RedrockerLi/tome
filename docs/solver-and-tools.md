@@ -35,7 +35,7 @@
      - 若无 tool_calls：结束循环，取最终正文
      - 若有 tool_calls：逐个执行工具，回填 role="tool" 消息并记录 ToolTraceEntry
 5. 若达到轮次上限仍有未决 tool_calls：
-     追加收尾提示并发起 1 次 tools=None 的最终调用
+     追加收尾提示，并携带相同的 `tools` 定义与 `tool_choice="none"` 发起 1 次最终调用（保持提示前缀不变以复用 KV cache，同时禁止继续调用工具）
 6. 选择题执行 normalize_choice_answer()，返回 SolveResult
 ```
 
@@ -51,7 +51,7 @@
   - `query`（必填，string）：检索查询（概念、公式、API、条款或单个选项）
   - `top_k`（可选，integer）：返回条数，范围 `1..max_top_k`（默认 `default_top_k`）
   - `collection`（可选，string）：动态枚举 `["all", ...当前知识库实际存在的集合]`
-- 特性：当前知识库的集合名称、条目数与 `profile.yaml` 中的 `description` 会自动注入工具描述；所有新命中的来源都会追加到 `tool_sources`。
+- 特性：当前知识库的集合名称、条目数与 `profile.yaml` 中的 `description` 会自动注入工具描述；自动跳过预检索或前序工具调用中已返回过的 `chunk_id`（并在返回中附 `skipped_duplicates`、`skipped_titles` 与提示），按 `retrieval.tool_char_budget`（默认 `4000`）限制单次工具返回的正文总长度（超限置 `truncated_by_budget: true`）；所有新命中的来源都会追加到 `tool_sources`。
 
 ### `calculate`
 - 开关：`tools.calculator.enabled`（默认 `false`）

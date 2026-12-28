@@ -24,6 +24,7 @@ DEFAULT_RETRIEVAL: dict[str, Any] = {
     "per_option_prefetch": True,
     "prefetch_top_k": 8,
     "prefetch_char_budget": 6000,
+    "tool_char_budget": 4000,
     "per_snippet_chars": 1000,
     "rrf_k": 40,
     "dense_weight": 1.15,
