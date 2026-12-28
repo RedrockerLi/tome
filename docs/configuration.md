@@ -103,6 +103,9 @@ runtime:
 | `timeout_sec` | float | `120.0` | 单次请求超时时间（秒） |
 | `temperature` | float | `0.0` | 采样温度 |
 | `max_tokens` | int | `4096` | 单次响应最大输出 token（思考模型同时包含思维链与正文） |
+| `max_retries` | int | `5` | 单次 LLM 请求遇到可重试错误时的自动重试次数 |
+| `retry_backoff_sec` | float | `2.0` | 单次请求重试的指数退避基数（秒）；`429`/`503` 自动抬高基数至 `max(base * 2.5, 5.0)` |
+| `retry_max_backoff_sec` | float | `60.0` | 单次请求指数退避上限（秒） |
 | `extra_body` | object | `{}` | 直接合并进请求 JSON 顶层的扩展字段（如 `chat_template_kwargs`、`top_p`） |
 
 **`max_tokens` 与思考模式建议**：

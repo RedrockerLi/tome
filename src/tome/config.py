@@ -58,6 +58,9 @@ class LLMProfileConfig:
     timeout_sec: float = 120.0
     temperature: float = 0.0
     max_tokens: int = 4096
+    max_retries: int = 5
+    retry_backoff_sec: float = 2.0
+    retry_max_backoff_sec: float = 60.0
     extra_body: dict[str, Any] = field(default_factory=dict)
 
 
@@ -277,6 +280,9 @@ def resolve_llm_profile(global_cfg: GlobalConfig, profile_name: str | None = Non
         timeout_sec=float(entry.get("timeout_sec", 120.0)),
         temperature=float(entry.get("temperature", 0.0)),
         max_tokens=int(entry.get("max_tokens", 4096)),
+        max_retries=max(0, int(entry.get("max_retries", 5))),
+        retry_backoff_sec=max(0.0, float(entry.get("retry_backoff_sec", 2.0))),
+        retry_max_backoff_sec=max(0.0, float(entry.get("retry_max_backoff_sec", 60.0))),
         extra_body=copy.deepcopy(extra) if isinstance(extra, dict) else {},
     )
 

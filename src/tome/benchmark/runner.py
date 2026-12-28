@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from tome.agent.solver import TomeSolver
 from tome.config import DEFAULT_TOOLS, KBProfile, LLMProfileConfig
+from tome.llm.client import RetryableAPIError
 from tome.models import BenchmarkItem, SolveResult
 
 from .grading import ChoiceExactGrader, Grader
@@ -21,6 +22,7 @@ from .metrics import write_reports
 from .schema import format_item_prompt, load_benchmark
 
 _MAX_RETRY_BACKOFF_SEC = 30.0
+_MAX_RETRY_AFTER_SEC = 120.0
 
 
 def _read_existing_results(path: Path) -> tuple[dict[str, dict[str, Any]], bool]:
@@ -96,28 +98,32 @@ def _sanitize_meta(
     }
 
 
-def _solve_one(
+def _solve_one_with_meta(
     item: BenchmarkItem,
     solver: TomeSolver,
     grader: Grader,
     stream: bool = True,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], float | None]:
     q_text = format_item_prompt(item)
     t0 = time.monotonic()
     result: SolveResult | None = None
     error = ""
     error_exc: BaseException | None = None
+    retry_after: float | None = None
 
     try:
         result = solver.solve(q_text, stream=stream)
     except Exception as exc:  # noqa: BLE001
         error_exc = exc
-        error = f"{type(exc).__name__}: {str(exc)[:300]}"
+        if isinstance(exc, RetryableAPIError):
+            retry_after = exc.retry_after
+        err_text = " ".join(str(exc).split())[:300]
+        error = f"{type(exc).__name__}: {err_text}"
 
     elapsed = round(result.elapsed_sec if result else (time.monotonic() - t0), 3)
     graded = grader.grade(item, result, error=error, error_exc=error_exc)
 
-    return {
+    rec = {
         "id": item.id,
         "suite": item.suite,
         "kind": item.kind,
@@ -136,6 +142,17 @@ def _solve_one(
         "attempts": 1,
         **graded,
     }
+    return rec, retry_after
+
+
+def _solve_one(
+    item: BenchmarkItem,
+    solver: TomeSolver,
+    grader: Grader,
+    stream: bool = True,
+) -> dict[str, Any]:
+    rec, _ = _solve_one_with_meta(item, solver, grader, stream=stream)
+    return rec
 
 
 def _solve_with_retry(
@@ -148,19 +165,21 @@ def _solve_with_retry(
     sleep_fn: Callable[[float], None] = time.sleep,
     stream: bool = True,
 ) -> dict[str, Any]:
-    rec = _solve_one(item, solver, grader, stream=stream)
+    rec, retry_after = _solve_one_with_meta(item, solver, grader, stream=stream)
     attempts = 1
     base_backoff = max(0.0, float(retry_backoff_sec))
     for idx in range(1, max_retries + 1):
         if rec.get("error_type") != "retryable_error":
             break
         delay = min(_MAX_RETRY_BACKOFF_SEC, base_backoff * (2 ** (idx - 1))) if base_backoff > 0 else 0.0
+        if retry_after is not None:
+            delay = max(delay, min(_MAX_RETRY_AFTER_SEC, max(0.0, retry_after)))
         if delay > 0:
-            log(f"  [retry {idx}/{max_retries}] {item.id} | wait {delay:g}s | {rec.get('error')}")
+            log(f"  [retry {idx}/{max_retries}] {item.id} | wait {round(delay, 1):g}s | {rec.get('error')}")
             sleep_fn(delay)
         else:
             log(f"  [retry {idx}/{max_retries}] {item.id}: {rec.get('error')}")
-        rec = _solve_one(item, solver, grader, stream=stream)
+        rec, retry_after = _solve_one_with_meta(item, solver, grader, stream=stream)
         attempts += 1
         rec["attempts"] = attempts
     return rec

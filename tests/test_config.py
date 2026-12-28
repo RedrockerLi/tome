@@ -47,6 +47,17 @@ def test_init_and_load_kb_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     llm = resolve_llm_profile(gcfg)
     assert llm.model == "demo-model"
     assert llm.api_key == "sk-secret-value"
+    assert llm.max_retries == 5
+    assert llm.retry_backoff_sec == 2.0
+    assert llm.retry_max_backoff_sec == 60.0
+
+    set_yaml_value(gcfg.config_path, "llm_profiles.demo.max_retries", 7)
+    set_yaml_value(gcfg.config_path, "llm_profiles.demo.retry_backoff_sec", 3.5)
+    set_yaml_value(gcfg.config_path, "llm_profiles.demo.retry_max_backoff_sec", 90.0)
+    reloaded_llm = resolve_llm_profile(load_global_config(root=tmp_path))
+    assert reloaded_llm.max_retries == 7
+    assert reloaded_llm.retry_backoff_sec == 3.5
+    assert reloaded_llm.retry_max_backoff_sec == 90.0
 
     profile = init_kb("os_exam", domain="Operating Systems", global_cfg=gcfg)
     assert (profile.kb_dir / "sources").is_dir()

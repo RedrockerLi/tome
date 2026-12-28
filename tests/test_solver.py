@@ -6,11 +6,14 @@ import json
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from tome.agent.solver import TomeSolver
-from tome.config import init_kb, load_global_config, load_kb_profile, set_yaml_value
+from tome.config import LLMProfileConfig, init_kb, load_global_config, load_kb_profile, set_yaml_value
 from tome.kb.builder import build_kb
 from tome.kb.retriever import HybridRetriever
 from tome.kb.store import KnowledgeStore
+from tome.llm.client import OpenAICompatClient
 from tome.models import ChatResponse, ChatUsage, ToolCall
 from tests.test_kb_build_and_retrieve import HashEmbeddingBackend
 
@@ -149,5 +152,51 @@ def test_solver_max_tool_rounds_wrapup(tmp_path: Path) -> None:
         assert res.tool_rounds == 2
         # Final forced wrap-up call must pass tools=None.
         assert llm.calls[-1]["tools"] is None
+    finally:
+        store.close()
+
+
+def test_solver_retries_later_round_without_rerunning_round_one(tmp_path: Path) -> None:
+    gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=True)
+    calls = {"n": 0}
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            body = (
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t1","function":{"name":"calculate","arguments":"{\\"expression\\":\\"2+3\\"}"}}]}}]}\n\n'
+                'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, text=body, headers={"Content-Type": "text/event-stream"})
+        if calls["n"] == 2:
+            return httpx.Response(503, json={"error": {"message": "temporary upstream 503"}})
+        body = (
+            'data: {"choices":[{"delta":{"content":"A 正确，B 错误。\\n最终答案 A"}}]}\n\n'
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=body, headers={"Content-Type": "text/event-stream"})
+
+    llm_prof = LLMProfileConfig(
+        name="test",
+        base_url="http://localhost:8800/v1",
+        model="m1",
+        api_key="sk-test",
+        max_retries=2,
+        retry_backoff_sec=1.0,
+    )
+    client = OpenAICompatClient(
+        llm_prof,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep_fn=lambda _: None,
+        jitter_fn=lambda _: 0.0,
+    )
+    try:
+        solver = TomeSolver(profile, retriever, client, tools_cfg=gcfg.tools)
+        res = solver.solve("2+3=?\nA. 5\nB. 6")
+        assert res.pick == "A"
+        assert res.tool_rounds == 1
+        assert calls["n"] == 3
     finally:
         store.close()

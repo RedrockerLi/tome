@@ -99,11 +99,14 @@ registry.register(
 ## 5. LLM 客户端与流式/思考兼容
 
 `OpenAICompatClient`（`src/tome/llm/client.py`）支持任意 OpenAI-compatible `/chat/completions` 接口：
-- **默认 SSE 流式与可选非流式**：`OpenAICompatClient` 与 `TomeSolver` 默认使用 SSE 流式（`stream=True`），也可通过 `stream=False` 或 CLI `--no-stream` 切换为非流式；流式模式下按 `index` 自动累积分片 `delta.tool_calls`（`id`、`name`、`arguments`），并通过 `on_delta` 回调实时输出 `content` 与 `reasoning`；
+- **默认 SSE 流式与可选非流式**：`OpenAICompatClient` 与 `TomeSolver` 默认使用 SSE 流式（`stream=True`），也可通过 `stream=False` 或 CLI `--no-stream` 切换为非流式；流式请求携带 `Accept: text/event-stream` 与 `Cache-Control: no-cache`，按 `index` 自动累积分片 `delta.tool_calls`（`id`、`name`、`arguments`），并通过 `on_delta` 回调实时输出 `content` 与 `reasoning`；当流式请求收到 HTTP 200 `application/json` 响应时自动回退为 JSON 解析；
+- **请求级重试、退避与共享冷却门**：单次请求默认最多重试 `max_retries=5` 次，采用带抖动指数退避（基数 `retry_backoff_sec=2.0`、上限 `retry_max_backoff_sec=60.0`）；遇 `429`/`503` 自动抬高退避基数并遵循 `Retry-After`（秒数或 HTTP 日期）；客户端内维护线程安全的共享冷却时间窗，避免并发或连续题目在上游冷却期间快速连环失败；传输层错误重试时携带 `Connection: close` 重建连接；
+- **回环代理绕过与连接池**：对 `localhost`、`127.0.0.1`、`::1` 及 `*.localhost` 地址自动设置 `trust_env=False`，绕过系统 HTTP 代理变量；内置连接池限制 `max_connections=32`、`max_keepalive_connections=16`、`keepalive_expiry=30.0`；
+- **SSE 错误与截断检测**：自动解包 SSE 包装的错误响应体并折叠换行；流内 `error` 对象按状态码区分可重试与不可重试；流在未收到 `finish_reason` 且未收到 `[DONE]` 时提前结束会判定为 `RetryableAPIError` 并触发重试；
 - **思考内容分离**：同时兼容 `reasoning_content` / `reasoning` 字段以及正文中的 `<think>...</think>` 标签，剥离后存入 `ChatResponse.reasoning`；
 - **异常分类**：
-  - `RetryableAPIError`：超时、传输错误、HTTP `408` / `425` / `429` / `500` / `502` / `503` / `504`
-  - `NonRetryableAPIError`：缺少 API Key、缺少模型名、无效 `base_url`、其他 4xx 错误
+  - `RetryableAPIError`：超时、传输错误、HTTP `408` / `425` / `429` / `500` / `502` / `503` / `504`、流提前截断及可重试流内错误（保留 `retry_after` 秒数）
+  - `NonRetryableAPIError`：缺少 API Key、缺少模型名、无效 `base_url`、其他 4xx 错误及 4xx 非重试流内错误码
 
 ---
 

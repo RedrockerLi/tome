@@ -506,3 +506,46 @@ def test_benchmark_stream_default_and_opt_out(tmp_path: Path) -> None:
     assert solver_o.stream_calls == [False]
     meta_o = json.loads((Path(out_o["run_dir"]) / "meta.json").read_text(encoding="utf-8"))
     assert meta_o["stream"] is False
+
+
+def test_benchmark_honors_retry_after_and_collapses_error_newlines(tmp_path: Path) -> None:
+    gcfg, profile, ds, llm_prof = _setup_kb_and_dataset(tmp_path)
+    sleeps: list[float] = []
+    logs: list[str] = []
+    solver = MockSolver(
+        {
+            "Q1": [
+                RetryableAPIError(
+                    "HTTP 503: line1\nline2\n\nline3",
+                    status_code=503,
+                    retry_after=15.0,
+                ),
+                SolveResult(status="done", answer="ok", pick="A"),
+            ],
+        }
+    )
+    out = run_benchmark(
+        kb_profile=profile,
+        dataset_path=ds,
+        runs_dir=gcfg.runs_dir,
+        solver=solver,  # type: ignore[arg-type]
+        llm_profile=llm_prof,
+        limit=1,
+        concurrency=1,
+        max_retries=1,
+        retry_backoff_sec=2.0,
+        log_fn=logs.append,
+        sleep_fn=sleeps.append,
+    )
+    assert sleeps == [15.0]
+    retry_logs = [line for line in logs if "[retry " in line]
+    assert len(retry_logs) == 1
+    assert "wait 15s" in retry_logs[0]
+    assert "\n" not in retry_logs[0]
+    assert "line1 line2 line3" in retry_logs[0]
+    for line in logs:
+        assert "(" not in line
+        assert ")" not in line
+    row = json.loads((Path(out["run_dir"]) / "results.jsonl").read_text(encoding="utf-8").strip())
+    assert row["correct"] is True
+    assert row["attempts"] == 2

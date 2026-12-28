@@ -151,7 +151,19 @@ def _cmd_solve(args: argparse.Namespace) -> int:
     llm_prof = resolve_llm_profile(gcfg, args.llm)
     store = KnowledgeStore(profile.index_dir)
     backend = create_embedding_backend(gcfg, backend_override=args.embedding_backend)
-    client = OpenAICompatClient(llm_prof)
+    client = OpenAICompatClient(
+        llm_prof,
+        on_retry=lambda attempt, max_retries, delay, exc: print(
+            f"[llm retry {attempt}/{max_retries}] wait {round(delay, 1):g}s | {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        ),
+        on_cooldown=lambda wait: print(
+            f"[llm cooldown] wait {round(wait, 1):g}s | waiting for upstream recovery",
+            file=sys.stderr,
+            flush=True,
+        ),
+    )
     try:
         retriever = HybridRetriever(profile, store, backend)
         solver = TomeSolver(profile, retriever, client, tools_cfg=gcfg.tools)
@@ -230,7 +242,17 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             store.close()
 
     backend = create_embedding_backend(gcfg, backend_override=args.embedding_backend)
-    client = OpenAICompatClient(llm_prof)
+    client = OpenAICompatClient(
+        llm_prof,
+        on_retry=lambda attempt, max_retries, delay, exc: print(
+            f"  [llm retry {attempt}/{max_retries}] wait {round(delay, 1):g}s | {type(exc).__name__}: {exc}",
+            flush=True,
+        ),
+        on_cooldown=lambda wait: print(
+            f"  [llm cooldown] wait {round(wait, 1):g}s | waiting for upstream recovery",
+            flush=True,
+        ),
+    )
     try:
         retriever = HybridRetriever(profile, store, backend)
         solver = TomeSolver(profile, retriever, client, tools_cfg=gcfg.tools)

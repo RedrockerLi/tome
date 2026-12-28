@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import json
+import random
 import re
-from typing import Any, Callable
+import threading
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from typing import Any, Callable, NoReturn
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -13,6 +19,8 @@ from tome.models import ChatResponse, ChatUsage, ToolCall
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 _RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+_COOLDOWN_STATUS = frozenset({429, 503})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class APIError(RuntimeError):
@@ -25,6 +33,15 @@ class APIError(RuntimeError):
 
 class RetryableAPIError(APIError):
     """Transient timeout, transport, rate-limit, or 5xx failure."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code)
+        self.retry_after = retry_after
 
 
 class NonRetryableAPIError(APIError):
@@ -55,6 +72,70 @@ def _normalize_base_url(raw: str) -> str:
     return base
 
 
+def _is_loopback_url(base_url: str) -> bool:
+    host = (urlsplit(base_url).hostname or "").strip().lower()
+    return host in _LOOPBACK_HOSTS or host.endswith(".localhost")
+
+
+def _collapse_ws(text: str, limit: int = 300) -> str:
+    return " ".join(text.split())[:limit]
+
+
+def _extract_text(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, list):
+        return "".join(
+            str(part.get("text", ""))
+            for part in raw
+            if isinstance(part, dict)
+        )
+    return str(raw)
+
+
+def _parse_retry_after(headers: httpx.Headers) -> float | None:
+    raw = headers.get("retry-after")
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        secs = float(text)
+        if secs >= 0.0:
+            return secs
+        return None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delta = (dt - datetime.now(timezone.utc)).total_seconds()
+    return max(0.0, delta)
+
+
+def _extract_error_from_obj(data: Any) -> tuple[str | None, int | None]:
+    if not isinstance(data, dict):
+        return None, None
+    err = data.get("error")
+    if isinstance(err, dict):
+        raw_code = err.get("code")
+        code = raw_code if isinstance(raw_code, int) and not isinstance(raw_code, bool) else None
+        msg = err.get("message")
+        if msg:
+            return str(msg), code
+        return None, code
+    if isinstance(err, str) and err.strip():
+        return err, None
+    top_msg = data.get("message")
+    if isinstance(top_msg, str) and top_msg.strip():
+        return top_msg, None
+    return None, None
+
+
 def _parse_usage(raw_usage: Any) -> ChatUsage:
     if not isinstance(raw_usage, dict):
         return ChatUsage()
@@ -67,15 +148,30 @@ def _parse_usage(raw_usage: Any) -> ChatUsage:
 def _parse_error_message(resp: httpx.Response) -> str:
     try:
         data = resp.json()
-        if isinstance(data, dict):
-            err = data.get("error")
-            if isinstance(err, dict) and err.get("message"):
-                return str(err["message"])
-            if err:
-                return str(err)
     except ValueError:
-        pass
-    return resp.text[:300] if resp.text else f"HTTP {resp.status_code}"
+        data = None
+    if data is not None:
+        msg, _ = _extract_error_from_obj(data)
+        if msg:
+            return _collapse_ws(msg)
+
+    for raw_line in resp.text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("data:"):
+            continue
+        body = line[5:].strip()
+        if not body.startswith("{"):
+            continue
+        try:
+            obj = json.loads(body)
+        except ValueError:
+            continue
+        msg, _ = _extract_error_from_obj(obj)
+        if msg:
+            return _collapse_ws(msg)
+
+    collapsed = _collapse_ws(resp.text)
+    return collapsed if collapsed else f"HTTP {resp.status_code}"
 
 
 def _raise_for_status(resp: httpx.Response) -> None:
@@ -83,8 +179,61 @@ def _raise_for_status(resp: httpx.Response) -> None:
         return
     msg = f"HTTP {resp.status_code}: {_parse_error_message(resp)}"
     if resp.status_code in _RETRYABLE_STATUS:
-        raise RetryableAPIError(msg, status_code=resp.status_code)
+        raise RetryableAPIError(
+            msg,
+            status_code=resp.status_code,
+            retry_after=_parse_retry_after(resp.headers),
+        )
     raise NonRetryableAPIError(msg, status_code=resp.status_code)
+
+
+def _raise_for_stream_error(err: Any) -> NoReturn:
+    msg, code = _extract_error_from_obj({"error": err})
+    clean = _collapse_ws(msg if msg is not None else str(err))
+    if code is not None and 400 <= code < 500 and code not in _RETRYABLE_STATUS:
+        raise NonRetryableAPIError(f"Stream error HTTP {code}: {clean}", status_code=code)
+    raise RetryableAPIError(f"Stream error: {clean}", status_code=code)
+
+
+def _parse_sync_data(data: Any) -> ChatResponse:
+    if isinstance(data, dict) and data.get("error"):
+        _raise_for_stream_error(data["error"])
+    if not isinstance(data, dict):
+        raise RetryableAPIError("Invalid JSON object returned from API.")
+    choices = data.get("choices") or []
+    if not choices:
+        raise RetryableAPIError("API returned empty choices array.")
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        raise RetryableAPIError("API returned malformed choice entry.")
+    msg = choice.get("message") or {}
+    raw_content = _extract_text(msg.get("content"))
+    raw_reasoning = _extract_text(msg.get("reasoning_content") or msg.get("reasoning"))
+    clean_content, reasoning = extract_think_blocks(raw_content, raw_reasoning)
+
+    tool_calls: list[ToolCall] = []
+    for idx, tc in enumerate(msg.get("tool_calls") or []):
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") or {}
+        args = fn.get("arguments", "{}")
+        if not isinstance(args, str):
+            args = json.dumps(args, ensure_ascii=False)
+        tool_calls.append(
+            ToolCall(
+                id=str(tc.get("id") or f"call_{idx}"),
+                name=str(fn.get("name") or ""),
+                arguments_json=args,
+            )
+        )
+
+    return ChatResponse(
+        content=clean_content,
+        reasoning=reasoning,
+        tool_calls=tool_calls,
+        finish_reason=str(choice.get("finish_reason") or ("tool_calls" if tool_calls else "stop")),
+        usage=_parse_usage(data.get("usage")),
+    )
 
 
 class OpenAICompatClient:
@@ -95,12 +244,55 @@ class OpenAICompatClient:
         profile: LLMProfileConfig,
         *,
         http_client: httpx.Client | None = None,
+        max_retries: int | None = None,
+        retry_backoff_sec: float | None = None,
+        retry_max_backoff_sec: float | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
+        jitter_fn: Callable[[float], float] | None = None,
+        on_retry: Callable[[int, int, float, RetryableAPIError], None] | None = None,
+        on_cooldown: Callable[[float], None] | None = None,
     ) -> None:
         self.profile = profile
         self.base_url = _normalize_base_url(profile.base_url)
+        self._max_retries = max(
+            0, int(profile.max_retries if max_retries is None else max_retries)
+        )
+        self._retry_backoff_sec = max(
+            0.0,
+            float(profile.retry_backoff_sec if retry_backoff_sec is None else retry_backoff_sec),
+        )
+        self._retry_max_backoff_sec = max(
+            0.0,
+            float(
+                profile.retry_max_backoff_sec
+                if retry_max_backoff_sec is None
+                else retry_max_backoff_sec
+            ),
+        )
+        self._sleep = sleep_fn or time.sleep
+        self._monotonic = monotonic_fn or time.monotonic
+        self._jitter = jitter_fn or (lambda d: random.uniform(0.0, d * 0.15))
+        self._on_retry = on_retry
+        self._on_cooldown = on_cooldown
+        self._cooldown_lock = threading.Lock()
+        self._cooldown_until: float = 0.0
+
         self._owns_client = http_client is None
+        timeout = profile.timeout_sec
         self._client = http_client or httpx.Client(
-            timeout=httpx.Timeout(profile.timeout_sec, connect=min(30.0, profile.timeout_sec))
+            timeout=httpx.Timeout(
+                connect=min(30.0, timeout),
+                read=timeout,
+                write=min(60.0, timeout),
+                pool=min(30.0, timeout),
+            ),
+            limits=httpx.Limits(
+                max_connections=32,
+                max_keepalive_connections=16,
+                keepalive_expiry=30.0,
+            ),
+            trust_env=not _is_loopback_url(self.base_url),
         )
 
     def close(self) -> None:
@@ -113,16 +305,24 @@ class OpenAICompatClient:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, *, stream: bool = True, force_close: bool = False) -> dict[str, str]:
         if not self.profile.api_key:
             raise NonRetryableAPIError(
                 f"Missing API key for profile '{self.profile.name}'. "
                 f"Set environment variable {self.profile.api_key_env} (or OPENAI_API_KEY)."
             )
-        return {
+        headers = {
             "Authorization": f"Bearer {self.profile.api_key}",
             "Content-Type": "application/json",
         }
+        if stream:
+            headers["Accept"] = "text/event-stream"
+            headers["Cache-Control"] = "no-cache"
+        else:
+            headers["Accept"] = "application/json"
+        if force_close:
+            headers["Connection"] = "close"
+        return headers
 
     def _build_payload(
         self,
@@ -150,6 +350,48 @@ class OpenAICompatClient:
             payload.setdefault("stream_options", {"include_usage": True})
         return payload
 
+    def _compute_retry_delay(self, retry_index: int, exc: RetryableAPIError) -> float:
+        base = self._retry_backoff_sec
+        cap = self._retry_max_backoff_sec
+        if base > 0:
+            delay = min(cap, base * (2 ** (retry_index - 1)))
+            if exc.status_code in _COOLDOWN_STATUS:
+                elevated_base = max(base * 2.5, 5.0)
+                delay = max(delay, min(cap, elevated_base * (2 ** (retry_index - 1))))
+        else:
+            delay = 0.0
+        if exc.retry_after is not None:
+            delay = max(delay, min(max(cap, 120.0), max(0.0, exc.retry_after)))
+        if delay > 0:
+            delay += max(0.0, float(self._jitter(delay)))
+        return delay
+
+    def _record_cooldown(self, delay: float, exc: RetryableAPIError) -> float:
+        if delay <= 0 or (exc.status_code not in _COOLDOWN_STATUS and exc.retry_after is None):
+            return self._monotonic()
+        with self._cooldown_lock:
+            now = self._monotonic()
+            target = now + delay
+            if target > self._cooldown_until:
+                self._cooldown_until = target
+            return target
+
+    def _clear_cooldown(self) -> None:
+        with self._cooldown_lock:
+            self._cooldown_until = 0.0
+
+    def _wait_for_cooldown(self, min_now: float | None = None) -> None:
+        with self._cooldown_lock:
+            until = self._cooldown_until
+        now = self._monotonic()
+        if min_now is not None:
+            now = max(now, min_now)
+        wait = until - now
+        if wait > 0:
+            if self._on_cooldown is not None:
+                self._on_cooldown(wait)
+            self._sleep(wait)
+
     def chat_completions(
         self,
         messages: list[dict[str, Any]],
@@ -160,19 +402,46 @@ class OpenAICompatClient:
         on_delta: Callable[[dict[str, str]], None] | None = None,
     ) -> ChatResponse:
         url = f"{self.base_url}/chat/completions"
-        headers = self._headers()
+        base_headers = self._headers(stream=stream)
         payload = self._build_payload(messages, tools=tools, tool_choice=tool_choice, stream=stream)
 
-        try:
-            if stream:
-                return self._call_stream(url, headers, payload, on_delta=on_delta)
-            return self._call_sync(url, headers, payload)
-        except APIError:
-            raise
-        except httpx.TimeoutException as exc:
-            raise RetryableAPIError(f"Request timed out: {exc}") from exc
-        except httpx.TransportError as exc:
-            raise RetryableAPIError(f"Transport error: {exc}") from exc
+        self._wait_for_cooldown()
+
+        force_close = False
+        for attempt in range(self._max_retries + 1):
+            headers = dict(base_headers)
+            if force_close:
+                headers["Connection"] = "close"
+            next_force_close = False
+            try:
+                if stream:
+                    resp = self._call_stream(url, headers, payload, on_delta=on_delta)
+                else:
+                    resp = self._call_sync(url, headers, payload)
+                self._clear_cooldown()
+                return resp
+            except NonRetryableAPIError:
+                raise
+            except RetryableAPIError as exc:
+                retry_exc = exc
+            except httpx.TimeoutException as exc:
+                retry_exc = RetryableAPIError(f"Request timed out: {exc}")
+            except httpx.TransportError as exc:
+                retry_exc = RetryableAPIError(f"Transport error: {exc}")
+                next_force_close = True
+
+            delay = self._compute_retry_delay(attempt + 1, retry_exc)
+            cooldown_target = self._record_cooldown(delay, retry_exc)
+            if attempt >= self._max_retries:
+                raise retry_exc
+            if self._on_retry is not None:
+                self._on_retry(attempt + 1, self._max_retries, delay, retry_exc)
+            if delay > 0:
+                self._sleep(delay)
+            self._wait_for_cooldown(min_now=cooldown_target)
+            force_close = next_force_close
+
+        raise AssertionError("Unreachable retry loop exit")
 
     def _call_sync(
         self,
@@ -186,43 +455,7 @@ class OpenAICompatClient:
             data = resp.json()
         except ValueError as exc:
             raise RetryableAPIError(f"Invalid JSON response from API: {exc}") from exc
-
-        choices = data.get("choices") or []
-        if not choices:
-            raise RetryableAPIError("API returned empty choices array.")
-        choice = choices[0]
-        msg = choice.get("message") or {}
-        raw_content = msg.get("content") or ""
-        if isinstance(raw_content, list):
-            raw_content = "".join(
-                part.get("text", "") for part in raw_content if isinstance(part, dict)
-            )
-        raw_reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
-        clean_content, reasoning = extract_think_blocks(str(raw_content), str(raw_reasoning))
-
-        tool_calls: list[ToolCall] = []
-        for idx, tc in enumerate(msg.get("tool_calls") or []):
-            if not isinstance(tc, dict):
-                continue
-            fn = tc.get("function") or {}
-            args = fn.get("arguments", "{}")
-            if not isinstance(args, str):
-                args = json.dumps(args, ensure_ascii=False)
-            tool_calls.append(
-                ToolCall(
-                    id=str(tc.get("id") or f"call_{idx}"),
-                    name=str(fn.get("name") or ""),
-                    arguments_json=args,
-                )
-            )
-
-        return ChatResponse(
-            content=clean_content,
-            reasoning=reasoning,
-            tool_calls=tool_calls,
-            finish_reason=str(choice.get("finish_reason") or ("tool_calls" if tool_calls else "stop")),
-            usage=_parse_usage(data.get("usage")),
-        )
+        return _parse_sync_data(data)
 
     def _call_stream(
         self,
@@ -238,11 +471,22 @@ class OpenAICompatClient:
         finish_reason = "stop"
         usage = ChatUsage()
         saw_choice = False
+        saw_done = False
+        saw_finish_reason = False
 
         with self._client.stream("POST", url, headers=headers, json=payload) as resp:
             if resp.status_code < 200 or resp.status_code >= 300:
                 resp.read()
                 _raise_for_status(resp)
+
+            content_type = resp.headers.get("content-type", "").lower()
+            if "application/json" in content_type and "text/event-stream" not in content_type:
+                resp.read()
+                try:
+                    data = resp.json()
+                except ValueError as exc:
+                    raise RetryableAPIError(f"Invalid JSON response from API: {exc}") from exc
+                return _parse_sync_data(data)
 
             for raw_line in resp.iter_lines():
                 line = raw_line.strip()
@@ -250,16 +494,18 @@ class OpenAICompatClient:
                     continue
                 body = line[5:].strip()
                 if body == "[DONE]":
+                    saw_done = True
                     break
                 try:
                     chunk = json.loads(body)
                 except ValueError:
                     continue
+                if not isinstance(chunk, dict):
+                    continue
 
                 err = chunk.get("error")
                 if err:
-                    err_msg = err.get("message") if isinstance(err, dict) else str(err)
-                    raise RetryableAPIError(f"Stream error: {err_msg or err}")
+                    _raise_for_stream_error(err)
 
                 if chunk.get("usage"):
                     usage = _parse_usage(chunk["usage"])
@@ -267,28 +513,31 @@ class OpenAICompatClient:
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
-                saw_choice = True
                 choice = choices[0]
+                if not isinstance(choice, dict):
+                    continue
+                saw_choice = True
                 if choice.get("finish_reason"):
                     finish_reason = str(choice["finish_reason"])
+                    saw_finish_reason = True
                 delta = choice.get("delta") or {}
 
-                r_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                r_piece = _extract_text(delta.get("reasoning_content") or delta.get("reasoning"))
                 if r_piece:
-                    reasoning_parts.append(str(r_piece))
+                    reasoning_parts.append(r_piece)
                     if on_delta:
-                        on_delta({"type": "reasoning", "text": str(r_piece)})
+                        on_delta({"type": "reasoning", "text": r_piece})
 
-                c_piece = delta.get("content") or ""
+                c_piece = _extract_text(delta.get("content"))
                 if c_piece:
-                    content_parts.append(str(c_piece))
+                    content_parts.append(c_piece)
                     if on_delta:
-                        on_delta({"type": "content", "text": str(c_piece)})
+                        on_delta({"type": "content", "text": c_piece})
 
                 for tc_delta in delta.get("tool_calls") or []:
                     if not isinstance(tc_delta, dict):
                         continue
-                    idx = int(tc_delta.get("index", 0))
+                    idx = int(tc_delta.get("index") or 0)
                     slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
                     if tc_delta.get("id"):
                         slot["id"] = str(tc_delta["id"])
@@ -300,6 +549,8 @@ class OpenAICompatClient:
 
         if not saw_choice:
             raise RetryableAPIError("API stream ended without any choices.")
+        if not saw_done and not saw_finish_reason:
+            raise RetryableAPIError("API stream ended prematurely before completion.")
 
         clean_content, reasoning = extract_think_blocks(
             "".join(content_parts), "".join(reasoning_parts)
