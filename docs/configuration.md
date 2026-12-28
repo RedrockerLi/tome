@@ -205,6 +205,8 @@ retrieval:
 
 agent:
   max_tool_rounds: 4
+  time_budget_sec: 200.0
+  wrapup_reserve_sec: 40.0
   choice_system_prompt: ""
   open_system_prompt: ""
 
@@ -259,6 +261,8 @@ synonyms:
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `agent.max_tool_rounds` | int | `4` | 允许工具调用的最大轮次；超限后发起 1 次无工具收尾调用 |
+| `agent.time_budget_sec` | float | `200.0` | 单题总时间预算（秒）；`<= 0` 或 `null` 时关闭预算控制 |
+| `agent.wrapup_reserve_sec` | float | `40.0` | 为收尾抢答预留的时间（秒）；Phase 1 软预算为 `max(0, time_budget_sec - wrapup_reserve_sec)`，进入 Phase 2 后不设硬截止 |
 | `agent.choice_system_prompt` | string | `""` | 自定义选择题系统提示词（留空使用内置模板） |
 | `agent.open_system_prompt` | string | `""` | 自定义非选择题系统提示词（留空使用内置模板） |
 | `synonyms` | list | `[]` | 可选同义词组列表，支持字符串数组或空格分隔字符串，仅用于查询扩展 |

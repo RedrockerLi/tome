@@ -62,3 +62,39 @@ def build_user_prompt(parsed_q: ParsedQuestion, prefetch_context: str) -> str:
     else:
         sections.append(f"【题目】\n{parsed_q.stem or parsed_q.raw_text}")
     return "\n\n".join(sections)
+
+
+def build_interrupted_assistant_draft(reasoning: str, content: str) -> str:
+    """Format full collected reasoning and partial draft content for wrap-up."""
+    r = (reasoning or "").strip()
+    c = (content or "").strip()
+    if r and c:
+        return f"【已完成的思考过程】\n{r}\n\n【已写出的部分草稿】\n{c}"
+    if r:
+        return f"【已完成的思考过程】\n{r}"
+    if c:
+        return f"【已写出的部分草稿】\n{c}"
+    return ""
+
+
+def build_budget_wrapup_prompt(parsed_q: ParsedQuestion, *, has_draft: bool) -> str:
+    """Build prompt-only wrap-up instruction when Phase-1 time budget is reached."""
+    if parsed_q.is_choice:
+        if has_draft:
+            return (
+                "思考时间预算已到。请停止继续展开推导或调用工具，直接基于你上面的思考过程、草稿与已有检索资料，"
+                "尽快整理并给出完整最终作答；请逐项写明各选项判断，末行严格按“最终答案 <字母>”格式输出。"
+            )
+        return (
+            "思考时间预算已到。请停止调用工具，直接基于已有检索资料与题面信息，"
+            "尽快完成最终作答；请逐项写明各选项判断，末行严格按“最终答案 <字母>”格式输出。"
+        )
+    if has_draft:
+        return (
+            "思考时间预算已到。请停止继续展开推导或调用工具，直接基于你上面的思考过程、草稿与已有检索资料，"
+            "尽快整理并给出清晰、完整的最终答案。"
+        )
+    return (
+        "思考时间预算已到。请停止调用工具，直接基于已有检索资料与题面信息，"
+        "尽快给出清晰、完整的最终答案。"
+    )

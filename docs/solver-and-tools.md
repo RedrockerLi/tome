@@ -27,19 +27,24 @@
 
 ```text
 1. parse_question(question_text)
-2. 若 retrieval.prefetch_enabled == true：
+2. 计算 Phase-1 软截止时间 soft_deadline（当 agent.time_budget_sec > 0 时为 t0 + max(0, time_budget_sec - wrapup_reserve_sec)）
+3. 若 retrieval.prefetch_enabled == true：
      执行 1 次 batched HybridRetriever.prefetch() -> 拼入用户消息
-3. 根据全局 config.yaml 中的 tools 构建 ToolRegistry（按开关动态注册工具）
-4. 循环最多 agent.max_tool_rounds 轮：
-     调用 OpenAICompatClient.chat_completions(messages, tools=...)
-     - 若无 tool_calls：结束循环，取最终正文
-     - 若有 tool_calls：逐个执行工具，回填 role="tool" 消息并记录 ToolTraceEntry
-5. 若达到轮次上限仍有未决 tool_calls：
-     追加收尾提示，并携带相同的 `tools` 定义与 `tool_choice="none"` 发起 1 次最终调用（保持提示前缀不变以复用 KV cache，同时禁止继续调用工具）
-6. 选择题执行 normalize_choice_answer()，返回 SolveResult
+4. 根据全局 config.yaml 中的 tools 构建 ToolRegistry（按开关动态注册工具）
+5. Phase 1（受 soft_deadline 约束）：
+     - 预检索完成或每轮工具调用前后若已达到 soft_deadline，直接进入 Phase 2 收尾
+     - 最多循环 agent.max_tool_rounds 轮，每次调用向 OpenAICompatClient.chat_completions() 传入 deadline=soft_deadline
+     - 若 SSE 流在 soft_deadline 被软截断，或退避/冷却/连接耗尽软预算抛出 DeadlineExceededError：
+       保留已生成的完整思维链与部分草稿（丢弃未完整生成的 tool_calls），直接进入 Phase 2 收尾
+     - 若无 tool_calls 且未截断：结束循环，取最终正文
+6. Phase 2（收尾抢答，不设硬截止）：
+     - 若触发原因是 time_budget：若有已生成的思维链或草稿，以 role="assistant" 完整附入（使用 content 字段），再追加 role="user" 收尾提示词要求基于已有思考尽快作答；否则合并或追加无草稿收尾提示词
+     - 若触发原因是 max_tool_rounds：追加轮次上限收尾提示
+     - 携带相同的 tools 定义与 tool_choice="none"（无工具时传 tools=None），以 deadline=None 发起 1 次最终调用（保持前缀以复用 KV cache，等待模型返回完整答案）
+7. 选择题执行 normalize_choice_answer()，返回 SolveResult
 ```
 
-`SolveResult` 包含：`status`、`answer`、`pick`、`reasoning`、`warning`、`prefetch_sources`、`tool_sources`、`tool_calls`、`tool_rounds`、`usage`、`elapsed_sec`、`error`。
+`SolveResult` 包含：`status`、`answer`、`pick`、`reasoning`、`warning`、`prefetch_sources`、`tool_sources`、`tool_calls`、`tool_rounds`、`usage`、`elapsed_sec`、`error`、`wrapup_reason`（`""` / `"max_tool_rounds"` / `"time_budget"`）。
 
 ---
 
@@ -105,8 +110,10 @@ registry.register(
 - **SSE 错误与截断检测**：自动解包 SSE 包装的错误响应体并折叠换行；流内 `error` 对象按状态码区分可重试与不可重试；流在未收到 `finish_reason` 且未收到 `[DONE]` 时提前结束会判定为 `RetryableAPIError` 并触发重试；
 - **思考内容分离**：同时兼容 `reasoning_content` / `reasoning` 字段以及正文中的 `<think>...</think>` 标签，剥离后存入 `ChatResponse.reasoning`；
 - **异常分类**：
+  - `DeadlineExceededError`（`RetryableAPIError` 子类）：Phase 1 软预算在请求前、冷却等待、重试退避或超时时耗尽，不触发内部重试
   - `RetryableAPIError`：超时、传输错误、HTTP `408` / `425` / `429` / `500` / `502` / `503` / `504`、流提前截断及可重试流内错误（保留 `retry_after` 秒数）
   - `NonRetryableAPIError`：缺少 API Key、缺少模型名、无效 `base_url`、其他 4xx 错误及 4xx 非重试流内错误码
+- **可选 `deadline` 参数与 SSE 软截断**：传入单调时钟 `deadline` 时，客户端动态收紧单次请求超时、阻止越界冷却/退避等待；流式读取使用逐行检查配合真实时钟看门狗 Timer 打断阻塞读取，命中后完整保留已收到的 `reasoning`（含未闭合 `<think>` 标签）与 `content`，丢弃未完成的 `tool_calls`，返回 `ChatResponse(..., finish_reason="time_budget", truncated_by_deadline=True)`。
 
 ---
 

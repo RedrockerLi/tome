@@ -65,6 +65,8 @@ def test_init_and_load_kb_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert (profile.kb_dir / "benchmarks").is_dir()
     assert gcfg.tool_enabled("search_knowledge") is True
     assert gcfg.tool_enabled("calculator") is False
+    assert profile.agent["time_budget_sec"] == 200.0
+    assert profile.agent["wrapup_reserve_sec"] == 40.0
     assert "tools" not in profile.raw
 
     set_yaml_value(gcfg.config_path, "tools.calculator.enabled", True)

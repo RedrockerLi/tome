@@ -44,6 +44,8 @@ DEFAULT_TOOLS: dict[str, Any] = {
 
 DEFAULT_AGENT: dict[str, Any] = {
     "max_tool_rounds": 4,
+    "time_budget_sec": 200.0,
+    "wrapup_reserve_sec": 40.0,
     "choice_system_prompt": "",
     "open_system_prompt": "",
 }

@@ -11,9 +11,11 @@ import pytest
 
 from tome.config import LLMProfileConfig
 from tome.llm.client import (
+    DeadlineExceededError,
     NonRetryableAPIError,
     OpenAICompatClient,
     RetryableAPIError,
+    extract_think_blocks,
 )
 
 
@@ -426,3 +428,149 @@ def test_loopback_trust_env_and_transport_error_connection_close(
     resp = llm_flaky.chat_completions([{"role": "user", "content": "x"}])
     assert resp.content == "after-reset"
     assert seen_connection_headers == ["keep-alive", "close"]
+
+
+def test_sse_stream_soft_truncates_at_deadline_and_preserves_full_reasoning_and_content() -> None:
+    clock = {"now": 10.0}
+    calls = {"n": 0}
+
+    def fake_monotonic() -> float:
+        return clock["now"]
+
+    class AdvancingStream(httpx.SyncByteStream):
+        def __init__(self, chunks: list[tuple[bytes, float]]) -> None:
+            self._chunks = chunks
+
+        def __iter__(self):
+            for data, new_now in self._chunks:
+                clock["now"] = new_now
+                yield data
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        chunks = [
+            (b'data: {"choices":[{"delta":{"reasoning_content":"step 1 reasoning "}}]}\n\n', 12.0),
+            (b'data: {"choices":[{"delta":{"content":"draft part "}}]}\n\n', 15.0),
+            (
+                b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"search_knowledge","arguments":"{\\"q\\":"}}]}}]}\n\n',
+                21.0,
+            ),
+            (b'data: {"choices":[{"delta":{"content":"should not be read"}}]}\n\n', 25.0),
+            (b"data: [DONE]\n\n", 30.0),
+        ]
+        return httpx.Response(
+            200,
+            stream=AdvancingStream(chunks),
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    llm = OpenAICompatClient(
+        _profile(max_retries=2, retry_backoff_sec=1.0),
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        monotonic_fn=fake_monotonic,
+    )
+    resp = llm.chat_completions([{"role": "user", "content": "q"}], deadline=20.0)
+    assert resp.truncated_by_deadline is True
+    assert resp.finish_reason == "time_budget"
+    assert resp.reasoning == "step 1 reasoning"
+    assert resp.content == "draft part "
+    assert resp.tool_calls == []
+    assert calls["n"] == 1
+
+
+def test_sse_stream_soft_truncation_extracts_unclosed_think_tag() -> None:
+    # Direct helper check
+    clean, reasoning = extract_think_blocks(
+        "prefix <think>unclosed reasoning tail",
+        "prior",
+        allow_unclosed=True,
+    )
+    assert clean == "prefix"
+    assert reasoning == "prior\n\nunclosed reasoning tail"
+
+    # Closed-only default preserves unclosed tag as content
+    clean_def, reasoning_def = extract_think_blocks("prefix <think>unclosed", allow_unclosed=False)
+    assert clean_def == "prefix <think>unclosed"
+    assert reasoning_def == ""
+
+    # Through SSE soft truncation
+    clock = {"now": 0.0}
+
+    class AdvancingStream(httpx.SyncByteStream):
+        def __iter__(self):
+            clock["now"] = 5.0
+            yield b'data: {"choices":[{"delta":{"content":"<think>analyzing option A"}}]}\n\n'
+            clock["now"] = 12.0
+            yield b'data: {"choices":[{"delta":{"content":" and option B"}}]}\n\n'
+
+    llm = OpenAICompatClient(
+        _profile(max_retries=1),
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(
+                    200,
+                    stream=AdvancingStream(),
+                    headers={"Content-Type": "text/event-stream"},
+                )
+            )
+        ),
+        monotonic_fn=lambda: clock["now"],
+    )
+    resp = llm.chat_completions([{"role": "user", "content": "q"}], deadline=10.0)
+    assert resp.truncated_by_deadline is True
+    assert resp.content == ""
+    assert resp.reasoning == "analyzing option A"
+
+
+def test_deadline_stops_retry_backoff_and_cooldown_immediately() -> None:
+    # Case 1: retry backoff would exceed deadline -> raise immediately without sleeping
+    clock = {"now": 100.0}
+    sleeps: list[float] = []
+    calls = {"n": 0}
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(503, json={"error": {"message": "busy"}})
+
+    llm = OpenAICompatClient(
+        _profile(max_retries=3, retry_backoff_sec=5.0),
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep_fn=sleeps.append,
+        monotonic_fn=lambda: clock["now"],
+        jitter_fn=lambda _: 0.0,
+    )
+    with pytest.raises(DeadlineExceededError):
+        llm.chat_completions([{"role": "user", "content": "x"}], deadline=104.0)
+    assert calls["n"] == 1
+    assert sleeps == []
+
+    # Case 2: active shared cooldown would exceed deadline -> raise without issuing HTTP call
+    calls2 = {"n": 0}
+
+    def handler2(_: httpx.Request) -> httpx.Response:
+        calls2["n"] += 1
+        return _ok_sse("ok")
+
+    llm._client = httpx.Client(transport=httpx.MockTransport(handler2))
+    # Cooldown was set to 100 + 5.0 = 105.0 (or elevated 12.5s -> 112.5s)
+    with pytest.raises(DeadlineExceededError):
+        llm.chat_completions([{"role": "user", "content": "y"}], deadline=103.0)
+    assert calls2["n"] == 0
+    assert sleeps == []
+
+
+def test_deadline_already_expired_raises_immediately() -> None:
+    calls = {"n": 0}
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return _ok_sse("should-not-run")
+
+    llm = OpenAICompatClient(
+        _profile(),
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        monotonic_fn=lambda: 50.0,
+    )
+    with pytest.raises(DeadlineExceededError):
+        llm.chat_completions([{"role": "user", "content": "x"}], deadline=50.0)
+    assert calls["n"] == 0

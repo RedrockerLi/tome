@@ -93,6 +93,7 @@ def compute_summary(records: list[dict[str, Any]], meta: dict[str, Any]) -> dict
             "avg_sec": round(sum(latencies) / n, 3) if n else 0.0,
             "p50_sec": _percentile(latencies, 50),
             "p95_sec": _percentile(latencies, 95),
+            "budget_wrapup_count": sum(1 for r in records if r.get("wrapup_reason") == "time_budget"),
         },
         "tokens": {
             "prompt_tokens": prompt_tokens,
@@ -123,7 +124,8 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         f"Accuracy: **{ov.get('accuracy', 0.0) * 100:.2f}%**",
         f"- Score: **{ov.get('score', 0.0)} / {ov.get('max_score', 0.0)}** "
         f"({ov.get('score_rate', 0.0) * 100:.2f}%)",
-        f"- Latency: avg **{lat.get('avg_sec', 0.0)}s** | p50 {lat.get('p50_sec', 0.0)}s | p95 {lat.get('p95_sec', 0.0)}s",
+        f"- Latency: avg **{lat.get('avg_sec', 0.0)}s** | p50 {lat.get('p50_sec', 0.0)}s | p95 {lat.get('p95_sec', 0.0)}s"
+        + (f" | budget_wrapups {lat['budget_wrapup_count']}" if lat.get("budget_wrapup_count") else ""),
         f"- Tokens: prompt {tok.get('prompt_tokens', 0):,} | completion {tok.get('completion_tokens', 0):,} | total {tok.get('total_tokens', 0):,}",
         f"- Tool Calling: rate **{tools.get('tool_call_rate', 0.0) * 100:.1f}%** | avg {tools.get('avg_tool_calls', 0.0)} calls/item | total {tools.get('total_tool_calls', 0)}",
         "",

@@ -95,6 +95,7 @@ class ChatResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: str = "stop"
     usage: ChatUsage = field(default_factory=ChatUsage)
+    truncated_by_deadline: bool = False
 
 
 @dataclass
@@ -150,6 +151,7 @@ class SolveResult:
     usage: ChatUsage = field(default_factory=ChatUsage)
     elapsed_sec: float = 0.0
     error: str = ""
+    wrapup_reason: str = ""
 
     def all_sources(self) -> list[dict[str, Any]]:
         seen: set[str] = set()

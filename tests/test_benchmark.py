@@ -549,3 +549,49 @@ def test_benchmark_honors_retry_after_and_collapses_error_newlines(tmp_path: Pat
     row = json.loads((Path(out["run_dir"]) / "results.jsonl").read_text(encoding="utf-8").strip())
     assert row["correct"] is True
     assert row["attempts"] == 2
+
+
+def test_benchmark_records_budget_meta_and_wrapup_summary(tmp_path: Path) -> None:
+    gcfg, profile, ds, llm_prof = _setup_kb_and_dataset(tmp_path)
+    solver = MockSolver(
+        {
+            "Q1": [
+                SolveResult(
+                    status="done",
+                    answer="ok",
+                    pick="A",
+                    elapsed_sec=185.0,
+                    wrapup_reason="time_budget",
+                )
+            ],
+            "Q2": [SolveResult(status="done", answer="ok", pick="B", elapsed_sec=12.0)],
+            "Q3": [SolveResult(status="done", answer="ok", pick="AC", elapsed_sec=20.0)],
+        }
+    )
+    out = run_benchmark(
+        kb_profile=profile,
+        dataset_path=ds,
+        runs_dir=gcfg.runs_dir,
+        solver=solver,  # type: ignore[arg-type]
+        llm_profile=llm_prof,
+        concurrency=1,
+        log_fn=lambda _: None,
+    )
+    run_dir = Path(out["run_dir"])
+    meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["time_budget_sec"] == 200.0
+    assert meta["wrapup_reserve_sec"] == 40.0
+
+    rows = [
+        json.loads(line)
+        for line in (run_dir / "results.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    by_id = {r["id"]: r for r in rows}
+    assert by_id["i1"]["wrapup_reason"] == "time_budget"
+    assert by_id["i2"]["wrapup_reason"] == ""
+
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["latency"]["budget_wrapup_count"] == 1
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "budget_wrapups 1" in report

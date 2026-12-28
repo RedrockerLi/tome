@@ -148,6 +148,10 @@ def _cmd_solve(args: argparse.Namespace) -> int:
 
     gcfg = load_global_config()
     profile = load_kb_profile(args.kb, global_cfg=gcfg)
+    if args.time_budget is not None:
+        profile.agent["time_budget_sec"] = args.time_budget
+    if args.wrapup_reserve is not None:
+        profile.agent["wrapup_reserve_sec"] = args.wrapup_reserve
     llm_prof = resolve_llm_profile(gcfg, args.llm)
     store = KnowledgeStore(profile.index_dir)
     backend = create_embedding_backend(gcfg, backend_override=args.embedding_backend)
@@ -178,6 +182,12 @@ def _cmd_solve(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                     flush=True,
                 )
+            elif kind == "budget_wrapup":
+                print(
+                    f"\n[budget] {ev['elapsed_sec']}s reached, requesting final wrap-up...",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         res = solver.solve(
             q_text,
@@ -189,10 +199,11 @@ def _cmd_solve(args: argparse.Namespace) -> int:
         else:
             print(res.answer)
 
+        wrapup_part = f" | wrapup={res.wrapup_reason}" if res.wrapup_reason else ""
         print(
             f"\n--- status={res.status} | pick={res.pick or '-'} | "
             f"tool_rounds={res.tool_rounds} | tool_calls={len(res.tool_calls)} | "
-            f"tokens={res.usage.total_tokens} | elapsed={res.elapsed_sec}s ---",
+            f"tokens={res.usage.total_tokens} | elapsed={res.elapsed_sec}s{wrapup_part} ---",
             file=sys.stderr,
         )
         if res.warning:
@@ -212,6 +223,10 @@ def _cmd_solve(args: argparse.Namespace) -> int:
 def _cmd_bench(args: argparse.Namespace) -> int:
     gcfg = load_global_config()
     profile = load_kb_profile(args.kb, global_cfg=gcfg)
+    if args.time_budget is not None:
+        profile.agent["time_budget_sec"] = args.time_budget
+    if args.wrapup_reserve is not None:
+        profile.agent["wrapup_reserve_sec"] = args.wrapup_reserve
     llm_prof = resolve_llm_profile(gcfg, args.llm)
     dataset = Path(args.dataset)
     if not dataset.is_absolute():
@@ -380,6 +395,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Use SSE streaming for LLM responses (enabled by default; pass --no-stream to disable).",
     )
+    p_solve.add_argument(
+        "--time-budget",
+        type=float,
+        default=None,
+        help="Override agent.time_budget_sec for Phase-1 soft budget (0 disables).",
+    )
+    p_solve.add_argument(
+        "--wrapup-reserve",
+        type=float,
+        default=None,
+        help="Override agent.wrapup_reserve_sec reserved from time budget before wrap-up.",
+    )
     p_solve.set_defaults(func=_cmd_solve)
 
     p_bench = sub.add_parser("bench", help="Run concurrent batch benchmark evaluation.")
@@ -405,6 +432,18 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Use SSE streaming for LLM responses (enabled by default; pass --no-stream to disable).",
+    )
+    p_bench.add_argument(
+        "--time-budget",
+        type=float,
+        default=None,
+        help="Override agent.time_budget_sec for Phase-1 soft budget (0 disables).",
+    )
+    p_bench.add_argument(
+        "--wrapup-reserve",
+        type=float,
+        default=None,
+        help="Override agent.wrapup_reserve_sec reserved from time budget before wrap-up.",
     )
     p_bench.set_defaults(func=_cmd_bench)
 

@@ -13,14 +13,15 @@ from tome.config import LLMProfileConfig, init_kb, load_global_config, load_kb_p
 from tome.kb.builder import build_kb
 from tome.kb.retriever import HybridRetriever
 from tome.kb.store import KnowledgeStore
-from tome.llm.client import OpenAICompatClient
+from tome.llm.client import DeadlineExceededError, OpenAICompatClient
 from tome.models import ChatResponse, ChatUsage, ToolCall
 from tests.test_kb_build_and_retrieve import HashEmbeddingBackend
 
 
 class FakeLLM:
-    def __init__(self, responses: list[ChatResponse]) -> None:
+    def __init__(self, responses: list[ChatResponse | BaseException], *, on_call=None) -> None:
         self._responses = list(responses)
+        self._on_call = on_call
         self.calls: list[dict[str, Any]] = []
 
     def chat_completions(
@@ -31,6 +32,7 @@ class FakeLLM:
         tool_choice: str | dict[str, Any] = "auto",
         stream: bool = True,
         on_delta=None,
+        deadline: float | None = None,
     ) -> ChatResponse:
         self.calls.append(
             {
@@ -38,9 +40,15 @@ class FakeLLM:
                 "tools": tools,
                 "tool_choice": tool_choice,
                 "stream": stream,
+                "deadline": deadline,
             }
         )
-        return self._responses.pop(0)
+        if self._on_call is not None:
+            self._on_call(len(self.calls))
+        item = self._responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
 
 
 def _setup_kb(tmp_path: Path, *, calc_enabled: bool = True, max_rounds: int = 4):
@@ -246,5 +254,197 @@ def test_solver_retries_later_round_without_rerunning_round_one(tmp_path: Path) 
         assert res.pick == "A"
         assert res.tool_rounds == 1
         assert calls["n"] == 3
+    finally:
+        store.close()
+
+
+def test_solver_soft_deadline_interrupts_stream_and_passes_full_reasoning_to_unbounded_wrapup(
+    tmp_path: Path,
+) -> None:
+    gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=True, max_rounds=4)
+    clock = {"now": 100.0}
+    events: list[dict[str, Any]] = []
+    full_reasoning = "R" * 6000 + " final intermediate check: option A holds"
+    partial_content = "初步分析 A 看起来正确，B 需再核对"
+
+    def on_call(idx: int) -> None:
+        if idx == 1:
+            clock["now"] = 260.0  # hits soft_deadline (100 + 200 - 40 = 260)
+
+    try:
+        llm = FakeLLM(
+            [
+                ChatResponse(
+                    content=partial_content,
+                    reasoning=full_reasoning,
+                    tool_calls=[],
+                    finish_reason="time_budget",
+                    usage=ChatUsage(100, 50, 150),
+                    truncated_by_deadline=True,
+                ),
+                ChatResponse(
+                    content="A 正确，B 错误。\n最终答案 A",
+                    reasoning="quick wrap-up",
+                    usage=ChatUsage(120, 20, 140),
+                ),
+            ],
+            on_call=on_call,
+        )
+        solver = TomeSolver(
+            profile,
+            retriever,
+            llm,  # type: ignore[arg-type]
+            tools_cfg=gcfg.tools,
+            monotonic_fn=lambda: clock["now"],
+        )
+        res = solver.solve("Test?\nA. yes\nB. no", on_event=events.append)
+        assert res.status == "done"
+        assert res.pick == "A"
+        assert res.wrapup_reason == "time_budget"
+        assert res.usage.total_tokens == 290
+        assert len(llm.calls) == 2
+
+        # Phase 1 received soft_deadline; Phase 2 has NO deadline (unbounded).
+        assert llm.calls[0]["deadline"] == 260.0
+        assert llm.calls[1]["deadline"] is None
+        assert llm.calls[1]["tools"] == llm.calls[0]["tools"]
+        assert llm.calls[1]["tool_choice"] == "none"
+
+        # Full reasoning + partial draft must be sent in assistant content (no truncation).
+        wrap_messages = llm.calls[1]["messages"]
+        assert wrap_messages[-2]["role"] == "assistant"
+        assert full_reasoning in wrap_messages[-2]["content"]
+        assert partial_content in wrap_messages[-2]["content"]
+        assert wrap_messages[-1]["role"] == "user"
+        assert any(ev["event"] == "budget_wrapup" and ev["reason"] == "time_budget" for ev in events)
+    finally:
+        store.close()
+
+
+def test_solver_tool_calling_budget_gate_skips_further_rounds(tmp_path: Path) -> None:
+    gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=True, max_rounds=4)
+    clock = {"now": 10.0}
+
+    def on_call(idx: int) -> None:
+        if idx == 1:
+            clock["now"] = 175.0  # exceeds soft_deadline (10 + 160 = 170)
+
+    try:
+        llm = FakeLLM(
+            [
+                ChatResponse(
+                    tool_calls=[
+                        ToolCall(id="t1", name="calculate", arguments_json='{"expression":"2+2"}')
+                    ],
+                    usage=ChatUsage(10, 5, 15),
+                ),
+                ChatResponse(
+                    content="A 正确，B 错误。\n最终答案 A",
+                    usage=ChatUsage(20, 10, 30),
+                ),
+            ],
+            on_call=on_call,
+        )
+        solver = TomeSolver(
+            profile,
+            retriever,
+            llm,  # type: ignore[arg-type]
+            tools_cfg=gcfg.tools,
+            monotonic_fn=lambda: clock["now"],
+        )
+        res = solver.solve("2+2=?\nA. 4\nB. 5")
+        assert res.pick == "A"
+        assert res.tool_rounds == 1
+        assert res.wrapup_reason == "time_budget"
+        assert len(llm.calls) == 2
+        assert llm.calls[0]["deadline"] == 170.0
+        assert llm.calls[1]["deadline"] is None
+        assert llm.calls[1]["tool_choice"] == "none"
+    finally:
+        store.close()
+
+
+def test_solver_phase1_deadline_exceeded_falls_back_to_unbounded_wrapup(tmp_path: Path) -> None:
+    gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=False, max_rounds=3)
+    clock = {"now": 0.0}
+    try:
+        llm = FakeLLM(
+            [
+                DeadlineExceededError("budget exhausted during retry"),
+                ChatResponse(
+                    content="A 正确，B 错误。\n最终答案 A",
+                    usage=ChatUsage(15, 8, 23),
+                ),
+            ]
+        )
+        solver = TomeSolver(
+            profile,
+            retriever,
+            llm,  # type: ignore[arg-type]
+            tools_cfg=gcfg.tools,
+            monotonic_fn=lambda: clock["now"],
+        )
+        res = solver.solve("Pick A?\nA. yes\nB. no")
+        assert res.pick == "A"
+        assert res.wrapup_reason == "time_budget"
+        assert len(llm.calls) == 2
+        assert llm.calls[0]["deadline"] == 160.0
+        assert llm.calls[1]["deadline"] is None
+        # No consecutive user messages when Phase 1 produced no draft on round 1.
+        roles = [m["role"] for m in llm.calls[1]["messages"]]
+        assert roles == ["system", "user"]
+        assert "思考时间预算已到" in llm.calls[1]["messages"][-1]["content"]
+    finally:
+        store.close()
+
+
+def test_solver_no_tools_branch_respects_soft_deadline(tmp_path: Path) -> None:
+    gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=False, max_rounds=0)
+    clock = {"now": 0.0}
+    try:
+        llm = FakeLLM(
+            [
+                ChatResponse(
+                    content="draft",
+                    reasoning="long thought",
+                    finish_reason="time_budget",
+                    usage=ChatUsage(10, 5, 15),
+                    truncated_by_deadline=True,
+                ),
+                ChatResponse(
+                    content="A 正确，B 错误。\n最终答案 A",
+                    usage=ChatUsage(20, 6, 26),
+                ),
+            ]
+        )
+        solver = TomeSolver(
+            profile,
+            retriever,
+            llm,  # type: ignore[arg-type]
+            tools_cfg=gcfg.tools,
+            monotonic_fn=lambda: clock["now"],
+        )
+        res = solver.solve("Q?\nA. 1\nB. 2")
+        assert res.pick == "A"
+        assert res.wrapup_reason == "time_budget"
+        assert len(llm.calls) == 2
+        assert llm.calls[0]["tools"] is None
+        assert llm.calls[0]["deadline"] == 160.0
+        assert llm.calls[1]["tools"] is None
+        assert llm.calls[1]["deadline"] is None
+        assert "long thought" in llm.calls[1]["messages"][-2]["content"]
+    finally:
+        store.close()
+
+
+def test_solver_time_budget_disabled_passes_none_deadline(tmp_path: Path) -> None:
+    gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=False, max_rounds=2)
+    try:
+        llm = FakeLLM([ChatResponse(content="A 正确，B 错误。\n最终答案 A")])
+        solver = TomeSolver(profile, retriever, llm, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
+        res = solver.solve("Q?\nA. 1\nB. 2", time_budget_sec=0)
+        assert res.pick == "A"
+        assert res.wrapup_reason == ""
+        assert llm.calls[0]["deadline"] is None
     finally:
         store.close()

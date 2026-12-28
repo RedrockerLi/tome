@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from tome.config import DEFAULT_TOOLS, KBProfile
 from tome.kb.retriever import HybridRetriever
-from tome.llm.client import APIError, OpenAICompatClient
+from tome.llm.client import APIError, DeadlineExceededError, OpenAICompatClient
 from tome.models import (
     ChatUsage,
     SolveResult,
@@ -21,7 +21,21 @@ from tome.tools import (
     create_search_knowledge_tool,
 )
 
-from .prompts import build_system_prompt, build_user_prompt
+from .prompts import (
+    build_budget_wrapup_prompt,
+    build_interrupted_assistant_draft,
+    build_system_prompt,
+    build_user_prompt,
+)
+
+
+def _append_reasoning(existing: str, piece: str) -> str:
+    p = (piece or "").strip()
+    if not p:
+        return existing
+    if existing:
+        return f"{existing}\n\n{p}".strip()
+    return p
 
 
 class TomeSolver:
@@ -34,17 +48,43 @@ class TomeSolver:
         llm_client: OpenAICompatClient,
         *,
         tools_cfg: dict[str, Any] | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
     ) -> None:
         self.profile = kb_profile
         self.retriever = retriever
         self.llm = llm_client
         self.tools_cfg = copy.deepcopy(tools_cfg if tools_cfg is not None else DEFAULT_TOOLS)
+        self._monotonic = monotonic_fn or time.monotonic
 
     def _tool_enabled(self, tool_name: str) -> bool:
         cfg = self.tools_cfg.get(tool_name)
         if not isinstance(cfg, dict):
             return False
         return bool(cfg.get("enabled", False))
+
+    def _resolve_soft_deadline(
+        self,
+        t0: float,
+        time_budget_sec: float | None,
+        wrapup_reserve_sec: float | None,
+    ) -> float | None:
+        raw_budget = (
+            self.profile.agent.get("time_budget_sec", 200.0)
+            if time_budget_sec is None
+            else time_budget_sec
+        )
+        if raw_budget is None:
+            return None
+        budget = float(raw_budget)
+        if budget <= 0:
+            return None
+        raw_reserve = (
+            self.profile.agent.get("wrapup_reserve_sec", 40.0)
+            if wrapup_reserve_sec is None
+            else wrapup_reserve_sec
+        )
+        reserve = max(0.0, float(raw_reserve or 0.0))
+        return t0 + max(0.0, budget - reserve)
 
     def _build_registry(
         self,
@@ -73,8 +113,11 @@ class TomeSolver:
         *,
         stream: bool = True,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        time_budget_sec: float | None = None,
+        wrapup_reserve_sec: float | None = None,
     ) -> SolveResult:
-        t0 = time.monotonic()
+        t0 = self._monotonic()
+        soft_deadline = self._resolve_soft_deadline(t0, time_budget_sec, wrapup_reserve_sec)
         emit = on_event or (lambda _: None)
 
         parsed_q = parse_question(question_text)
@@ -104,53 +147,78 @@ class TomeSolver:
         ]
 
         max_rounds = max(0, int(self.profile.agent.get("max_tool_rounds", 4)))
+        active_tools = openai_tools if (max_rounds > 0 and openai_tools) else None
         total_usage = ChatUsage()
         tool_traces: list[ToolTraceEntry] = []
         tool_rounds = 0
         final_content = ""
         final_reasoning = ""
+        wrapup_reason = ""
+        interrupted_reasoning = ""
+        interrupted_content = ""
 
         def _delta_cb(delta: dict[str, str]) -> None:
             emit({"event": "delta", **delta})
 
+        delta_cb = _delta_cb if (stream and on_event is not None) else None
+
         try:
             emit({"event": "stage", "stage": "reasoning"})
-            # Allow up to max_rounds of tool calls, plus 1 final wrap-up turn if needed.
-            if max_rounds == 0 or not openai_tools:
-                resp = self.llm.chat_completions(
-                    messages,
-                    tools=None,
-                    stream=stream,
-                    on_delta=_delta_cb if (stream and on_event is not None) else None,
-                )
-                total_usage.add(resp.usage)
-                final_content = resp.content
-                final_reasoning = resp.reasoning
-            else:
-                pending_tool_calls = False
-                for round_idx in range(1, max_rounds + 1):
+            # Phase 1: bounded by soft_deadline when configured.
+            if soft_deadline is not None and self._monotonic() >= soft_deadline:
+                wrapup_reason = "time_budget"
+            elif not active_tools:
+                try:
                     resp = self.llm.chat_completions(
                         messages,
-                        tools=openai_tools,
-                        tool_choice="auto",
+                        tools=None,
                         stream=stream,
-                        on_delta=_delta_cb if (stream and on_event is not None) else None,
+                        on_delta=delta_cb,
+                        deadline=soft_deadline,
                     )
+                except DeadlineExceededError:
+                    wrapup_reason = "time_budget"
+                else:
                     total_usage.add(resp.usage)
-                    if resp.reasoning:
-                        final_reasoning = (
-                            f"{final_reasoning}\n\n{resp.reasoning}".strip()
-                            if final_reasoning
-                            else resp.reasoning
-                        )
+                    if resp.truncated_by_deadline:
+                        interrupted_reasoning = resp.reasoning
+                        interrupted_content = resp.content
+                        wrapup_reason = "time_budget"
+                    else:
+                        final_content = resp.content
+                        final_reasoning = _append_reasoning(final_reasoning, resp.reasoning)
+            else:
+                for round_idx in range(1, max_rounds + 1):
+                    if soft_deadline is not None and self._monotonic() >= soft_deadline:
+                        wrapup_reason = "time_budget"
+                        break
 
+                    try:
+                        resp = self.llm.chat_completions(
+                            messages,
+                            tools=active_tools,
+                            tool_choice="auto",
+                            stream=stream,
+                            on_delta=delta_cb,
+                            deadline=soft_deadline,
+                        )
+                    except DeadlineExceededError:
+                        wrapup_reason = "time_budget"
+                        break
+
+                    total_usage.add(resp.usage)
+                    if resp.truncated_by_deadline:
+                        interrupted_reasoning = resp.reasoning
+                        interrupted_content = resp.content
+                        wrapup_reason = "time_budget"
+                        break
+
+                    final_reasoning = _append_reasoning(final_reasoning, resp.reasoning)
                     if not resp.tool_calls:
                         final_content = resp.content
-                        pending_tool_calls = False
                         break
 
                     tool_rounds += 1
-                    pending_tool_calls = True
                     messages.append(
                         {
                             "role": "assistant",
@@ -179,27 +247,71 @@ class TomeSolver:
                             }
                         )
 
-                if pending_tool_calls:
+                    if soft_deadline is not None and self._monotonic() >= soft_deadline:
+                        wrapup_reason = "time_budget"
+                        break
+                    if round_idx == max_rounds:
+                        wrapup_reason = "max_tool_rounds"
+
+            # Phase 2: unbounded prompt-only wrap-up preserving prefix KV cache.
+            if wrapup_reason:
+                if wrapup_reason == "time_budget":
+                    emit(
+                        {
+                            "event": "budget_wrapup",
+                            "reason": wrapup_reason,
+                            "elapsed_sec": round(self._monotonic() - t0, 3),
+                        }
+                    )
+                    if interrupted_reasoning:
+                        final_reasoning = _append_reasoning(final_reasoning, interrupted_reasoning)
+                    draft = build_interrupted_assistant_draft(
+                        interrupted_reasoning, interrupted_content
+                    )
+                    if draft:
+                        messages.append({"role": "assistant", "content": draft})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": build_budget_wrapup_prompt(parsed_q, has_draft=True),
+                            }
+                        )
+                    else:
+                        wrap_msg = build_budget_wrapup_prompt(parsed_q, has_draft=False)
+                        if messages and messages[-1].get("role") == "user":
+                            messages[-1] = {
+                                "role": "user",
+                                "content": f"{messages[-1]['content']}\n\n{wrap_msg}",
+                            }
+                        else:
+                            messages.append({"role": "user", "content": wrap_msg})
+                else:
                     wrap_msg = (
                         "已达到工具调用轮次上限。请停止调用工具，直接基于已有信息完成最终作答；"
                         "如为选择题，末行严格按“最终答案 <字母>”格式输出。"
                     )
                     messages.append({"role": "user", "content": wrap_msg})
+
+                if active_tools:
                     resp = self.llm.chat_completions(
                         messages,
-                        tools=openai_tools,
+                        tools=active_tools,
                         tool_choice="none",
                         stream=stream,
-                        on_delta=_delta_cb if (stream and on_event is not None) else None,
+                        on_delta=delta_cb,
+                        deadline=None,
                     )
-                    total_usage.add(resp.usage)
-                    final_content = resp.content
-                    if resp.reasoning:
-                        final_reasoning = (
-                            f"{final_reasoning}\n\n{resp.reasoning}".strip()
-                            if final_reasoning
-                            else resp.reasoning
-                        )
+                else:
+                    resp = self.llm.chat_completions(
+                        messages,
+                        tools=None,
+                        stream=stream,
+                        on_delta=delta_cb,
+                        deadline=None,
+                    )
+                total_usage.add(resp.usage)
+                final_content = resp.content
+                final_reasoning = _append_reasoning(final_reasoning, resp.reasoning)
         except APIError:
             raise
 
@@ -213,7 +325,7 @@ class TomeSolver:
                 select_false=parsed_q.select_false,
             )
 
-        elapsed = round(time.monotonic() - t0, 3)
+        elapsed = round(self._monotonic() - t0, 3)
         return SolveResult(
             status="done",
             answer=answer_text,
@@ -226,4 +338,5 @@ class TomeSolver:
             tool_rounds=tool_rounds,
             usage=total_usage,
             elapsed_sec=elapsed,
+            wrapup_reason=wrapup_reason,
         )

@@ -18,6 +18,7 @@ from tome.config import LLMProfileConfig
 from tome.models import ChatResponse, ChatUsage, ToolCall
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+_UNCLOSED_THINK_RE = re.compile(r"<think>(.*)$", re.DOTALL | re.IGNORECASE)
 _RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 _COOLDOWN_STATUS = frozenset({429, 503})
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -44,21 +45,37 @@ class RetryableAPIError(APIError):
         self.retry_after = retry_after
 
 
+class DeadlineExceededError(RetryableAPIError):
+    """Phase-1 time budget exhausted before a request could complete."""
+
+
 class NonRetryableAPIError(APIError):
     """Configuration, auth, or client-side request failure."""
 
 
-def extract_think_blocks(content: str, existing_reasoning: str = "") -> tuple[str, str]:
+def extract_think_blocks(
+    content: str,
+    existing_reasoning: str = "",
+    *,
+    allow_unclosed: bool = False,
+) -> tuple[str, str]:
     """Extract <think>...</think> segments into reasoning and return (clean_content, reasoning)."""
     clean_existing = existing_reasoning.strip()
     if not content:
         return "", clean_existing
     found = [m.group(1).strip() for m in _THINK_RE.finditer(content) if m.group(1).strip()]
+    clean = _THINK_RE.sub("", content) if found else content
+    if allow_unclosed:
+        unclosed = _UNCLOSED_THINK_RE.search(clean)
+        if unclosed:
+            tail = unclosed.group(1).strip()
+            if tail:
+                found.append(tail)
+            clean = clean[: unclosed.start()]
     if not found:
         return content, clean_existing
-    clean = _THINK_RE.sub("", content).strip()
     parts = [p for p in (clean_existing, *found) if p]
-    return clean, "\n\n".join(parts)
+    return clean.strip(), "\n\n".join(parts)
 
 
 def _normalize_base_url(raw: str) -> str:
@@ -272,6 +289,7 @@ class OpenAICompatClient:
         )
         self._sleep = sleep_fn or time.sleep
         self._monotonic = monotonic_fn or time.monotonic
+        self._uses_real_clock = monotonic_fn is None
         self._jitter = jitter_fn or (lambda d: random.uniform(0.0, d * 0.15))
         self._on_retry = on_retry
         self._on_cooldown = on_cooldown
@@ -380,7 +398,29 @@ class OpenAICompatClient:
         with self._cooldown_lock:
             self._cooldown_until = 0.0
 
-    def _wait_for_cooldown(self, min_now: float | None = None) -> None:
+    def _remaining_budget(self, deadline: float | None) -> float | None:
+        if deadline is None:
+            return None
+        return deadline - self._monotonic()
+
+    def _request_timeout(self, deadline: float | None) -> httpx.Timeout | None:
+        if deadline is None:
+            return None
+        remaining = deadline - self._monotonic()
+        if remaining <= 0:
+            raise DeadlineExceededError("Time budget exhausted before request start.")
+        return httpx.Timeout(
+            connect=min(30.0, remaining),
+            read=min(self.profile.timeout_sec, remaining),
+            write=min(60.0, remaining),
+            pool=min(30.0, remaining),
+        )
+
+    def _wait_for_cooldown(
+        self,
+        min_now: float | None = None,
+        deadline: float | None = None,
+    ) -> None:
         with self._cooldown_lock:
             until = self._cooldown_until
         now = self._monotonic()
@@ -388,6 +428,8 @@ class OpenAICompatClient:
             now = max(now, min_now)
         wait = until - now
         if wait > 0:
+            if deadline is not None and (now + wait) >= deadline:
+                raise DeadlineExceededError("Time budget exhausted during upstream cooldown.")
             if self._on_cooldown is not None:
                 self._on_cooldown(wait)
             self._sleep(wait)
@@ -400,31 +442,42 @@ class OpenAICompatClient:
         tool_choice: str | dict[str, Any] = "auto",
         stream: bool = True,
         on_delta: Callable[[dict[str, str]], None] | None = None,
+        deadline: float | None = None,
     ) -> ChatResponse:
         url = f"{self.base_url}/chat/completions"
         base_headers = self._headers(stream=stream)
         payload = self._build_payload(messages, tools=tools, tool_choice=tool_choice, stream=stream)
 
-        self._wait_for_cooldown()
+        self._wait_for_cooldown(deadline=deadline)
 
         force_close = False
         for attempt in range(self._max_retries + 1):
+            req_timeout = self._request_timeout(deadline)
             headers = dict(base_headers)
             if force_close:
                 headers["Connection"] = "close"
             next_force_close = False
             try:
                 if stream:
-                    resp = self._call_stream(url, headers, payload, on_delta=on_delta)
+                    resp = self._call_stream(
+                        url,
+                        headers,
+                        payload,
+                        on_delta=on_delta,
+                        deadline=deadline,
+                        timeout=req_timeout,
+                    )
                 else:
-                    resp = self._call_sync(url, headers, payload)
+                    resp = self._call_sync(url, headers, payload, timeout=req_timeout)
                 self._clear_cooldown()
                 return resp
-            except NonRetryableAPIError:
+            except (NonRetryableAPIError, DeadlineExceededError):
                 raise
             except RetryableAPIError as exc:
                 retry_exc = exc
             except httpx.TimeoutException as exc:
+                if deadline is not None and self._monotonic() >= deadline:
+                    raise DeadlineExceededError(f"Time budget exhausted on request timeout: {exc}") from exc
                 retry_exc = RetryableAPIError(f"Request timed out: {exc}")
             except httpx.TransportError as exc:
                 retry_exc = RetryableAPIError(f"Transport error: {exc}")
@@ -434,11 +487,15 @@ class OpenAICompatClient:
             cooldown_target = self._record_cooldown(delay, retry_exc)
             if attempt >= self._max_retries:
                 raise retry_exc
+            if deadline is not None and (self._monotonic() + delay) >= deadline:
+                raise DeadlineExceededError(
+                    f"Time budget exhausted before retry {attempt + 1}: {retry_exc}"
+                ) from retry_exc
             if self._on_retry is not None:
                 self._on_retry(attempt + 1, self._max_retries, delay, retry_exc)
             if delay > 0:
                 self._sleep(delay)
-            self._wait_for_cooldown(min_now=cooldown_target)
+            self._wait_for_cooldown(min_now=cooldown_target, deadline=deadline)
             force_close = next_force_close
 
         raise AssertionError("Unreachable retry loop exit")
@@ -448,8 +505,15 @@ class OpenAICompatClient:
         url: str,
         headers: dict[str, str],
         payload: dict[str, Any],
+        *,
+        timeout: httpx.Timeout | None = None,
     ) -> ChatResponse:
-        resp = self._client.post(url, headers=headers, json=payload)
+        resp = self._client.post(
+            url,
+            headers=headers,
+            json=payload,
+            timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
+        )
         _raise_for_status(resp)
         try:
             data = resp.json()
@@ -464,6 +528,8 @@ class OpenAICompatClient:
         payload: dict[str, Any],
         *,
         on_delta: Callable[[dict[str, str]], None] | None = None,
+        deadline: float | None = None,
+        timeout: httpx.Timeout | None = None,
     ) -> ChatResponse:
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -473,8 +539,16 @@ class OpenAICompatClient:
         saw_choice = False
         saw_done = False
         saw_finish_reason = False
+        truncated_by_deadline = False
+        deadline_event = threading.Event()
 
-        with self._client.stream("POST", url, headers=headers, json=payload) as resp:
+        with self._client.stream(
+            "POST",
+            url,
+            headers=headers,
+            json=payload,
+            timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
+        ) as resp:
             if resp.status_code < 200 or resp.status_code >= 300:
                 resp.read()
                 _raise_for_status(resp)
@@ -488,64 +562,114 @@ class OpenAICompatClient:
                     raise RetryableAPIError(f"Invalid JSON response from API: {exc}") from exc
                 return _parse_sync_data(data)
 
-            for raw_line in resp.iter_lines():
-                line = raw_line.strip()
-                if not line or not line.startswith("data:"):
-                    continue
-                body = line[5:].strip()
-                if body == "[DONE]":
-                    saw_done = True
-                    break
-                try:
-                    chunk = json.loads(body)
-                except ValueError:
-                    continue
-                if not isinstance(chunk, dict):
-                    continue
+            timer: threading.Timer | None = None
+            if deadline is not None and self._uses_real_clock:
+                rem = deadline - self._monotonic()
+                if rem <= 0:
+                    truncated_by_deadline = True
+                else:
+                    def _on_deadline() -> None:
+                        deadline_event.set()
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
 
-                err = chunk.get("error")
-                if err:
-                    _raise_for_stream_error(err)
+                    timer = threading.Timer(rem, _on_deadline)
+                    timer.daemon = True
+                    timer.start()
 
-                if chunk.get("usage"):
-                    usage = _parse_usage(chunk["usage"])
+            try:
+                if not truncated_by_deadline:
+                    for raw_line in resp.iter_lines():
+                        if deadline is not None and (deadline_event.is_set() or self._monotonic() >= deadline):
+                            truncated_by_deadline = True
+                            break
 
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                choice = choices[0]
-                if not isinstance(choice, dict):
-                    continue
-                saw_choice = True
-                if choice.get("finish_reason"):
-                    finish_reason = str(choice["finish_reason"])
-                    saw_finish_reason = True
-                delta = choice.get("delta") or {}
+                        line = raw_line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        body = line[5:].strip()
+                        if body == "[DONE]":
+                            saw_done = True
+                            break
+                        try:
+                            chunk = json.loads(body)
+                        except ValueError:
+                            continue
+                        if not isinstance(chunk, dict):
+                            continue
 
-                r_piece = _extract_text(delta.get("reasoning_content") or delta.get("reasoning"))
-                if r_piece:
-                    reasoning_parts.append(r_piece)
-                    if on_delta:
-                        on_delta({"type": "reasoning", "text": r_piece})
+                        err = chunk.get("error")
+                        if err:
+                            _raise_for_stream_error(err)
 
-                c_piece = _extract_text(delta.get("content"))
-                if c_piece:
-                    content_parts.append(c_piece)
-                    if on_delta:
-                        on_delta({"type": "content", "text": c_piece})
+                        if chunk.get("usage"):
+                            usage = _parse_usage(chunk["usage"])
 
-                for tc_delta in delta.get("tool_calls") or []:
-                    if not isinstance(tc_delta, dict):
-                        continue
-                    idx = int(tc_delta.get("index") or 0)
-                    slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                    if tc_delta.get("id"):
-                        slot["id"] = str(tc_delta["id"])
-                    fn = tc_delta.get("function") or {}
-                    if fn.get("name"):
-                        slot["name"] += str(fn["name"])
-                    if fn.get("arguments"):
-                        slot["arguments"] += str(fn["arguments"])
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        choice = choices[0]
+                        if not isinstance(choice, dict):
+                            continue
+                        saw_choice = True
+                        if choice.get("finish_reason"):
+                            finish_reason = str(choice["finish_reason"])
+                            saw_finish_reason = True
+                        delta = choice.get("delta") or {}
+
+                        r_piece = _extract_text(delta.get("reasoning_content") or delta.get("reasoning"))
+                        if r_piece:
+                            reasoning_parts.append(r_piece)
+                            if on_delta:
+                                on_delta({"type": "reasoning", "text": r_piece})
+
+                        c_piece = _extract_text(delta.get("content"))
+                        if c_piece:
+                            content_parts.append(c_piece)
+                            if on_delta:
+                                on_delta({"type": "content", "text": c_piece})
+
+                        for tc_delta in delta.get("tool_calls") or []:
+                            if not isinstance(tc_delta, dict):
+                                continue
+                            idx = int(tc_delta.get("index") or 0)
+                            slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                            if tc_delta.get("id"):
+                                slot["id"] = str(tc_delta["id"])
+                            fn = tc_delta.get("function") or {}
+                            if fn.get("name"):
+                                slot["name"] += str(fn["name"])
+                            if fn.get("arguments"):
+                                slot["arguments"] += str(fn["arguments"])
+
+                        if deadline is not None and (deadline_event.is_set() or self._monotonic() >= deadline):
+                            truncated_by_deadline = True
+                            break
+            except (httpx.StreamClosed, httpx.TransportError, httpx.TimeoutException, OSError):
+                if deadline_event.is_set() or (deadline is not None and self._monotonic() >= deadline):
+                    truncated_by_deadline = True
+                else:
+                    raise
+            finally:
+                if timer is not None:
+                    timer.cancel()
+
+        if truncated_by_deadline:
+            clean_content, reasoning = extract_think_blocks(
+                "".join(content_parts),
+                "".join(reasoning_parts),
+                allow_unclosed=True,
+            )
+            return ChatResponse(
+                content=clean_content,
+                reasoning=reasoning,
+                tool_calls=[],
+                finish_reason="time_budget",
+                usage=usage,
+                truncated_by_deadline=True,
+            )
 
         if not saw_choice:
             raise RetryableAPIError("API stream ended without any choices.")
@@ -573,4 +697,5 @@ class OpenAICompatClient:
             tool_calls=tool_calls,
             finish_reason=finish_reason,
             usage=usage,
+            truncated_by_deadline=False,
         )
