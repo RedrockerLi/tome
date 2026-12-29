@@ -40,11 +40,19 @@ class HashEmbeddingBackend(EmbeddingBackend):
 
 def test_build_incremental_and_hybrid_retrieval(tmp_path: Path) -> None:
     (tmp_path / "config.yaml").write_text(
-        "default_llm: mock\n"
-        "llm_profiles:\n"
-        "  mock:\n"
-        "    base_url: https://example.com/v1\n"
-        "    model: mock\n"
+        "models:\n"
+        "  solver_text: mock\n"
+        "  vision: ''\n"
+        "  embedding: emb\n"
+        "  profiles:\n"
+        "    mock:\n"
+        "      kind: chat\n"
+        "      base_url: https://example.com/v1\n"
+        "      model: mock\n"
+        "    emb:\n"
+        "      kind: embedding\n"
+        "      base_url: http://127.0.0.1:3034/v1\n"
+        "      model: mock:v1\n"
         "runtime:\n"
         "  kb_root: kb\n"
         "  runs_dir: runs\n",

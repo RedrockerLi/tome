@@ -13,6 +13,7 @@ from tome.config import (
     load_global_config,
     load_kb_profile,
     parse_typed_value,
+    resolve_embedding_profile,
     resolve_llm_profile,
     set_yaml_value,
 )
@@ -31,12 +32,22 @@ def test_parse_typed_value() -> None:
 def test_init_and_load_kb_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text(
-        "default_llm: demo\n"
-        "llm_profiles:\n"
-        "  demo:\n"
-        "    base_url: https://example.com/v1\n"
-        "    model: demo-model\n"
-        "    api_key_env: DEMO_KEY\n"
+        "models:\n"
+        "  solver_text: demo\n"
+        "  vision: ''\n"
+        "  embedding: emb\n"
+        "  profiles:\n"
+        "    demo:\n"
+        "      kind: chat\n"
+        "      base_url: https://example.com/v1\n"
+        "      model: demo-model\n"
+        "      api_key_env: DEMO_KEY\n"
+        "      service: solver_llm\n"
+        "    emb:\n"
+        "      kind: embedding\n"
+        "      base_url: http://127.0.0.1:3034/v1\n"
+        "      model: qwen3-embedding-0.6b\n"
+        "      service: embedding_local\n"
         "runtime:\n"
         "  kb_root: kb\n"
         "  runs_dir: runs\n",
@@ -47,13 +58,19 @@ def test_init_and_load_kb_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     llm = resolve_llm_profile(gcfg)
     assert llm.model == "demo-model"
     assert llm.api_key == "sk-secret-value"
+    assert llm.service == "solver_llm"
     assert llm.max_retries == 5
     assert llm.retry_backoff_sec == 2.0
     assert llm.retry_max_backoff_sec == 60.0
+    # Empty vision falls back to solver_text
+    assert resolve_llm_profile(gcfg, role="vision").name == "demo"
+    emb = resolve_embedding_profile(gcfg)
+    assert emb.model == "qwen3-embedding-0.6b"
+    assert emb.service == "embedding_local"
 
-    set_yaml_value(gcfg.config_path, "llm_profiles.demo.max_retries", 7)
-    set_yaml_value(gcfg.config_path, "llm_profiles.demo.retry_backoff_sec", 3.5)
-    set_yaml_value(gcfg.config_path, "llm_profiles.demo.retry_max_backoff_sec", 90.0)
+    set_yaml_value(gcfg.config_path, "models.profiles.demo.max_retries", 7)
+    set_yaml_value(gcfg.config_path, "models.profiles.demo.retry_backoff_sec", 3.5)
+    set_yaml_value(gcfg.config_path, "models.profiles.demo.retry_max_backoff_sec", 90.0)
     reloaded_llm = resolve_llm_profile(load_global_config(root=tmp_path))
     assert reloaded_llm.max_retries == 7
     assert reloaded_llm.retry_backoff_sec == 3.5
@@ -77,14 +94,23 @@ def test_init_and_load_kb_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 def test_cli_config_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     (tmp_path / "config.yaml").write_text(
-        "default_llm: a\n"
-        "llm_profiles:\n"
-        "  a:\n"
-        "    base_url: https://a.example/v1\n"
-        "    model: model-a\n"
-        "  b:\n"
-        "    base_url: https://b.example/v1\n"
-        "    model: model-b\n"
+        "models:\n"
+        "  solver_text: a\n"
+        "  vision: a\n"
+        "  embedding: e1\n"
+        "  profiles:\n"
+        "    a:\n"
+        "      kind: chat\n"
+        "      base_url: https://a.example/v1\n"
+        "      model: model-a\n"
+        "    b:\n"
+        "      kind: chat\n"
+        "      base_url: https://b.example/v1\n"
+        "      model: model-b\n"
+        "    e1:\n"
+        "      kind: embedding\n"
+        "      base_url: http://127.0.0.1:3034/v1\n"
+        "      model: emb-1\n"
         "runtime:\n"
         "  kb_root: kb\n"
         "  runs_dir: runs\n",
@@ -102,4 +128,6 @@ def test_cli_config_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ca
     assert reloaded_auto.tool_enabled("calculator") is True
     assert reloaded_auto.tools["calculator"]["max_calls"] == 2
     assert cli_main(["config", "use-llm", "b"]) == 0
-    assert load_global_config(root=tmp_path).default_llm == "b"
+    assert load_global_config(root=tmp_path).role_profile_name("solver_text") == "b"
+    assert cli_main(["config", "use-model", "vision", "b"]) == 0
+    assert load_global_config(root=tmp_path).role_profile_name("vision") == "b"

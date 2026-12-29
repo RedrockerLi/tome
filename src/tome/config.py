@@ -21,6 +21,8 @@ DEFAULT_RUNS_DIR = "runs"
 
 _KB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
+MODEL_ROLES = ("solver_text", "vision", "embedding")
+
 DEFAULT_RETRIEVAL: dict[str, Any] = {
     "prefetch_enabled": True,
     "per_option_prefetch": True,
@@ -61,6 +63,7 @@ def normalize_tool_mode(raw: Any) -> str:
         return "off"
     return "always" if bool(raw) else "off"
 
+
 DEFAULT_AGENT: dict[str, Any] = {
     "max_tool_rounds": 4,
     "time_budget_sec": 200.0,
@@ -72,16 +75,6 @@ DEFAULT_AGENT: dict[str, Any] = {
 DEFAULT_OCR: dict[str, Any] = {
     "default_backend": "cpu",
     "max_image_side": 2048,
-    "vlm": {
-        "base_url": "http://localhost:8800/v1",
-        "model": "",
-        "api_key_env": "OPENAI_API_KEY",
-        "service": "solver_vlm",
-        "timeout_sec": 240.0,
-        "temperature": 0.0,
-        "max_tokens": 8192,
-        "extra_body": {},
-    },
     "cpu": {
         "engine": "rapidocr",
         "package": "rapidocr",
@@ -91,44 +84,31 @@ DEFAULT_OCR: dict[str, Any] = {
 DEFAULT_EXAM: dict[str, Any] = {
     "host": "127.0.0.1",
     "port": 8765,
-    "solver_service": "solver_llm",
-    "solver_vlm_service": "solver_vlm",
-    "solver_vision_mode": "auto",
     "auto_switch_after_ocr": True,
     "concurrency": 1,
 }
 
+DEFAULT_MODELS: dict[str, Any] = {
+    "solver_text": "",
+    "vision": "",
+    "embedding": "",
+    "profiles": {},
+}
 
-@dataclass
-class VlmOcrConfig:
-    base_url: str
-    model: str
-    api_key_env: str = "OPENAI_API_KEY"
-    api_key: str = field(default="", repr=False)
-    service: str = ""
-    timeout_sec: float = 120.0
-    temperature: float = 0.0
-    max_tokens: int = 8192
-    extra_body: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class OcrConfig:
-    backend: str
-    max_image_side: int
-    vlm: VlmOcrConfig
-    cpu_engine: str = "rapidocr"
-
-
-@dataclass
-class ExamConfig:
-    host: str = "127.0.0.1"
-    port: int = 8765
-    solver_service: str = ""
-    solver_vlm_service: str = ""
-    solver_vision_mode: str = "auto"  # auto | always | off
-    auto_switch_after_ocr: bool = True
-    concurrency: int = 1
+DEFAULT_DOWNLOADS: dict[str, Any] = {
+    "embedding": {
+        "model_path": "models/embeddings/Qwen3-Embedding-0.6B-Q8_0.gguf",
+        "repo": "Qwen/Qwen3-Embedding-0.6B-GGUF",
+        "filename": "Qwen3-Embedding-0.6B-Q8_0.gguf",
+        "revision": "main",
+        "size_bytes": 639150592,
+        "sha256": "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439",
+        "mirrors": [
+            "https://hf-mirror.com",
+            "https://huggingface.co",
+        ],
+    }
+}
 
 
 @dataclass
@@ -138,6 +118,7 @@ class LLMProfileConfig:
     model: str
     api_key_env: str = "OPENAI_API_KEY"
     api_key: str = field(default="", repr=False)
+    service: str = ""
     timeout_sec: float = 120.0
     temperature: float = 0.0
     max_tokens: int = 4096
@@ -148,19 +129,56 @@ class LLMProfileConfig:
 
 
 @dataclass
+class EmbeddingProfileConfig:
+    name: str
+    base_url: str
+    model: str
+    api_key_env: str = ""
+    api_key: str = field(default="", repr=False)
+    service: str = ""
+    batch_size: int = 8
+    max_batch_chars: int = 4500
+    timeout_sec: float = 180.0
+    max_retries: int = 3
+
+
+@dataclass
+class OcrConfig:
+    backend: str
+    max_image_side: int
+    vision: LLMProfileConfig | None = None
+    cpu_engine: str = "rapidocr"
+
+
+@dataclass
+class ExamConfig:
+    host: str = "127.0.0.1"
+    port: int = 8765
+    auto_switch_after_ocr: bool = True
+    concurrency: int = 1
+
+
+@dataclass
 class GlobalConfig:
     root: Path
     config_path: Path
-    default_llm: str
-    llm_profiles: dict[str, dict[str, Any]]
-    embedding: dict[str, Any]
+    models: dict[str, Any]
     kb_root: Path
     runs_dir: Path
     tools: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_TOOLS))
     services: dict[str, dict[str, Any]] = field(default_factory=dict)
     ocr: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_OCR))
     exam: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_EXAM))
+    downloads: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_DOWNLOADS))
     raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def model_profiles(self) -> dict[str, dict[str, Any]]:
+        profs = self.models.get("profiles")
+        return profs if isinstance(profs, dict) else {}
+
+    def role_profile_name(self, role: str) -> str:
+        return str(self.models.get(role) or "").strip()
 
     def tool_mode(self, tool_name: str) -> str:
         cfg = self.tools.get(tool_name)
@@ -305,6 +323,43 @@ def set_yaml_value(path: Path, dotted_key: str, value: Any) -> dict[str, Any]:
     return data
 
 
+def update_yaml_sections(
+    path: Path,
+    updates: dict[str, Any],
+    *,
+    replace_keys: set[str] | frozenset[str] | None = None,
+) -> dict[str, Any]:
+    """Atomically merge top-level sections into a YAML file, preserving untouched keys.
+
+    Keys listed in `replace_keys` replace the entire mapping/value instead of deep-merging,
+    allowing callers to add or remove map entries (e.g. `models`, `services`).
+    """
+    data = _read_yaml(path)
+    replace_set = set(replace_keys or ())
+    for key, val in updates.items():
+        if key in replace_set or not (isinstance(val, dict) and isinstance(data.get(key), dict)):
+            data[key] = copy.deepcopy(val)
+        else:
+            data[key] = _deep_merge(data[key], val)
+    _write_yaml_atomic(path, data)
+    return data
+
+
+def _resolve_api_key(api_key_env: str) -> str:
+    key_env = str(api_key_env or "").strip()
+    if not key_env:
+        return ""
+    api_key = os.environ.get(key_env, "").strip()
+    if not api_key and key_env != "OPENAI_API_KEY":
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    return api_key
+
+
+def check_api_key_configured(api_key_env: str) -> bool:
+    """Return whether the configured API key environment variable is non-empty."""
+    return bool(_resolve_api_key(api_key_env))
+
+
 def _resolve_path(root: Path, raw: str | Path) -> Path:
     p = Path(raw)
     return p if p.is_absolute() else (root / p).resolve()
@@ -323,43 +378,34 @@ def load_global_config(root: Path | None = None, config_file: Path | None = None
     kb_root = _resolve_path(project_root, runtime.get("kb_root", DEFAULT_KB_ROOT))
     runs_dir = _resolve_path(project_root, runtime.get("runs_dir", DEFAULT_RUNS_DIR))
 
-    llm_profiles = raw.get("llm_profiles") if isinstance(raw.get("llm_profiles"), dict) else {}
-    default_llm = str(raw.get("default_llm") or (next(iter(llm_profiles), "openai-default")))
-
-    embedding = copy.deepcopy(raw.get("embedding") if isinstance(raw.get("embedding"), dict) else {})
-    if "llama_cpp" in embedding and isinstance(embedding["llama_cpp"], dict):
-        mp = embedding["llama_cpp"].get("model_path", "")
-        if mp:
-            embedding["llama_cpp"]["model_path"] = str(_resolve_path(project_root, mp))
-    embedding.setdefault("backend", "llama_cpp")
+    raw_models = raw.get("models") if isinstance(raw.get("models"), dict) else {}
+    raw_profiles = raw_models.get("profiles") if isinstance(raw_models.get("profiles"), dict) else {}
+    models = {
+        "solver_text": str(raw_models.get("solver_text") or "").strip(),
+        "vision": str(raw_models.get("vision") or "").strip(),
+        "embedding": str(raw_models.get("embedding") or "").strip(),
+        "profiles": copy.deepcopy(raw_profiles),
+    }
 
     tools = _deep_merge(DEFAULT_TOOLS, raw.get("tools") or {})
     services = copy.deepcopy(raw.get("services") if isinstance(raw.get("services"), dict) else {})
-    ocr = _deep_merge(DEFAULT_OCR, raw.get("ocr") if isinstance(raw.get("ocr"), dict) else {})
-    exam = _deep_merge(DEFAULT_EXAM, raw.get("exam") if isinstance(raw.get("exam"), dict) else {})
+    ocr = _deep_merge(DEFAULT_OCR, raw.get("ocr") or {})
+    exam = _deep_merge(DEFAULT_EXAM, raw.get("exam") or {})
+    downloads = _deep_merge(DEFAULT_DOWNLOADS, raw.get("downloads") or {})
 
     return GlobalConfig(
         root=project_root,
         config_path=cfg_path,
-        default_llm=default_llm,
-        llm_profiles=copy.deepcopy(llm_profiles),
-        embedding=embedding,
+        models=models,
         kb_root=kb_root,
         runs_dir=runs_dir,
         tools=tools,
         services=services,
         ocr=ocr,
         exam=exam,
+        downloads=downloads,
         raw=raw,
     )
-
-
-def _resolve_api_key(api_key_env: str) -> str:
-    key_env = str(api_key_env or "OPENAI_API_KEY").strip()
-    api_key = os.environ.get(key_env, "").strip()
-    if not api_key and key_env != "OPENAI_API_KEY":
-        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    return api_key
 
 
 def resolve_service_specs(global_cfg: GlobalConfig) -> dict[str, ServiceSpec]:
@@ -386,6 +432,8 @@ def resolve_service_specs(global_cfg: GlobalConfig) -> dict[str, ServiceSpec]:
             if isinstance(env_raw, dict)
             else {}
         )
+        cwd_raw = str(raw_entry.get("cwd") or "").strip()
+        cwd = str(_resolve_path(global_cfg.root, cwd_raw)) if cwd_raw else str(global_cfg.root)
         specs[name] = ServiceSpec(
             name=name,
             start_command=start_cmd,
@@ -394,97 +442,146 @@ def resolve_service_specs(global_cfg: GlobalConfig) -> dict[str, ServiceSpec]:
             startup_timeout_sec=max(1.0, float(raw_entry.get("startup_timeout_sec", 180.0))),
             shutdown_timeout_sec=max(1.0, float(raw_entry.get("shutdown_timeout_sec", 20.0))),
             exclusive_gpu=bool(raw_entry.get("exclusive_gpu", True)),
-            cwd=str(raw_entry.get("cwd") or "").strip(),
+            cwd=cwd,
             env=env,
         )
     return specs
+
+
+def resolve_llm_profile(
+    global_cfg: GlobalConfig,
+    profile_name: str | None = None,
+    *,
+    role: str = "solver_text",
+) -> LLMProfileConfig:
+    """Resolve a chat/vision model profile by explicit name or role (`solver_text` | `vision`)."""
+    profiles = global_cfg.model_profiles
+    name = str(profile_name or "").strip()
+    if not name:
+        name = global_cfg.role_profile_name(role)
+        if not name and role == "vision":
+            name = global_cfg.role_profile_name("solver_text")
+        if not name:
+            for cand_name, cand_entry in profiles.items():
+                if isinstance(cand_entry, dict) and str(cand_entry.get("kind") or "chat").lower() == "chat":
+                    name = cand_name
+                    break
+
+    entry = profiles.get(name)
+    if not isinstance(entry, dict):
+        available = ", ".join(
+            sorted(
+                k
+                for k, v in profiles.items()
+                if isinstance(v, dict) and str(v.get("kind") or "chat").lower() == "chat"
+            )
+        ) or "(none)"
+        raise ValueError(f"Chat model profile '{name}' not found. Available: {available}")
+
+    kind = str(entry.get("kind") or "chat").strip().lower()
+    if kind != "chat":
+        raise ValueError(f"Model profile '{name}' has kind='{kind}', expected 'chat'.")
+
+    api_key_env = str(entry.get("api_key_env") or "").strip()
+    extra = entry.get("extra_body")
+    return LLMProfileConfig(
+        name=name,
+        base_url=str(entry.get("base_url") or "https://api.openai.com/v1").rstrip("/"),
+        model=str(entry.get("model") or "").strip(),
+        api_key_env=api_key_env,
+        api_key=_resolve_api_key(api_key_env),
+        service=str(entry.get("service") or "").strip(),
+        timeout_sec=max(5.0, float(entry.get("timeout_sec", 120.0))),
+        temperature=float(entry.get("temperature", 0.0)),
+        max_tokens=max(64, int(entry.get("max_tokens", 4096))),
+        max_retries=max(0, int(entry.get("max_retries", 5))),
+        retry_backoff_sec=max(0.0, float(entry.get("retry_backoff_sec", 2.0))),
+        retry_max_backoff_sec=max(0.0, float(entry.get("retry_max_backoff_sec", 60.0))),
+        extra_body=copy.deepcopy(extra) if isinstance(extra, dict) else {},
+    )
+
+
+def resolve_embedding_profile(
+    global_cfg: GlobalConfig,
+    profile_name: str | None = None,
+) -> EmbeddingProfileConfig:
+    """Resolve an embedding model profile by explicit name or `models.embedding`."""
+    profiles = global_cfg.model_profiles
+    name = str(profile_name or "").strip() or global_cfg.role_profile_name("embedding")
+    if not name:
+        for cand_name, cand_entry in profiles.items():
+            if isinstance(cand_entry, dict) and str(cand_entry.get("kind") or "").lower() == "embedding":
+                name = cand_name
+                break
+
+    entry = profiles.get(name)
+    if not isinstance(entry, dict):
+        available = ", ".join(
+            sorted(
+                k
+                for k, v in profiles.items()
+                if isinstance(v, dict) and str(v.get("kind") or "").lower() == "embedding"
+            )
+        ) or "(none)"
+        raise ValueError(f"Embedding model profile '{name}' not found. Available: {available}")
+
+    kind = str(entry.get("kind") or "embedding").strip().lower()
+    if kind != "embedding":
+        raise ValueError(f"Model profile '{name}' has kind='{kind}', expected 'embedding'.")
+
+    api_key_env = str(entry.get("api_key_env") or "").strip()
+    return EmbeddingProfileConfig(
+        name=name,
+        base_url=str(entry.get("base_url") or "http://127.0.0.1:3034/v1").rstrip("/"),
+        model=str(entry.get("model") or "").strip(),
+        api_key_env=api_key_env,
+        api_key=_resolve_api_key(api_key_env),
+        service=str(entry.get("service") or "").strip(),
+        batch_size=max(1, int(entry.get("batch_size", 8))),
+        max_batch_chars=max(256, int(entry.get("max_batch_chars", 4500))),
+        timeout_sec=max(5.0, float(entry.get("timeout_sec", 180.0))),
+        max_retries=max(0, int(entry.get("max_retries", 3))),
+    )
 
 
 def resolve_ocr_config(
     global_cfg: GlobalConfig,
     *,
     backend_override: str | None = None,
+    vision_profile_override: str | None = None,
 ) -> OcrConfig:
     raw_ocr = global_cfg.ocr if isinstance(global_cfg.ocr, dict) else {}
-    backend = str(backend_override or raw_ocr.get("default_backend") or "vlm").strip().lower()
+    backend = str(backend_override or raw_ocr.get("default_backend") or "cpu").strip().lower()
     if backend not in ("vlm", "cpu"):
         raise ValueError(f"Unsupported OCR backend: {backend!r}. Expected 'vlm' or 'cpu'.")
     max_side = max(512, int(raw_ocr.get("max_image_side", 2048)))
 
-    raw_vlm = raw_ocr.get("vlm") if isinstance(raw_ocr.get("vlm"), dict) else {}
-    default_llm_entry = global_cfg.llm_profiles.get(global_cfg.default_llm) or {}
-    base_url = str(
-        raw_vlm.get("base_url")
-        or default_llm_entry.get("base_url")
-        or "http://localhost:8800/v1"
-    ).rstrip("/")
-    model = str(raw_vlm.get("model") or default_llm_entry.get("model") or "").strip()
-    api_key_env = str(raw_vlm.get("api_key_env") or "OPENAI_API_KEY").strip()
-    extra = raw_vlm.get("extra_body")
-    vlm_cfg = VlmOcrConfig(
-        base_url=base_url,
-        model=model,
-        api_key_env=api_key_env,
-        api_key=_resolve_api_key(api_key_env),
-        service=str(raw_vlm.get("service") or "").strip(),
-        timeout_sec=max(5.0, float(raw_vlm.get("timeout_sec", 120.0))),
-        temperature=float(raw_vlm.get("temperature", 0.0)),
-        max_tokens=max(256, int(raw_vlm.get("max_tokens", 8192))),
-        extra_body=copy.deepcopy(extra) if isinstance(extra, dict) else {},
-    )
+    vision_prof: LLMProfileConfig | None = None
+    if backend == "vlm" or vision_profile_override or global_cfg.role_profile_name("vision") or global_cfg.role_profile_name("solver_text"):
+        try:
+            vision_prof = resolve_llm_profile(global_cfg, vision_profile_override, role="vision")
+        except ValueError:
+            if backend == "vlm":
+                raise
+            vision_prof = None
 
     raw_cpu = raw_ocr.get("cpu") if isinstance(raw_ocr.get("cpu"), dict) else {}
     cpu_engine = str(raw_cpu.get("engine") or "rapidocr").strip().lower()
     return OcrConfig(
         backend=backend,
         max_image_side=max_side,
-        vlm=vlm_cfg,
+        vision=vision_prof,
         cpu_engine=cpu_engine,
     )
 
 
 def resolve_exam_config(global_cfg: GlobalConfig) -> ExamConfig:
     raw_exam = global_cfg.exam if isinstance(global_cfg.exam, dict) else {}
-    vmode = str(raw_exam.get("solver_vision_mode") or "auto").strip().lower()
-    if vmode not in ("auto", "always", "off"):
-        vmode = "auto"
     return ExamConfig(
         host=str(raw_exam.get("host") or "127.0.0.1").strip() or "127.0.0.1",
         port=int(raw_exam.get("port", 8765)),
-        solver_service=str(raw_exam.get("solver_service") or "").strip(),
-        solver_vlm_service=str(raw_exam.get("solver_vlm_service") or "").strip(),
-        solver_vision_mode=vmode,
         auto_switch_after_ocr=bool(raw_exam.get("auto_switch_after_ocr", True)),
         concurrency=max(1, int(raw_exam.get("concurrency", 1))),
-    )
-
-
-def resolve_llm_profile(global_cfg: GlobalConfig, profile_name: str | None = None) -> LLMProfileConfig:
-    name = profile_name or global_cfg.default_llm
-    entry = global_cfg.llm_profiles.get(name)
-    if not isinstance(entry, dict):
-        available = ", ".join(sorted(global_cfg.llm_profiles)) or "(none)"
-        raise ValueError(f"LLM profile '{name}' not found. Available profiles: {available}")
-
-    api_key_env = str(entry.get("api_key_env") or "OPENAI_API_KEY").strip()
-    api_key = os.environ.get(api_key_env, "").strip()
-    if not api_key and api_key_env != "OPENAI_API_KEY":
-        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-
-    extra = entry.get("extra_body")
-    return LLMProfileConfig(
-        name=name,
-        base_url=str(entry.get("base_url") or "https://api.openai.com/v1").rstrip("/"),
-        model=str(entry.get("model") or ""),
-        api_key_env=api_key_env,
-        api_key=api_key,
-        timeout_sec=float(entry.get("timeout_sec", 120.0)),
-        temperature=float(entry.get("temperature", 0.0)),
-        max_tokens=int(entry.get("max_tokens", 4096)),
-        max_retries=max(0, int(entry.get("max_retries", 5))),
-        retry_backoff_sec=max(0.0, float(entry.get("retry_backoff_sec", 2.0))),
-        retry_max_backoff_sec=max(0.0, float(entry.get("retry_max_backoff_sec", 60.0))),
-        extra_body=copy.deepcopy(extra) if isinstance(extra, dict) else {},
     )
 
 

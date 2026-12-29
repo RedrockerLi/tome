@@ -53,11 +53,19 @@ class FakeLLM:
 
 def _setup_kb(tmp_path: Path, *, calc_enabled: bool = True, max_rounds: int = 4):
     (tmp_path / "config.yaml").write_text(
-        "default_llm: fake\n"
-        "llm_profiles:\n"
-        "  fake:\n"
-        "    base_url: https://example.com/v1\n"
-        "    model: fake\n"
+        "models:\n"
+        "  solver_text: fake\n"
+        "  vision: ''\n"
+        "  embedding: emb\n"
+        "  profiles:\n"
+        "    fake:\n"
+        "      kind: chat\n"
+        "      base_url: https://example.com/v1\n"
+        "      model: fake\n"
+        "    emb:\n"
+        "      kind: embedding\n"
+        "      base_url: http://127.0.0.1:3034/v1\n"
+        "      model: mock:v1\n"
         "runtime:\n"
         "  kb_root: kb\n"
         "  runs_dir: runs\n",

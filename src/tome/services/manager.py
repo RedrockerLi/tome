@@ -140,10 +140,65 @@ class ServiceManager:
 
     @property
     def specs(self) -> dict[str, ServiceSpec]:
-        return dict(self._specs)
+        with self._state_lock:
+            return dict(self._specs)
 
     def has_service(self, name: str) -> bool:
-        return bool(name and name in self._specs)
+        with self._state_lock:
+            return bool(name and name in self._specs)
+
+    def update_specs(self, new_specs: dict[str, ServiceSpec]) -> dict[str, list[str]]:
+        """Update service definitions live; rejects deleting an actively managed running service."""
+        with self._op_lock:
+            with self._state_lock:
+                removed = [name for name in self._specs if name not in new_specs]
+                for name in removed:
+                    mp = self._managed.get(name)
+                    if mp is not None and mp.proc.poll() is None:
+                        raise ServiceError(f"服务 '{name}' 正在运行中，请先停止后再删除。")
+
+                changed_active: list[str] = []
+                for name, spec in new_specs.items():
+                    old_spec = self._specs.get(name)
+                    st = self._states.get(name)
+                    if old_spec is not None and old_spec != spec:
+                        if st is not None and st.state in ("running", "external", "starting"):
+                            changed_active.append(name)
+
+                self._specs = dict(new_specs)
+                for name in removed:
+                    self._states.pop(name, None)
+                for name, spec in self._specs.items():
+                    if name not in self._states:
+                        self._states[name] = ServiceStatus(
+                            name=name,
+                            state="stopped",
+                            healthy=False,
+                            managed=False,
+                            health_url=spec.health_url,
+                            exclusive_gpu=spec.exclusive_gpu,
+                        )
+                    else:
+                        self._states[name].health_url = spec.health_url
+                        self._states[name].exclusive_gpu = spec.exclusive_gpu
+                updated_statuses = [ServiceStatus(**st.__dict__) for st in self._states.values()]
+
+            for st in updated_statuses:
+                self._emit(st)
+            return {
+                "changed_active": changed_active,
+                "removed": removed,
+            }
+
+    def restart_service(self, name: str) -> ServiceStatus:
+        """Stop a managed service (if running) and switch/start it using the latest spec."""
+        self._require_spec(name)
+        with self._op_lock:
+            with self._state_lock:
+                is_managed = name in self._managed
+            if is_managed:
+                self.stop_service(name)
+            return self.switch_to(name)
 
     @staticmethod
     def _default_health_probe(url: str, timeout_sec: float) -> bool:

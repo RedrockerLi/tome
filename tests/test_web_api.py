@@ -65,11 +65,12 @@ def test_web_api_end_to_end(tmp_path: Path) -> None:
     session = ExamSession(
         kb_profile=KBProfile(name="demo", domain="Demo", kb_dir=kb_dir, profile_path=kb_dir / "profile.yaml"),
         store=ExamStore(tmp_path / "run_web"),
-        exam_cfg=ExamConfig(solver_service="solver_llm", auto_switch_after_ocr=False),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
         ocr_backend_name="cpu",
         ocr_factory=lambda _k: _StubOcr(),
         solver_factory=lambda: (_StubSolver(), lambda: None),
         service_manager=_StubServices(),
+        solver_text_service="solver_llm",
     )
     app = create_exam_app(session, close_on_shutdown=True)
     with TestClient(app) as client:
@@ -174,11 +175,12 @@ def test_web_api_crops_vision_mode_global_context_and_logs(tmp_path: Path) -> No
     session = ExamSession(
         kb_profile=KBProfile(name="demo", domain="Demo", kb_dir=kb_dir, profile_path=kb_dir / "profile.yaml"),
         store=store,
-        exam_cfg=ExamConfig(solver_service="solver_llm", auto_switch_after_ocr=False),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
         ocr_backend_name="cpu",
         ocr_factory=lambda _k: _CropOcr(),
         solver_factory=lambda: (_StubSolver(), lambda: None),
         service_manager=_StubServices(),
+        solver_text_service="solver_llm",
     )
     app = create_exam_app(session, close_on_shutdown=True)
     with TestClient(app) as client:
@@ -220,11 +222,7 @@ def test_web_api_crops_vision_mode_global_context_and_logs(tmp_path: Path) -> No
         # Delete crop
         assert client.delete(f"/api/crops/context/{c['id']}/{crop_id}").status_code == 200
 
-        # Vision mode switch & service log tail
-        r_vm = client.post("/api/solver/vision-mode", json={"mode": "always"})
-        assert r_vm.status_code == 200
-        assert r_vm.json()["state"]["solver_vision_mode"] == "always"
-
+        # Service log tail
         r_log = client.get("/api/services/solver_llm/logs?lines=10")
         assert r_log.status_code == 200
         assert "ready" in r_log.json()["log"]

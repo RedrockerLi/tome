@@ -14,19 +14,23 @@ import yaml
 from tome.agent import TomeSolver
 from tome.benchmark import run_benchmark
 from tome.config import (
+    MODEL_ROLES,
     get_yaml_value,
     init_kb,
     load_global_config,
     load_kb_profile,
     parse_typed_value,
+    resolve_embedding_profile,
     resolve_exam_config,
     resolve_llm_profile,
+    resolve_service_specs,
     set_yaml_value,
 )
 from tome.embeddings import create_embedding_backend, download_embedding_model
 from tome.kb import HybridRetriever, KnowledgeStore, build_kb
 from tome.llm import OpenAICompatClient
 from tome.ocr import ensure_cpu_ocr_installed
+from tome.services import ServiceManager
 
 
 def _split_csv(raw: str | None) -> list[str] | None:
@@ -50,27 +54,22 @@ def _cmd_init(args: argparse.Namespace) -> int:
     elif env_path.exists():
         print(f"[init] Existing .env preserved: {env_path}")
 
-    backend = str(gcfg.embedding.get("backend") or "llama_cpp").strip()
-    print(f"[init] Embedding backend: {backend}")
-    if backend == "llama_cpp":
-        lcfg = gcfg.embedding.get("llama_cpp") or {}
-        server_bin = str(lcfg.get("server_bin") or "llama-server")
-        bin_path = Path(server_bin)
-        resolved = str(bin_path.resolve()) if bin_path.is_file() else (shutil.which(server_bin) or "")
-        if resolved:
-            print(f"[init] llama-server found: {resolved}")
-        else:
-            print(f"[init] WARNING: llama-server not found ({server_bin!r}). Install llama.cpp or switch embedding.backend to openai_api.")
-        if not args.skip_model:
-            dest = download_embedding_model(
-                gcfg,
-                mirror_override=args.mirror,
-                verify_sha256=not args.no_sha256,
-                force=bool(args.force),
-            )
-            print(f"[init] Embedding model ready: {dest}")
-        else:
-            print("[init] Skipped embedding model download (--skip-model).")
+    resolved_llama = shutil.which("llama-server") or ""
+    if resolved_llama:
+        print(f"[init] llama-server found: {resolved_llama}")
+    else:
+        print("[init] WARNING: llama-server not found in PATH. Install llama.cpp if using local GGUF services.")
+
+    if not args.skip_model:
+        dest = download_embedding_model(
+            gcfg,
+            mirror_override=args.mirror,
+            verify_sha256=not args.no_sha256,
+            force=bool(args.force),
+        )
+        print(f"[init] Embedding model ready: {dest}")
+    else:
+        print("[init] Skipped embedding model download (--skip-model).")
     if not args.skip_ocr:
         ensure_cpu_ocr_installed(
             gcfg,
@@ -97,7 +96,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
         args.kb,
         gcfg,
         full=bool(args.full),
-        backend_override=args.embedding_backend,
+        embedding_profile=args.embedding,
     )
     return 0
 
@@ -109,7 +108,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
     backend = None
     try:
         if not args.lexical_only:
-            backend = create_embedding_backend(gcfg, backend_override=args.embedding_backend)
+            backend = create_embedding_backend(gcfg, profile_name=args.embedding)
         retriever = HybridRetriever(profile, store, backend)
         hits = retriever.retrieve(
             args.query,
@@ -163,8 +162,11 @@ def _cmd_solve(args: argparse.Namespace) -> int:
     if args.wrapup_reserve is not None:
         profile.agent["wrapup_reserve_sec"] = args.wrapup_reserve
     llm_prof = resolve_llm_profile(gcfg, args.llm)
+    svc_manager = ServiceManager(resolve_service_specs(gcfg))
     store = KnowledgeStore(profile.index_dir)
-    backend = create_embedding_backend(gcfg, backend_override=args.embedding_backend)
+    backend = create_embedding_backend(
+        gcfg, profile_name=args.embedding, service_manager=svc_manager
+    )
     client = OpenAICompatClient(
         llm_prof,
         on_retry=lambda attempt, max_retries, delay, exc: print(
@@ -179,6 +181,8 @@ def _cmd_solve(args: argparse.Namespace) -> int:
         ),
     )
     try:
+        if llm_prof.service and svc_manager.has_service(llm_prof.service):
+            svc_manager.ensure_started(llm_prof.service)
         retriever = HybridRetriever(profile, store, backend)
         solver = TomeSolver(profile, retriever, client, tools_cfg=gcfg.tools)
 
@@ -228,6 +232,7 @@ def _cmd_solve(args: argparse.Namespace) -> int:
         client.close()
         backend.close()
         store.close()
+        svc_manager.stop_all_managed()
 
 
 def _cmd_bench(args: argparse.Namespace) -> int:
@@ -266,7 +271,10 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         finally:
             store.close()
 
-    backend = create_embedding_backend(gcfg, backend_override=args.embedding_backend)
+    svc_manager = ServiceManager(resolve_service_specs(gcfg))
+    backend = create_embedding_backend(
+        gcfg, profile_name=args.embedding, service_manager=svc_manager
+    )
     client = OpenAICompatClient(
         llm_prof,
         on_retry=lambda attempt, max_retries, delay, exc: print(
@@ -279,6 +287,8 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         ),
     )
     try:
+        if llm_prof.service and svc_manager.has_service(llm_prof.service):
+            svc_manager.ensure_started(llm_prof.service)
         retriever = HybridRetriever(profile, store, backend)
         solver = TomeSolver(profile, retriever, client, tools_cfg=gcfg.tools)
         run_benchmark(
@@ -305,6 +315,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         client.close()
         backend.close()
         store.close()
+        svc_manager.stop_all_managed()
 
 
 def _cmd_exam(args: argparse.Namespace) -> int:
@@ -327,7 +338,7 @@ def _cmd_exam(args: argparse.Namespace) -> int:
         kb_profile=profile,
         llm_profile_name=args.llm,
         ocr_backend_override=args.ocr,
-        embedding_backend_override=args.embedding_backend,
+        embedding_profile_override=args.embedding,
         resume_dir=Path(args.resume) if args.resume else None,
         stream_solve=bool(args.stream),
     )
@@ -379,12 +390,24 @@ def _cmd_config(args: argparse.Namespace) -> int:
         return 0
 
     if action == "use-llm":
-        if args.profile_name not in gcfg.llm_profiles:
-            avail = ", ".join(sorted(gcfg.llm_profiles)) or "(none)"
-            print(f"Error: unknown LLM profile '{args.profile_name}'. Available: {avail}", file=sys.stderr)
+        if args.profile_name not in gcfg.model_profiles:
+            avail = ", ".join(sorted(gcfg.model_profiles)) or "(none)"
+            print(f"Error: unknown model profile '{args.profile_name}'. Available: {avail}", file=sys.stderr)
             return 2
-        set_yaml_value(gcfg.config_path, "default_llm", args.profile_name)
-        print(f"Set default_llm = {args.profile_name!r} in {gcfg.config_path}")
+        resolve_llm_profile(gcfg, args.profile_name)
+        set_yaml_value(gcfg.config_path, "models.solver_text", args.profile_name)
+        print(f"Set models.solver_text = {args.profile_name!r} in {gcfg.config_path}")
+        return 0
+
+    if action == "use-model":
+        role = args.role
+        pname = args.profile_name
+        if role == "embedding":
+            resolve_embedding_profile(gcfg, pname)
+        else:
+            resolve_llm_profile(gcfg, pname, role=role)
+        set_yaml_value(gcfg.config_path, f"models.{role}", pname)
+        print(f"Set models.{role} = {pname!r} in {gcfg.config_path}")
         return 0
 
     print(f"Unknown config action: {action}", file=sys.stderr)
@@ -415,7 +438,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_build = sub.add_parser("build", help="Build or incrementally update a KB index.")
     p_build.add_argument("--kb", required=True, help="Knowledge base name.")
     p_build.add_argument("--full", action="store_true", help="Force full from-scratch rebuild.")
-    p_build.add_argument("--embedding-backend", choices=["llama_cpp", "openai_api"], default=None)
+    p_build.add_argument("--embedding", default=None, help="Embedding model profile name from config.yaml.")
     p_build.set_defaults(func=_cmd_build)
 
     p_search = sub.add_parser("search", help="Run hybrid search against a built KB.")
@@ -424,7 +447,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--top-k", type=int, default=5)
     p_search.add_argument("--collection", default="all")
     p_search.add_argument("--lexical-only", action="store_true")
-    p_search.add_argument("--embedding-backend", choices=["llama_cpp", "openai_api"], default=None)
+    p_search.add_argument("--embedding", default=None, help="Embedding model profile name from config.yaml.")
     p_search.add_argument("--json", action="store_true")
     p_search.set_defaults(func=_cmd_search)
 
@@ -432,8 +455,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_solve.add_argument("--kb", required=True)
     p_solve.add_argument("question", nargs="?", default="")
     p_solve.add_argument("--file", default="", help="Read question text from a file.")
-    p_solve.add_argument("--llm", default=None, help="LLM profile name from config.yaml.")
-    p_solve.add_argument("--embedding-backend", choices=["llama_cpp", "openai_api"], default=None)
+    p_solve.add_argument("--llm", default=None, help="Chat model profile name from config.yaml.")
+    p_solve.add_argument("--embedding", default=None, help="Embedding model profile name from config.yaml.")
     p_solve.add_argument(
         "--stream",
         action=argparse.BooleanOptionalAction,
@@ -458,7 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--kb", required=True)
     p_bench.add_argument("--dataset", required=True, help="Path to generic JSONL benchmark dataset.")
     p_bench.add_argument("--llm", default=None)
-    p_bench.add_argument("--embedding-backend", choices=["llama_cpp", "openai_api"], default=None)
+    p_bench.add_argument("--embedding", default=None, help="Embedding model profile name from config.yaml.")
     p_bench.add_argument("--suites", default=None, help="Comma-separated suite filter.")
     p_bench.add_argument("--tags", default=None, help="Comma-separated tag filter.")
     p_bench.add_argument("--limit", type=int, default=None)
@@ -494,9 +517,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_exam = sub.add_parser("exam", help="Launch local streaming exam workbench (OCR -> Review -> Solve).")
     p_exam.add_argument("--kb", required=True, help="Knowledge base name.")
-    p_exam.add_argument("--llm", default=None, help="LLM profile name from config.yaml.")
+    p_exam.add_argument("--llm", default=None, help="Chat model profile name from config.yaml.")
     p_exam.add_argument("--ocr", choices=["vlm", "cpu"], default=None, help="Initial OCR backend (vlm or cpu).")
-    p_exam.add_argument("--embedding-backend", choices=["llama_cpp", "openai_api"], default=None)
+    p_exam.add_argument("--embedding", default=None, help="Embedding model profile name from config.yaml.")
     p_exam.add_argument("--host", default=None, help="Bind host (default from config.yaml, 127.0.0.1).")
     p_exam.add_argument("--port", type=int, default=None, help="Bind port (default from config.yaml, 8765).")
     p_exam.add_argument("--resume", default=None, help="Resume an existing runs/exam_<...> session directory.")
@@ -540,9 +563,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_tog.add_argument("state", choices=["on", "off", "true", "false", "auto"])
     p_tog.set_defaults(func=_cmd_config)
 
-    p_use = cfg_sub.add_parser("use-llm", help="Switch default_llm in global config.yaml.")
+    p_use = cfg_sub.add_parser("use-llm", help="Switch models.solver_text in global config.yaml.")
     p_use.add_argument("profile_name")
     p_use.set_defaults(func=_cmd_config)
+
+    p_use_model = cfg_sub.add_parser("use-model", help="Switch a role binding (solver_text | vision | embedding).")
+    p_use_model.add_argument("role", choices=list(MODEL_ROLES))
+    p_use_model.add_argument("profile_name")
+    p_use_model.set_defaults(func=_cmd_config)
 
     return parser
 

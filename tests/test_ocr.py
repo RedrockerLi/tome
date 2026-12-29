@@ -8,7 +8,7 @@ from pathlib import Path
 import httpx
 from PIL import Image
 
-from tome.config import GlobalConfig, VlmOcrConfig
+from tome.config import GlobalConfig, LLMProfileConfig
 from tome.ocr import (
     RapidOcrBackend,
     VlmOcrBackend,
@@ -183,7 +183,8 @@ def test_vlm_backend_sends_openai_vision_request(tmp_path: Path) -> None:
 
     client = httpx.Client(transport=httpx.MockTransport(_handler))
     backend = VlmOcrBackend(
-        VlmOcrConfig(
+        LLMProfileConfig(
+            name="ocr_vlm",
             base_url="http://localhost:8800/v1",
             model="qwen4-35b-a3b",
             api_key="test-key",
@@ -292,9 +293,7 @@ def test_ensure_cpu_ocr_installed_invokes_pip_when_forced(tmp_path: Path) -> Non
     cfg = GlobalConfig(
         root=tmp_path,
         config_path=tmp_path / "config.yaml",
-        default_llm="openai-default",
-        llm_profiles={},
-        embedding={},
+        models={"solver_text": "", "vision": "", "embedding": "", "profiles": {}},
         kb_root=tmp_path / "kb",
         runs_dir=tmp_path / "runs",
         ocr={"cpu": {"engine": "rapidocr", "package": "rapidocr"}},
@@ -389,7 +388,7 @@ def test_vlm_backend_recognize_crop_streams_sse_and_disables_thinking(tmp_path: 
 
     client = httpx.Client(transport=httpx.MockTransport(_handler))
     backend = VlmOcrBackend(
-        VlmOcrConfig(base_url="http://localhost:8800/v1", model="qwen4-35b-a3b", api_key="k"),
+        LLMProfileConfig(name="vlm", base_url="http://localhost:8800/v1", model="qwen4-35b-a3b", api_key="k"),
         http_client=client,
     )
     try:

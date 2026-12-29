@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from tome.config import VlmOcrConfig
+from tome.config import LLMProfileConfig
 from tome.llm.client import extract_think_blocks
 
 from .base import DraftBlock, OcrError, PageDraft
@@ -240,7 +240,7 @@ class VlmOcrBackend:
 
     def __init__(
         self,
-        cfg: VlmOcrConfig,
+        cfg: LLMProfileConfig,
         *,
         max_image_side: int = 2048,
         replacements: Sequence[tuple[str, str]] | None = None,
@@ -345,7 +345,7 @@ class VlmOcrBackend:
 
     def recognize(self, image_path: Path, *, image_id: str) -> PageDraft:
         if not self.cfg.model:
-            raise OcrError("VLM OCR 未配置 model，请在 config.yaml 的 ocr.vlm.model 中设置。")
+            raise OcrError("VLM OCR 未配置 model，请在模型配置中设置多模态模型 (models.vision)。")
         prepared = prepare_image(image_path, max_side=self.max_image_side, prefer_jpeg=True)
         b64 = base64.b64encode(prepared.data).decode("ascii")
         data_url = f"data:{prepared.mime_type};base64,{b64}"
@@ -385,7 +385,7 @@ class VlmOcrBackend:
     def recognize_crop(self, image_path: Path, *, hint: str = "") -> str:
         """Fast focused transcription of a user-cropped exam region (code, matrix, diagram, question)."""
         if not self.cfg.model:
-            raise OcrError("VLM OCR 未配置 model，请在 config.yaml 的 ocr.vlm.model 中设置。")
+            raise OcrError("VLM OCR 未配置 model，请在模型配置中设置多模态模型 (models.vision)。")
         prepared = prepare_image(image_path, max_side=min(1536, self.max_image_side), prefer_jpeg=True)
         b64 = base64.b64encode(prepared.data).decode("ascii")
         data_url = f"data:{prepared.mime_type};base64,{b64}"

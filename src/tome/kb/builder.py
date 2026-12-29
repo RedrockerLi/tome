@@ -56,7 +56,7 @@ def build_kb(
     *,
     full: bool = False,
     embedding_backend: EmbeddingBackend | None = None,
-    backend_override: str | None = None,
+    embedding_profile: str | None = None,
     embed_step_size: int = 32,
     progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -84,7 +84,7 @@ def build_kb(
 
     owns_backend = embedding_backend is None
     backend = embedding_backend or create_embedding_backend(
-        global_cfg, backend_override=backend_override
+        global_cfg, profile_name=embedding_profile
     )
 
     try:

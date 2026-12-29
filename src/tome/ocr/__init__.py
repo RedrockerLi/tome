@@ -24,9 +24,14 @@ def create_ocr_backend(
     kb_profile: KBProfile | None = None,
     *,
     backend_override: str | None = None,
+    vision_profile_override: str | None = None,
 ) -> OCRBackend:
     """Instantiate the configured OCR backend ('vlm' or 'cpu')."""
-    ocr_cfg = resolve_ocr_config(global_cfg, backend_override=backend_override)
+    ocr_cfg = resolve_ocr_config(
+        global_cfg,
+        backend_override=backend_override,
+        vision_profile_override=vision_profile_override,
+    )
     replacements = kb_profile.ocr_replacements if kb_profile is not None else []
     if ocr_cfg.backend == "cpu":
         return RapidOcrBackend(
@@ -34,11 +39,13 @@ def create_ocr_backend(
             replacements=replacements,
         )
     if ocr_cfg.backend == "vlm":
+        if ocr_cfg.vision is None:
+            raise OcrError("未配置多模态模型 Profile（models.vision），无法启用 VLM 识图。")
         specs = resolve_service_specs(global_cfg)
-        svc_spec = specs.get(ocr_cfg.vlm.service) if ocr_cfg.vlm.service else None
+        svc_spec = specs.get(ocr_cfg.vision.service) if ocr_cfg.vision.service else None
         exclusive_gpu = svc_spec.exclusive_gpu if svc_spec is not None else True
         return VlmOcrBackend(
-            ocr_cfg.vlm,
+            ocr_cfg.vision,
             max_image_side=ocr_cfg.max_image_side,
             replacements=replacements,
             exclusive_gpu=exclusive_gpu,

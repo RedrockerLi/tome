@@ -16,19 +16,11 @@
     </div>
     <div class="topbar-right">
       <div id="service-pills" class="service-pills"></div>
-      <label class="inline-control" title="选择批量 OCR 引擎（CPU 约 2 秒/页；局部图/公式可随时框选用 VLM 精识）">
+      <label class="inline-control" title="选择批量 OCR 引擎（CPU 约 2 秒/页；局部图/公式可随时框选用多模态模型精识）">
         <span>OCR:</span>
         <select id="ocr-backend-select">
           <option value="cpu">CPU 极速扫</option>
           <option value="vlm">整页 VLM</option>
-        </select>
-      </label>
-      <label class="inline-control" title="答题后端的视觉能力调度策略">
-        <span>看图求解:</span>
-        <select id="vision-mode-select">
-          <option value="auto">自动按需</option>
-          <option value="always">全程多模态</option>
-          <option value="off">仅纯文本</option>
         </select>
       </label>
       <button id="btn-switch-solver" class="btn btn-primary btn-sm" title="切换并预热推理后端与知识库">启动推理</button>
@@ -37,6 +29,7 @@
         <a class="btn btn-ghost btn-sm" href="/api/export/answers?format=txt" target="_blank">答案 .txt</a>
         <a class="btn btn-ghost btn-sm" href="/api/export/answers?format=md" target="_blank">详解 .md</a>
         <a class="btn btn-ghost btn-sm" href="/api/export/benchmark" target="_blank">JSONL</a>
+        <button id="btn-open-settings" class="btn btn-secondary btn-sm" title="打开系统与当前知识库设置">⚙ 设置</button>
       </div>
     </div>
   </header>
@@ -175,7 +168,44 @@
     </div>
   </div>
 
+  <div id="settings-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-dialog-settings">
+      <div class="modal-header">
+        <div class="settings-header-title">
+          <strong>⚙ 系统与知识库设置</strong>
+          <span id="settings-kb-tag" class="badge badge-info"></span>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-settings-reload" class="btn btn-ghost btn-xs" title="重新从磁盘/会话读取配置">刷新</button>
+          <button id="btn-settings-close" class="btn btn-ghost btn-xs">关闭</button>
+        </div>
+      </div>
+
+      <div class="settings-shell">
+        <nav class="settings-nav" id="settings-nav">
+          <button class="settings-tab active" data-settings-tab="models">模型配置</button>
+          <button class="settings-tab" data-settings-tab="services">本地服务</button>
+          <button class="settings-tab" data-settings-tab="solver_kb">解题与检索</button>
+          <button class="settings-tab" data-settings-tab="general">常规</button>
+        </nav>
+        <div id="settings-body" class="settings-body">
+          <div class="empty-state">正在加载配置…</div>
+        </div>
+      </div>
+
+      <div class="settings-footer">
+        <div id="settings-status" class="settings-status muted">修改后点击「保存并应用」将写回配置文件并热刷新运行态</div>
+        <div class="settings-footer-actions">
+          <button id="btn-settings-reset" class="btn btn-ghost btn-sm">撤销修改</button>
+          <button id="btn-settings-cancel" class="btn btn-secondary btn-sm">取消</button>
+          <button id="btn-settings-save" class="btn btn-primary btn-sm">保存并应用</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
   <script src="/static/app.js"></script>
+  <script src="/static/settings.js"></script>
 </body>
 </html>

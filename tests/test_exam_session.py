@@ -155,13 +155,14 @@ def test_full_exam_pipeline_auto_switch_clean_context_stale_and_resume(tmp_path:
     session = ExamSession(
         kb_profile=_make_kb_profile(tmp_path),
         store=store,
-        exam_cfg=ExamConfig(solver_service="solver_llm", auto_switch_after_ocr=True),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=True),
         ocr_backend_name="vlm",
         ocr_factory=lambda _kind: ocr,
         solver_factory=_solver_factory,
         service_manager=svc,
-        llm_profile_name="openai-default",
+        llm_profile_name="qwen4-text",
         llm_model="qwen4-35b-a3b",
+        solver_text_service="solver_llm",
     )
     try:
         # 1. Batch upload with natural filename sorting (p10 after p2 after p1).
@@ -253,11 +254,12 @@ def test_full_exam_pipeline_auto_switch_clean_context_stale_and_resume(tmp_path:
     resumed = ExamSession(
         kb_profile=_make_kb_profile(tmp_path),
         store=ExamStore(tmp_path / "run_1"),
-        exam_cfg=ExamConfig(solver_service="solver_llm"),
+        exam_cfg=ExamConfig(),
         ocr_backend_name="vlm",
         ocr_factory=lambda _k: ocr,
         solver_factory=lambda: (solver, lambda: None),
         service_manager=_FakeServiceManager(),
+        solver_text_service="solver_llm",
         resumed=True,
     )
     try:
@@ -274,7 +276,7 @@ def test_stream_merge_split_and_convert(tmp_path: Path) -> None:
     session = ExamSession(
         kb_profile=_make_kb_profile(tmp_path),
         store=ExamStore(tmp_path / "run_edit"),
-        exam_cfg=ExamConfig(solver_service="", auto_switch_after_ocr=False),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
         ocr_backend_name="cpu",
         ocr_factory=lambda _k: _FakeOcrBackend({}, service_name=""),
         solver_factory=lambda: (_FakeSolver(), lambda: None),
@@ -338,7 +340,7 @@ def test_pre_binding_scope_range_count_section_break_and_vlm_none(tmp_path: Path
     session = ExamSession(
         kb_profile=_make_kb_profile(tmp_path),
         store=ExamStore(tmp_path / "run_scope"),
-        exam_cfg=ExamConfig(solver_service="", auto_switch_after_ocr=False),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
         ocr_backend_name="cpu",
         ocr_factory=lambda _k: ocr,
         solver_factory=lambda: (_FakeSolver(), lambda: None),
@@ -394,7 +396,7 @@ def test_forward_cascade_unbind_respects_boundaries_and_supports_undo(tmp_path: 
     session = ExamSession(
         kb_profile=_make_kb_profile(tmp_path),
         store=ExamStore(tmp_path / "run_cascade"),
-        exam_cfg=ExamConfig(solver_service="", auto_switch_after_ocr=False),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
         ocr_backend_name="cpu",
         ocr_factory=lambda _k: ocr,
         solver_factory=lambda: (_FakeSolver(), lambda: None),
@@ -510,16 +512,13 @@ def test_global_context_cross_page_stitching_crops_and_vision_service_switch(tmp
     session = ExamSession(
         kb_profile=_make_kb_profile(tmp_path),
         store=store,
-        exam_cfg=ExamConfig(
-            solver_service="solver_llm",
-            solver_vlm_service="solver_vlm",
-            solver_vision_mode="auto",
-            auto_switch_after_ocr=True,
-        ),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=True),
         ocr_backend_name="cpu",
         ocr_factory=lambda kind: _CropAwareFakeOcr({}, service_name="solver_vlm") if kind == "vlm" else ocr,
         solver_factory=lambda: (solver, lambda: None),
         service_manager=svc,
+        solver_text_service="solver_llm",
+        vision_service="solver_vlm",
     )
     try:
         raw = _png_bytes()

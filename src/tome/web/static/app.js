@@ -167,11 +167,6 @@
     if (ocrSel.value !== d.ocr_backend) ocrSel.value = d.ocr_backend;
     ocrSel.disabled = d.phase === "ocr_running" || d.phase === "switching_to_ocr";
 
-    const visSel = $("vision-mode-select");
-    if (visSel && d.solver_vision_mode && visSel.value !== d.solver_vision_mode) {
-      visSel.value = d.solver_vision_mode;
-    }
-
     // Clickable service pills (open live log modal)
     const svcWrap = $("service-pills");
     const svcs = d.services || {};
@@ -976,17 +971,6 @@
       }
     });
 
-    $("vision-mode-select").addEventListener("change", async (e) => {
-      try {
-        const resp = await api("POST", "/api/solver/vision-mode", { mode: e.target.value });
-        applyState(resp.state);
-        showToast(`看图求解策略已设为 ${e.target.options[e.target.selectedIndex].text}`);
-      } catch (err) {
-        showToast(err.message);
-        renderTopbar();
-      }
-    });
-
     $("service-pills").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-open-log]");
       if (btn) openServiceLogModal(btn.dataset.openLog);
@@ -1550,6 +1534,15 @@
       // Browser EventSource automatically reconnects.
     };
   }
+
+  window.TomeWorkbench = {
+    api,
+    showToast,
+    escapeHtml,
+    applyState,
+    openServiceLogModal,
+    getState: () => state.data,
+  };
 
   wireEvents();
   api("GET", "/api/state?probe=true")

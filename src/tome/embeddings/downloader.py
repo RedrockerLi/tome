@@ -74,11 +74,11 @@ def download_embedding_model(
 ) -> Path:
     """Ensure the configured local GGUF embedding model exists and passes verification."""
     log = progress_cb or (lambda msg: print(msg, flush=True))
-    cfg = global_cfg.embedding.get("llama_cpp") or {}
+    cfg = (global_cfg.downloads or {}).get("embedding") or {}
 
     raw_model_path = str(cfg.get("model_path") or "").strip()
     if not raw_model_path:
-        raise ValueError("embedding.llama_cpp.model_path is not configured in config.yaml.")
+        raise ValueError("downloads.embedding.model_path is not configured in config.yaml.")
     dest = Path(raw_model_path)
     if not dest.is_absolute():
         dest = (global_cfg.root / dest).resolve()
@@ -95,7 +95,7 @@ def download_embedding_model(
 
     if not repo or not filename:
         raise ValueError(
-            "embedding.llama_cpp.repo and filename must be configured in config.yaml to download the model."
+            "downloads.embedding.repo and filename must be configured in config.yaml to download the model."
         )
 
     dest.parent.mkdir(parents=True, exist_ok=True)

@@ -189,13 +189,27 @@ def create_exam_app(session: ExamSession, *, close_on_shutdown: bool = False) ->
             raise _handle_session_error(exc) from exc
         return {"name": service_name, "log": log_text}
 
-    @app.post("/api/solver/vision-mode")
-    async def set_solver_vision_mode(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    @app.post("/api/services/{service_name}/{action}")
+    async def control_service(service_name: str, action: str) -> dict[str, Any]:
         try:
-            state = session.set_solver_vision_mode(str(payload.get("mode") or ""))
+            res = await asyncio.to_thread(session.control_service, service_name, action)
         except Exception as exc:
             raise _handle_session_error(exc) from exc
-        return {"state": state}
+        return res
+
+    @app.get("/api/settings")
+    async def get_settings() -> dict[str, Any]:
+        try:
+            return session.get_settings()
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+
+    @app.put("/api/settings")
+    async def update_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(session.update_settings, payload)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
 
     @app.post("/api/images")
     async def upload_images(files: list[UploadFile] = File(...)) -> dict[str, Any]:

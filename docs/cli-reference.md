@@ -33,27 +33,27 @@ tome kb-init <name> [--domain DESC]
 
 ### `tome build`
 ```text
-tome build --kb <name> [--full] [--embedding-backend {llama_cpp,openai_api}]
+tome build --kb <name> [--full] [--embedding PROFILE]
 ```
 
 ### `tome search`
 ```text
-tome search --kb <name> <query> [--top-k 5] [--collection all] [--lexical-only] [--embedding-backend {llama_cpp,openai_api}] [--json]
+tome search --kb <name> <query> [--top-k 5] [--collection all] [--lexical-only] [--embedding PROFILE] [--json]
 ```
 
 ### `tome solve`
 ```text
-tome solve --kb <name> [<question> | --file PATH] [--llm PROFILE] [--embedding-backend {llama_cpp,openai_api}] [--stream | --no-stream] [--time-budget SEC] [--wrapup-reserve SEC]
+tome solve --kb <name> [<question> | --file PATH] [--llm PROFILE] [--embedding PROFILE] [--stream | --no-stream] [--time-budget SEC] [--wrapup-reserve SEC]
 ```
 
 ### `tome exam`
 ```text
-tome exam --kb <name> [--llm PROFILE] [--ocr {vlm,cpu}] [--embedding-backend {llama_cpp,openai_api}] [--host 127.0.0.1] [--port 8765] [--resume DIR] [--no-browser] [--stream | --no-stream] [--time-budget SEC] [--wrapup-reserve SEC]
+tome exam --kb <name> [--llm PROFILE] [--ocr {vlm,cpu}] [--embedding PROFILE] [--host 127.0.0.1] [--port 8765] [--resume DIR] [--no-browser] [--stream | --no-stream] [--time-budget SEC] [--wrapup-reserve SEC]
 ```
 
 ### `tome bench`
 ```text
-tome bench --kb <name> --dataset PATH [--llm PROFILE] [--embedding-backend {llama_cpp,openai_api}] [--suites A,B] [--tags X,Y] [--limit N] [--concurrency 4] [--max-retries 2] [--retry-backoff 2.0] [--resume DIR] [--dry-run] [--stream | --no-stream] [--time-budget SEC] [--wrapup-reserve SEC]
+tome bench --kb <name> --dataset PATH [--llm PROFILE] [--embedding PROFILE] [--suites A,B] [--tags X,Y] [--limit N] [--concurrency 4] [--max-retries 2] [--retry-backoff 2.0] [--resume DIR] [--dry-run] [--stream | --no-stream] [--time-budget SEC] [--wrapup-reserve SEC]
 ```
 
 ### `tome config`
@@ -62,6 +62,7 @@ tome config show [--kb NAME] [--key DOTTED_KEY]
 tome config set <key> <value> [--kb NAME]
 tome config toggle-tool <tool_name> {on,off,true,false,auto}
 tome config use-llm <profile_name>
+tome config use-model {solver_text,vision,embedding} <profile_name>
 ```
 
 ---
@@ -80,9 +81,9 @@ tome kb-init gpu_exam --domain "GPU 架构与编程"
 tome build --kb gpu_exam --full
 tome search --kb gpu_exam "共享内存 Bank Conflict" --top-k 5
 
-# 配置 LLM 并跑评测冒烟
-tome config set llm_profiles.openai-default.model qwen4-35b-a3b
-tome config set llm_profiles.openai-default.max_tokens 16384
+# 配置模型并跑评测冒烟
+tome config set models.profiles.qwen4-text.model qwen4-35b-a3b
+tome config set models.profiles.qwen4-text.max_tokens 16384
 tome bench --kb gpu_exam --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl --dry-run
 tome bench --kb gpu_exam --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl --limit 5 --concurrency 2
 ```
@@ -97,7 +98,7 @@ tome bench --kb gpu_exam --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl --limit 
 | `src/tome/models.py` | 公共 dataclass 模型 |
 | `src/tome/question.py` | 单块题目解析与不定项答案规范化 |
 | `src/tome/llm/client.py` | OpenAI-compatible 同步/SSE 客户端与错误分类 |
-| `src/tome/embeddings/` | `EmbeddingBackend`、`llama_cpp`、`openai_api`、`downloader` |
+| `src/tome/embeddings/` | 统一 OpenAI-compatible 向量后端（支持绑定本地 `ServiceManager`）与模型下载校验器 |
 | `src/tome/kb/` | `tokenizer`、`chunkers`、`store`、`builder`、`retriever` |
 | `src/tome/tools/` | `registry`、`knowledge`、`calculator` |
 | `src/tome/agent/` | `prompts`、`solver` |

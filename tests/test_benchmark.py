@@ -57,11 +57,19 @@ def test_schema_validation_and_filtering(tmp_path: Path) -> None:
 
 def test_benchmark_retry_resume_and_sanitized_meta(tmp_path: Path) -> None:
     (tmp_path / "config.yaml").write_text(
-        "default_llm: p\n"
-        "llm_profiles:\n"
-        "  p:\n"
-        "    base_url: https://example.com/v1\n"
-        "    model: m1\n"
+        "models:\n"
+        "  solver_text: p\n"
+        "  vision: ''\n"
+        "  embedding: emb\n"
+        "  profiles:\n"
+        "    p:\n"
+        "      kind: chat\n"
+        "      base_url: https://example.com/v1\n"
+        "      model: m1\n"
+        "    emb:\n"
+        "      kind: embedding\n"
+        "      base_url: http://127.0.0.1:3034/v1\n"
+        "      model: mock:v1\n"
         "runtime:\n"
         "  kb_root: kb\n"
         "  runs_dir: runs\n",
@@ -130,11 +138,19 @@ def test_benchmark_retry_resume_and_sanitized_meta(tmp_path: Path) -> None:
 
 def test_benchmark_log_format(tmp_path: Path) -> None:
     (tmp_path / "config.yaml").write_text(
-        "default_llm: p\n"
-        "llm_profiles:\n"
-        "  p:\n"
-        "    base_url: https://example.com/v1\n"
-        "    model: m1\n"
+        "models:\n"
+        "  solver_text: p\n"
+        "  vision: ''\n"
+        "  embedding: emb\n"
+        "  profiles:\n"
+        "    p:\n"
+        "      kind: chat\n"
+        "      base_url: https://example.com/v1\n"
+        "      model: m1\n"
+        "    emb:\n"
+        "      kind: embedding\n"
+        "      base_url: http://127.0.0.1:3034/v1\n"
+        "      model: mock:v1\n"
         "runtime:\n"
         "  kb_root: kb\n"
         "  runs_dir: runs\n",
@@ -199,11 +215,19 @@ def test_benchmark_log_format(tmp_path: Path) -> None:
 def _setup_kb_and_dataset(tmp_path: Path):
     tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "config.yaml").write_text(
-        "default_llm: p\n"
-        "llm_profiles:\n"
-        "  p:\n"
-        "    base_url: https://example.com/v1\n"
-        "    model: m1\n"
+        "models:\n"
+        "  solver_text: p\n"
+        "  vision: ''\n"
+        "  embedding: emb\n"
+        "  profiles:\n"
+        "    p:\n"
+        "      kind: chat\n"
+        "      base_url: https://example.com/v1\n"
+        "      model: m1\n"
+        "    emb:\n"
+        "      kind: embedding\n"
+        "      base_url: http://127.0.0.1:3034/v1\n"
+        "      model: mock:v1\n"
         "runtime:\n"
         "  kb_root: kb\n"
         "  runs_dir: runs\n",

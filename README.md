@@ -42,8 +42,8 @@ tome init
 `tome init` 执行以下操作：
 - 创建 `kb/`、`runs/`、`models/embeddings/` 目录；
 - 若 `.env` 不存在，从 `.env.example` 复制生成 `.env`（已有 `.env` 保持不变）；
-- 当 `embedding.backend` 为 `llama_cpp` 时，检查 `llama-server` 是否可用，并按 `config.yaml` 中的 `mirrors`（默认 `hf-mirror.com`、`huggingface.co`）自动下载并校验 `Qwen3-Embedding-0.6B-Q8_0.gguf`（支持 HTTP 206 断点续传与 SHA256 校验；本地已有合法文件则直接跳过）；
-- 检查并自动安装并预热本地离线 CPU OCR 依赖 `rapidocr`（ONNX Runtime + PP-OCRv4 本地权重；已安装则校验本地权重后跳过）。
+- 检查 `llama-server` 是否可用，并按 `config.yaml` 中 `downloads.embedding` 的镜像源自动下载并校验 `Qwen3-Embedding-0.6B-Q8_0.gguf`（支持 HTTP 206 断点续传与 SHA256 校验；本地已有合法文件则直接跳过）；
+- 检查、安装并预热本地离线 CPU OCR 依赖 `rapidocr`（ONNX Runtime + 本地权重；已安装则校验本地权重后跳过）。
 
 常用选项：
 - `--skip-model`：跳过 Embedding 模型下载；
@@ -53,21 +53,26 @@ tome init
 - `--no-sha256`：跳过 SHA256 校验（仍校验字节大小）；
 - `--force`：强制重新下载/重新安装。
 
-### 3. 配置 API Key 与 Embedding 后端
+### 3. 配置模型与本地服务
 
-在 `.env` 中填入对应环境变量（变量名与 `config.yaml` 中 `api_key_env` 对应）：
+`config.yaml` 使用统一的两层结构：
+- `models`：定义纯文本解题（`solver_text`）、多模态（`vision`）和向量检索（`embedding`）三个角色及其 Profile（`base_url`、`model`、`api_key_env`、可选绑定本地服务 `service`）；
+- `services`：统一托管本机模型进程（如 `solver_llm`、`solver_vlm`、`embedding_local`）。
+
+在 `.env` 中填入对应环境变量（变量名与 Profile 中 `api_key_env` 对应）：
 
 ```env
 OPENAI_API_KEY=your_llm_api_key
 EMBEDDING_API_KEY=your_embedding_api_key
 ```
 
-无本地 `llama-server` 或需改用在线向量接口时，可切换后端：
+改用在线 Embedding 接口时，将对应 Profile 的 `service` 置空并设置 `base_url` / `model` / `api_key_env` 即可，或在 Web 工作台「⚙ 设置 → 模型配置」中直接修改：
 
 ```bash
-tome config set embedding.backend openai_api
-tome config set embedding.openai_api.base_url https://api.openai.com/v1
-tome config set embedding.openai_api.model text-embedding-3-small
+tome config set models.profiles.qwen3-embedding.service ""
+tome config set models.profiles.qwen3-embedding.base_url https://api.openai.com/v1
+tome config set models.profiles.qwen3-embedding.model text-embedding-3-small
+tome config set models.profiles.qwen3-embedding.api_key_env EMBEDDING_API_KEY
 ```
 
 ## 知识库构建与检索
@@ -111,8 +116,8 @@ tome build --kb gpu_exam
 # 强制全量重建
 tome build --kb gpu_exam --full
 
-# 临时指定 Embedding 后端
-tome build --kb gpu_exam --embedding-backend openai_api
+# 临时指定 Embedding Profile
+tome build --kb gpu_exam --embedding qwen3-embedding
 ```
 
 产物位于 `kb/<name>/index/`：`kb.sqlite3`（正文与 FTS5 索引）、`vectors.npz`（L2 归一化 `float16` 矩阵）、`manifest.json`。
@@ -135,8 +140,8 @@ tome search --kb gpu_exam "关键词" --lexical-only --json
 # 直接传题目文本
 tome solve --kb gpu_exam "关于 CUDA 共享内存 Bank Conflict 的说法，下列正确的是？\nA. ...\nB. ..."
 
-# 从文件读取题目并指定 LLM profile（默认启用流式输出，可传 --no-stream 关闭）
-tome solve --kb gpu_exam --file question.txt --llm openai-default
+# 从文件读取题目并指定模型 profile（默认启用流式输出，可传 --no-stream 关闭）
+tome solve --kb gpu_exam --file question.txt --llm qwen4-text
 ```
 
 ### 命令行修改配置
@@ -145,18 +150,20 @@ tome solve --kb gpu_exam --file question.txt --llm openai-default
 # 查看全局或指定知识库配置
 tome config show
 tome config show --kb gpu_exam
-tome config show --key tools
+tome config show --key models
 
 # 修改任意点分配置键（自动推断 bool / int / float / JSON / str）
 tome config set retrieval.prefetch_top_k 10 --kb gpu_exam
-tome config set llm_profiles.openai-default.model gpt-4o-mini
+tome config set models.profiles.qwen4-text.model gpt-4o-mini
 
 # 开关工具（修改全局 config.yaml，例如开启/关闭安全数学计算器）
 tome config toggle-tool calculator on
 tome config toggle-tool calculator off
 
-# 切换默认 LLM profile
-tome config use-llm openai-default
+# 切换角色绑定的模型 profile
+tome config use-llm qwen4-text
+tome config use-model vision qwen4-vision
+tome config use-model embedding qwen3-embedding
 ```
 
 ## 考场流水线工作台（`tome exam`）
@@ -174,7 +181,7 @@ tome exam --kb gpu_exam --resume runs/exam_gpu_exam_20261229_150000
 
 核心特性：
 - **CPU 极速建流 + 局部 VLM 精识**：默认使用离线 CPU `rapidocr`（约 2 秒/页，不占 GPU，自动剥离页眉页脚、识别共享材料标题与全局考生须知并自动无缝拼接跨页连续选项）；也支持切换整页 VLM OCR。遇到图示、复杂矩阵或被识别歪的代码段时，可在右侧原图对照区直接拖拽画框，一键**附加为卡片附图**或调用本地 VLM **局部精识**填入。
-- **按需视觉求解与服务托管**：模型推理请求统一走 `llm_profiles.<name>.base_url`（如本地网关 `http://localhost:8800/v1`）；`services` 独立管理 `solver_vlm`（含 `--mmproj`）与 `solver_llm`（纯文本）进程启停、健康检查与独占 GPU 切换，点击顶栏服务徽标可实时查看后台日志。`solver_vision_mode: auto` 在纯文本试卷上自动使用纯文本后端，存在附图或局部 VLM 精识时自动无缝切换至多模态后端并优先批量求解含图题。
+- **统一模型配置与按需服务托管**：解题纯文本（`solver_text`）、多模态与识图（`vision`）、向量检索（`embedding`）全部按统一的 `models.profiles` 调用，绑定本地 `service` 时由 `services` 自动托管启停、健康检查与独占 GPU 切换。顶栏点击服务徽标可实时查看后台日志，点击 `⚙ 设置` 可在网页端直接编辑模型配置、本地服务命令、工具与知识库检索参数并热生效。
 - **连续题流、全局约定与共享材料单源同步**：支持「全卷通用」全局约定卡片（如考生须知/硬件默认参数）自动注入每道题且不占用局部材料绑定；支持跨页向上合并、光标拆分、材料/题目互转、前向连带解绑与一键撤销；修改共享材料文字或增删附图后未开算题目自动同步，已算完题目标黄提示并可一键重算本组过期题。
 - **逐题干净上下文与落盘导出**：每题独立拼装「全局约定 + 共享材料 + 题干选项 + 附图」调用 `TomeSolver.solve()`，全程落盘至 `runs/exam_<kb>_<timestamp>/`（含 `images/`、`crops/`、`ocr/`、`logs/`），支持 `--resume` 恢复及导出答案表（`.txt`/`.md`）与标准 `benchmark.jsonl`。
 
@@ -213,7 +220,7 @@ tome bench --kb gpu_exam --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl --dry-ru
 # 并发运行（支持按 suite / tag / limit 过滤与可重试错误自动重试）
 tome bench --kb gpu_exam \
   --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl \
-  --llm openai-default \
+  --llm qwen4-text \
   --suites midterm,final \
   --tags 共享内存 \
   --limit 50 \
