@@ -32,8 +32,20 @@ _FINAL_MARK_RE = re.compile(
 )
 _LETTERS_RE = re.compile(r"([A-H](?:[ ,、和与及]*[A-H])*)(?![a-zA-Z])")
 _JUDGMENT_RE = re.compile(
-    r"(?:^|[\s。；;，,！!：:])(?:选项)?(?:\(|\[)?([A-H](?:[、,和与及][A-H])*)"
-    r"(?:项|选项)?\s*[\])]?\s*[:、.]?\s*(?:均|都|皆)?(?:为|是)?(不正确|正确|错误|错|对)"
+    r"(?:(?:^|[。；;，,！!：:\n])[ \t]*(?:(?:#{1,4}|[-•+]|\d+[.)、])[ \t]+)?(?:选项[ \t]*)?|选项[ \t]*)"
+    r"(?:\(|\[|（)?([A-H](?:[、,和与及][A-H])*)"
+    r"(?:项|选项)?[ \t]*[\])）]?[ \t]*[:：、.]?[ \t]*"
+    r"(?:均|都|皆)?(?:为|是)?(?:(不正确|正确|错误)(?=[。；;，,：:、！!（(.\s]|$)|"
+    r"(错|对)(?=[。；;，,：:、！!（(.\n]|$))"
+)
+_OPTION_LINE_VERDICT_RE = re.compile(
+    r"^[ \t]*(?:(?:#{1,4}|[-•+]|\d+[.)、])[ \t]+)?(?:选项[ \t]*)?"
+    r"(?:\(|\[|（)?([A-H])(?:\)|\]|）)?(?:[ \t]*(?:项|选项))?"
+    r"(?:[ \t]*[.、．:：)\]]|[ \t]*[(（])[ \t]*"
+    r"(?!(?:均|都|皆)?(?:为|是)?(?:不正确|正确|错误|错|对)(?=[。；;，,：:、！!（(.\s]|$))"
+    r"[^\n。]{1,160}?"
+    r"(?:[：:,，—–\-][ \t]*|[)）][ \t]*[：:,，—–\-]?[ \t]*)"
+    r"(?:均|都|皆)?(?:为|是)?(不正确|正确|错误)"
     r"(?=[。；;，,：:、！!（(.\s]|$)"
 )
 
@@ -173,14 +185,26 @@ def _extract_votes(text: str, labels: str) -> dict[str, bool | None]:
     norm = re.sub(
         r"(?<=[A-H])\s*([、,，与和])\s*(?=[A-H])",
         r"\1",
-        norm.replace("，", ",").replace("*", ""),
+        norm.replace("，", ",").replace("*", "").replace("`", ""),
     )
     allowed = set(labels)
-    for m in _JUDGMENT_RE.finditer(norm):
-        truth = m.group(2) in ("正确", "对")
-        for letter in re.findall(r"[A-H]", m.group(1)):
+    for line in norm.splitlines():
+        scan_start = 0
+        lm = _OPTION_LINE_VERDICT_RE.match(line)
+        if lm:
+            letter = lm.group(1)
             if letter in allowed:
-                voted.setdefault(letter, set()).add(truth)
+                voted.setdefault(letter, set()).add(lm.group(2) == "正确")
+            scan_start = lm.end()
+        segment = line[scan_start:]
+        if not segment:
+            continue
+        for m in _JUDGMENT_RE.finditer(segment):
+            verdict = m.group(2) or m.group(3)
+            truth = verdict in ("正确", "对")
+            for letter in re.findall(r"[A-H]", m.group(1)):
+                if letter in allowed:
+                    voted.setdefault(letter, set()).add(truth)
     return {k: next(iter(vals)) if len(vals) == 1 else None for k, vals in voted.items()}
 
 
@@ -194,7 +218,11 @@ def normalize_choice_answer(
     Returns (formatted_answer, canonical_pick_letters, warning_or_error).
     """
     body, letters = _split_final_answer(raw_text)
-    body = re.sub(r"(?<![A-Za-z])([A-H])[,，]\s*(?=正确|错误|不正确)", r"\1 ", body)
+    body = re.sub(
+        r"(?:(?<=^)|(?<=[。；;，,！!：:\n]))([ \t]*(?:[-•+][ \t]+)?(?:选项[ \t]*)?[A-H])[,，][ \t]*(?=正确|错误|不正确)",
+        r"\1 ",
+        body,
+    )
     body = re.sub(r"(?<=正确),(?=[A-H] )|(?<=错误),(?=[A-H] )", "，", body)
 
     votes = _extract_votes(body, labels)

@@ -52,6 +52,63 @@ def test_normalize_choice_answer() -> None:
     assert warn4 != ""
 
 
+def test_normalize_choice_ignores_byte_units_and_option_text_letters() -> None:
+    # Byte unit "B" after digits must not be misread as option B verdicts.
+    bytes_text = (
+        "逐项核对：\n"
+        "- A. 256 B：错误。256 B 仅为 4 个粒度的跨度。\n"
+        "- B. 128 B：错误。128 B 是 2 个粒度。\n"
+        "- C. 512 B：错误。512 B 不是 6×64。\n"
+        "- D. 384 B：正确。384 B 恰好等于 P×G。\n"
+        "最终答案 D"
+    )
+    _, pick, warn = normalize_choice_answer(bytes_text, "ABCD", select_false=False)
+    assert warn == ""
+    assert pick == "D"
+
+    # Inline byte unit verdicts in prose ("144000000 B 正确，96000000 B 错误") must not trigger false conflict.
+    inline_bytes = (
+        "- A. 144000000 B；12000000 FLOP：错误。虽然 144000000 B 正确，但 FLOP 错。\n"
+        "- B. 96000000 B；24000000 FLOP：错误。96000000 B 错误。\n"
+        "- C. 144000000 B；24 GB/s：错误。\n"
+        "- D. 144000000 B；240 GB/s：正确。\n"
+        "最终答案 D"
+    )
+    _, pick2, warn2 = normalize_choice_answer(inline_bytes, "ABCD", select_false=False)
+    assert warn2 == ""
+    assert pick2 == "D"
+
+    # Option text that is itself a letter ("D. B：错误") must bind to D, not B.
+    cfg_nodes = (
+        "- A. A：错误。A 不在另一条路径上。\n"
+        "- B. J：正确。J 是 S 的直接后支配节点。\n"
+        "- C. E：错误。E 在 J 之后。\n"
+        "- D. B：错误。B 不在 S→A→J→E 路径上。\n"
+        "最终答案 B"
+    )
+    _, pick3, warn3 = normalize_choice_answer(cfg_nodes, "ABCD", select_false=False)
+    assert warn3 == ""
+    assert pick3 == "B"
+
+    # "either (A) or (B)" / "neither (A) nor (B)" option text must bind to C/D, not B.
+    either_or_single = (
+        "- A. if, switch, do, for, while：错误，未涵盖边界条件。\n"
+        "- B. Conditional boundary guards：错误，未涵盖其他控制流指令。\n"
+        "- C. either (A) or (B)：正确，最具包容性。\n"
+        "- D. neither (A) nor (B)：错误。\n"
+        "最终答案 C"
+    )
+    _, pick4, warn4 = normalize_choice_answer(either_or_single, "ABCD", select_false=False)
+    assert warn4 == ""
+    assert pick4 == "C"
+
+    # Prepositional "对" before English/Chinese object must not count as truth verdict.
+    prep = "B 对 warp 0 的访存没有影响。\nA 错误。B 正确。C 错误。D 错误。\n最终答案 B"
+    _, pick5, warn5 = normalize_choice_answer(prep, "ABCD", select_false=False)
+    assert warn5 == ""
+    assert pick5 == "B"
+
+
 def test_single_block_prompt_keeps_context_and_stem_together() -> None:
     raw = "背景材料：设数组长度为 N=1024。\n\n请问下列哪项说法正确？\nA. 选项一\nB. 选项二"
     pq = parse_question(raw)
