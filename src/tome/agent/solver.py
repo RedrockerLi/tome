@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -16,7 +17,7 @@ from tome.models import (
     SolveResult,
     ToolTraceEntry,
 )
-from tome.question import normalize_choice_answer, parse_question
+from tome.question import _extract_trailing_json, normalize_choice_answer, parse_question
 from tome.tools import (
     ToolRegistry,
     create_calculator_tool,
@@ -40,6 +41,25 @@ def _append_reasoning(existing: str, piece: str) -> str:
     if existing:
         return f"{existing}\n\n{p}".strip()
     return p
+
+
+def _canonical_tool_args(arguments_json: str) -> str:
+    raw = (arguments_json or "").strip()
+    if not raw:
+        return "{}"
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+    return json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _parse_tool_result_dict(result_json: str) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(result_json)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 class TomeSolver:
@@ -150,7 +170,9 @@ class TomeSolver:
         parsed_q = parse_question(question_text)
         prefetch_context = ""
         prefetch_sources: list[dict[str, Any]] = []
+        retrieval_attempted = False
         if bool(self.profile.retrieval.get("prefetch_enabled", True)):
+            retrieval_attempted = True
             emit({"event": "stage", "stage": "prefetch"})
             prefetch_context, hits = self.retriever.prefetch(parsed_q)
             prefetch_sources = [h.to_source_dict() for h in hits]
@@ -188,6 +210,10 @@ class TomeSolver:
         total_usage = ChatUsage()
         tool_traces: list[ToolTraceEntry] = []
         tool_rounds = 0
+        tool_error_count = 0
+        tool_retry_count = 0
+        seen_tool_calls: set[tuple[str, str]] = set()
+        errored_tools: set[str] = set()
         final_content = ""
         final_reasoning = ""
         wrapup_reason = ""
@@ -264,7 +290,21 @@ class TomeSolver:
                         }
                     )
                     for tc in resp.tool_calls:
+                        if tc.name == "search_knowledge":
+                            retrieval_attempted = True
+
+                        call_sig = (tc.name, _canonical_tool_args(tc.arguments_json))
+                        if call_sig in seen_tool_calls or tc.name in errored_tools:
+                            tool_retry_count += 1
+                        seen_tool_calls.add(call_sig)
+
                         result_json, ok = registry.execute(tc.name, tc.arguments_json)
+                        result_payload = _parse_tool_result_dict(result_json)
+                        has_payload_error = bool(result_payload and result_payload.get("error"))
+                        if not ok or has_payload_error:
+                            tool_error_count += 1
+                            errored_tools.add(tc.name)
+
                         preview = result_json[:300]
                         entry = ToolTraceEntry(
                             round_index=round_idx,
@@ -360,15 +400,43 @@ class TomeSolver:
         except APIError:
             raise
 
-        answer_text = final_content.strip()
+        raw_answer_text = final_content.strip()
+        answer_text = raw_answer_text
         pick = ""
         warning = ""
         if parsed_q.is_choice:
+            _, trailing_json_obj = _extract_trailing_json(raw_answer_text)
             answer_text, pick, warning = normalize_choice_answer(
-                answer_text,
+                raw_answer_text,
                 parsed_q.labels,
                 select_false=parsed_q.select_false,
             )
+            if not pick:
+                answer_extraction_method = "empty"
+            elif trailing_json_obj is not None:
+                answer_extraction_method = "json"
+            else:
+                answer_extraction_method = "regex_fallback"
+        else:
+            answer_extraction_method = "direct" if answer_text else "empty"
+
+        seen_source_ids: set[str] = set()
+        combined_sources: list[dict[str, Any]] = []
+        for src in (*prefetch_sources, *tool_sources):
+            cid = str(src.get("chunk_id", ""))
+            if cid and cid in seen_source_ids:
+                continue
+            if cid:
+                seen_source_ids.add(cid)
+            combined_sources.append(src)
+        retrieval_hit_count = len(combined_sources)
+        retrieval_scores = [
+            float(src["score"])
+            for src in (*prefetch_sources, *tool_sources)
+            if isinstance(src.get("score"), (int, float))
+        ]
+        retrieval_top_score = round(max(retrieval_scores), 6) if retrieval_scores else None
+        wrap_up_triggered = bool(wrapup_reason)
 
         elapsed = round(self._monotonic() - t0, 3)
         return SolveResult(
@@ -385,4 +453,11 @@ class TomeSolver:
             elapsed_sec=elapsed,
             wrapup_reason=wrapup_reason,
             calculator_exposed=calculator_exposed,
+            wrap_up_triggered=wrap_up_triggered,
+            retrieval_attempted=retrieval_attempted,
+            retrieval_hit_count=retrieval_hit_count,
+            retrieval_top_score=retrieval_top_score,
+            answer_extraction_method=answer_extraction_method,
+            tool_error_count=tool_error_count,
+            tool_retry_count=tool_retry_count,
         )

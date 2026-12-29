@@ -1,0 +1,204 @@
+(() => {
+  "use strict";
+
+  const PHASE_LABELS = {
+    idle: "待命",
+    ocr_running: "批量 OCR 中",
+    switching_to_solver: "切换预热推理后端",
+    solving: "逐题推理中",
+    switching_to_ocr: "切回 OCR 中",
+    error: "异常",
+  };
+
+  const STATUS_LABELS = {
+    draft: "待核对",
+    queued: "已入队",
+    solving: "推理中",
+    done: "已完成",
+    error: "失败",
+  };
+
+  const state = {
+    data: null,
+    selectedItemId: null,
+    selectedImageId: null,
+    selectedTarget: null, // { kind: "context"|"question", id: string }
+    inspectorTab: "answer",
+    imageZoom: "fit",
+    filter: "all",
+    stripRiskOnly: false,
+    uploadCollapsed: false,
+    autoFollow: true,
+    dirtyContexts: new Map(), // context_id -> { title, content }
+    dirtyItems: new Map(), // item_id -> { label, text }
+    dragImageId: null,
+    // Interactive region cropper state
+    cropMode: false,
+    cropBbox: null, // [x, y, w, h] normalized 0..1 for current selectedImageId
+    cropImageId: null,
+    cropBusy: false,
+    cropDragging: false,
+    cropAnchor: null, // { x, y }
+    // Service log modal
+    logModalService: null,
+  };
+
+  const ui = {};
+
+  const $ = (id) => document.getElementById(id);
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function showToast(msg, opts) {
+    const el = $("toast");
+    el.innerHTML = "";
+    const span = document.createElement("span");
+    span.textContent = msg;
+    el.appendChild(span);
+    if (opts && opts.actionLabel && typeof opts.onAction === "function") {
+      const btn = document.createElement("button");
+      btn.className = "toast-action";
+      btn.textContent = opts.actionLabel;
+      btn.addEventListener("click", async () => {
+        el.classList.add("hidden");
+        await opts.onAction();
+      });
+      el.appendChild(btn);
+    }
+    el.classList.remove("hidden");
+    clearTimeout(showToast._timer);
+    const ms = (opts && opts.durationMs) || (opts && opts.actionLabel ? 6500 : 2800);
+    showToast._timer = setTimeout(() => el.classList.add("hidden"), ms);
+  }
+
+  async function api(method, path, body) {
+    const opts = { method, headers: {} };
+    if (body instanceof FormData) {
+      opts.body = body;
+    } else if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const resp = await fetch(path, opts);
+    const text = await resp.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch (_) {
+      json = null;
+    }
+    if (!resp.ok) {
+      const detail = (json && json.detail) || text || `HTTP ${resp.status}`;
+      throw new Error(detail);
+    }
+    return json;
+  }
+
+  async function saveDirtyItemIfNeeded(itemId) {
+    const dirty = state.dirtyItems.get(itemId);
+    if (!dirty) return;
+    await api("PATCH", `/api/items/${encodeURIComponent(itemId)}`, {
+      label: dirty.label,
+      text: dirty.text,
+    });
+    state.dirtyItems.delete(itemId);
+  }
+
+  async function saveDirtyContext(ctxId) {
+    const dirty = state.dirtyContexts.get(ctxId);
+    const ctx = state.data.contexts[ctxId];
+    const payload = dirty
+      ? { title: dirty.title, content: dirty.content }
+      : { title: ctx.title, content: ctx.content };
+    const resp = await api("PATCH", `/api/contexts/${encodeURIComponent(ctxId)}`, payload);
+    state.dirtyContexts.delete(ctxId);
+    applyState(resp.state);
+    showToast(`已保存共享材料 ${ctxId}`);
+  }
+
+  async function openServiceLogModal(svcName) {
+    state.logModalService = svcName;
+    $("log-modal-title").textContent = `服务日志 · ${svcName}`;
+    $("log-modal-body").textContent = "加载中...";
+    $("log-modal").classList.remove("hidden");
+    try {
+      const resp = await api("GET", `/api/services/${encodeURIComponent(svcName)}/logs?lines=120`);
+      $("log-modal-body").textContent = resp.log || "（暂无日志输出，服务尚未启动过）";
+      $("log-modal-body").scrollTop = $("log-modal-body").scrollHeight;
+    } catch (err) {
+      $("log-modal-body").textContent = `读取日志失败: ${err.message}`;
+    }
+  }
+
+  function renderAll() {
+    if (!state.data) return;
+    if (ui.renderTopbar) ui.renderTopbar();
+    if (ui.renderAnswerStrip) ui.renderAnswerStrip();
+    if (ui.renderUploadSection) ui.renderUploadSection();
+    if (ui.renderStream) ui.renderStream();
+    if (ui.renderInspector) ui.renderInspector();
+  }
+
+  function applyState(nextData) {
+    const prevPhase = state.data ? state.data.phase : null;
+    state.data = nextData;
+
+    if (prevPhase === "idle" && nextData.phase === "ocr_running" && !state.uploadCollapsed) {
+      state.uploadCollapsed = true;
+    }
+
+    if (state.autoFollow && nextData.solving_item_id) {
+      state.selectedItemId = nextData.solving_item_id;
+    } else if (state.selectedItemId && !nextData.items[state.selectedItemId]) {
+      state.selectedItemId = null;
+    }
+
+    if (state.selectedTarget) {
+      const { kind, id } = state.selectedTarget;
+      const exists = kind === "context" ? Boolean(nextData.contexts[id]) : Boolean(nextData.items[id]);
+      if (!exists) state.selectedTarget = null;
+    }
+    if (!state.selectedTarget && nextData.stream_order.length > 0) {
+      const first = nextData.stream_order[0];
+      state.selectedTarget = { kind: first.kind, id: first.id };
+    }
+
+    if (!state.selectedImageId && nextData.images.length > 0) {
+      state.selectedImageId = nextData.images[0].id;
+    } else if (
+      state.selectedImageId &&
+      !nextData.images.some((im) => im.id === state.selectedImageId)
+    ) {
+      state.selectedImageId = nextData.images.length > 0 ? nextData.images[0].id : null;
+    }
+
+    if (state.cropImageId && state.cropImageId !== state.selectedImageId) {
+      state.cropBbox = null;
+      state.cropImageId = state.selectedImageId;
+    }
+
+    renderAll();
+  }
+
+  window.TomeApp = {
+    PHASE_LABELS,
+    STATUS_LABELS,
+    state,
+    ui,
+    $,
+    escapeHtml,
+    showToast,
+    api,
+    saveDirtyItemIfNeeded,
+    saveDirtyContext,
+    openServiceLogModal,
+    applyState,
+    renderAll,
+  };
+})();

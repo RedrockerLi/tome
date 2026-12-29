@@ -1320,3 +1320,219 @@ body {
     grid-column: span 1;
   }
 }
+
+/* Risk-question highlighting & priority review controls */
+.strip-risk-toggle {
+  border: 1px solid #f5b4af;
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.strip-risk-toggle:hover {
+  background: #fbd5d2;
+}
+.strip-risk-toggle.active {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
+.risk-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.risk-dot.risk-high {
+  background: #dc2626;
+}
+.risk-dot.risk-medium {
+  background: #d97706;
+}
+
+.ans-chip.risk-high {
+  border-color: #f08a82;
+  background: #fff5f5;
+}
+.ans-chip.risk-medium {
+  border-color: #f0c26b;
+  background: #fffbeb;
+}
+
+.filter-tab.has-risk {
+  color: var(--danger);
+  font-weight: 600;
+}
+.filter-tab.has-risk.active {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.card-question.risk-high {
+  border-left: 4px solid var(--danger);
+  background: #fffafa;
+}
+.card-question.risk-medium {
+  border-left: 4px solid #d97706;
+  background: #fffdf5;
+}
+
+.risk-flags-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.risk-flag-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.risk-flag-badge.risk-sev-high {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border: 1px solid #f5b4af;
+}
+.risk-flag-badge.risk-sev-medium {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border: 1px solid #f0c26b;
+}
+
+.risk-callout {
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.risk-callout-high {
+  background: var(--danger-bg);
+  border: 1px solid #f5b4af;
+  color: var(--danger);
+}
+.risk-callout-medium {
+  background: var(--warn-bg);
+  border: 1px solid #f0c26b;
+  color: var(--warn);
+}
+.risk-callout-title {
+  font-size: 12.5px;
+  font-weight: 700;
+}
+.risk-callout-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text);
+}
+.risk-callout-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  line-height: 1.45;
+}
+
+/* Pre-exam Doctor modal */
+.modal-dialog-doctor {
+  width: min(760px, 94vw);
+  max-height: 84vh;
+}
+
+.doctor-body {
+  padding: 14px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.doctor-summary {
+  padding: 9px 12px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.doctor-summary-ok {
+  background: var(--success-bg);
+  color: var(--success);
+  border: 1px solid #9dd4b8;
+}
+.doctor-summary-warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border: 1px solid #f0c26b;
+}
+.doctor-summary-error {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border: 1px solid #f5b4af;
+}
+
+.doctor-check-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.doctor-check-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.doctor-check-ok {
+  border-left: 4px solid var(--success);
+}
+.doctor-check-warn {
+  border-left: 4px solid #d97706;
+  background: #fffdf7;
+}
+.doctor-check-error {
+  border-left: 4px solid var(--danger);
+  background: #fffafa;
+}
+.doctor-check-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.doctor-check-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.doctor-check-msg {
+  font-size: 12.5px;
+  color: var(--text);
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+.doctor-hint {
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--surface-alt);
+  border: 1px dashed var(--border-strong);
+  border-radius: 5px;
+  padding: 5px 8px;
+  line-height: 1.45;
+}

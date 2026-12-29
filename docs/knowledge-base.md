@@ -84,8 +84,8 @@ tome build --kb gpu_exam
 # 强制全量重建
 tome build --kb gpu_exam --full
 
-# 临时覆盖 Embedding 后端
-tome build --kb gpu_exam --embedding-backend openai_api
+# 临时指定 config.yaml 中的 Embedding Profile
+tome build --kb gpu_exam --embedding qwen3-embedding
 ```
 
 **增量机制**：

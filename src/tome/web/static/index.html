@@ -29,6 +29,7 @@
         <a class="btn btn-ghost btn-sm" href="/api/export/answers?format=txt" target="_blank">答案 .txt</a>
         <a class="btn btn-ghost btn-sm" href="/api/export/answers?format=md" target="_blank">详解 .md</a>
         <a class="btn btn-ghost btn-sm" href="/api/export/benchmark" target="_blank">JSONL</a>
+        <button id="btn-doctor" class="btn btn-secondary btn-sm" title="运行考前离线就绪检查">🩺 考前体检</button>
         <button id="btn-open-settings" class="btn btn-secondary btn-sm" title="打开系统与当前知识库设置">⚙ 设置</button>
       </div>
     </div>
@@ -38,6 +39,7 @@
 
   <section id="answer-strip-wrap" class="answer-strip-wrap hidden">
     <div class="answer-strip-label">答题卡</div>
+    <button id="btn-strip-risk-only" class="strip-risk-toggle hidden" type="button" title="仅显示存在风险信号、需人工复核的题目">仅看风险题 (0)</button>
     <div id="answer-strip" class="answer-strip"></div>
   </section>
 
@@ -75,6 +77,7 @@
             <button class="filter-tab" data-filter="draft">待核对</button>
             <button class="filter-tab" data-filter="queued">排队/求解</button>
             <button class="filter-tab" data-filter="done">已完成</button>
+            <button class="filter-tab" data-filter="risk" id="filter-tab-risk">需人工复核</button>
             <button class="filter-tab" data-filter="stale">材料已变更</button>
           </div>
         </div>
@@ -204,7 +207,32 @@
     </div>
   </div>
 
+  <div id="doctor-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-dialog-doctor">
+      <div class="modal-header">
+        <div class="settings-header-title">
+          <strong>🩺 考前离线体检</strong>
+          <span id="doctor-summary-badge" class="badge badge-neutral"></span>
+          <span id="doctor-elapsed" class="muted"></span>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-doctor-rerun" class="btn btn-secondary btn-xs">重新体检</button>
+          <button id="btn-doctor-close" class="btn btn-ghost btn-xs">关闭</button>
+        </div>
+      </div>
+      <div id="doctor-body" class="doctor-body">
+        <div class="empty-state">点击「重新体检」运行离线就绪检查…</div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
+  <script src="/static/state.js"></script>
+  <script src="/static/upload.js"></script>
+  <script src="/static/review.js"></script>
+  <script src="/static/cropper.js"></script>
+  <script src="/static/solve.js"></script>
+  <script src="/static/doctor.js"></script>
   <script src="/static/app.js"></script>
   <script src="/static/settings.js"></script>
 </body>

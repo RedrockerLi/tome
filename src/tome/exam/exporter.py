@@ -68,22 +68,57 @@ def _ordered_questions(
     return ordered
 
 
+def _risk_flag_labels(item: QuestionItem) -> list[str]:
+    labels: list[str] = []
+    seen: set[str] = set()
+    for flag in item.risk_flags:
+        lbl = str(flag.get("label") or "").strip()
+        if lbl and lbl not in seen:
+            labels.append(lbl)
+            seen.add(lbl)
+    return labels
+
+
+def _format_risk_tag(item: QuestionItem) -> str:
+    if not item.needs_review:
+        return ""
+    labels = _risk_flag_labels(item)
+    return f"[需复核: {', '.join(labels)}]" if labels else "[需复核]"
+
+
+def _risk_summary_stats(ordered: list[QuestionItem]) -> tuple[list[QuestionItem], int, int]:
+    flagged = [it for it in ordered if it.needs_review]
+    high = sum(1 for it in flagged if it.risk_level == "high")
+    medium = sum(1 for it in flagged if it.risk_level == "medium")
+    return flagged, high, medium
+
+
 def export_answers_text(
     stream_order: Iterable[StreamEntry],
     items: dict[str, QuestionItem],
     contexts: dict[str, ContextBlock],
 ) -> str:
     """Export a compact plain-text answer key suitable for quick exam verification."""
+    ordered = _ordered_questions(stream_order, items)
+    flagged, high, medium = _risk_summary_stats(ordered)
     lines: list[str] = []
-    for idx, item in enumerate(_ordered_questions(stream_order, items), 1):
+    if flagged:
+        ids_str = ", ".join(it.id for it in flagged)
+        lines.append(
+            f"# 风险复核提示: 共 {len(flagged)} 题需人工复核（高风险 {high} / 中风险 {medium}）: {ids_str}"
+        )
+        lines.append("")
+    for idx, item in enumerate(ordered, 1):
         tag = f" ({item.label})" if item.label else ""
+        risk_tag = _format_risk_tag(item)
+        risk_mark = f" {risk_tag}" if risk_tag else ""
         if item.status == "done" and item.result is not None:
             ans = item.result.pick or (item.result.answer.splitlines()[-1][:60] if item.result.answer else "-")
             stale_mark = " [材料已变更]" if item.is_stale(contexts) else ""
             warn_mark = f" [警告: {item.result.warning}]" if item.result.warning else ""
-            lines.append(f"{idx}. {item.id}{tag}: {ans}{stale_mark}{warn_mark}")
+            lines.append(f"{idx}. {item.id}{tag}: {ans}{stale_mark}{warn_mark}{risk_mark}")
         else:
-            lines.append(f"{idx}. {item.id}{tag}: ({item.status})")
+            lines.append(f"{idx}. {item.id}{tag}: ({item.status}){risk_mark}")
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -95,26 +130,47 @@ def export_answers_markdown(
 ) -> str:
     """Export a readable Markdown answer sheet with table summary and per-question explanations."""
     ordered = _ordered_questions(stream_order, items)
+    flagged, high, medium = _risk_summary_stats(ordered)
     lines = [
         f"# 考场答题卡（{kb_name}）",
         "",
-        "| 序号 | ID | 原题号 | 共享材料 | 状态 | 最终答案 | 备注 |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
+    if flagged:
+        ids_str = "、".join(f"`{it.id}`" for it in flagged)
+        lines.extend(
+            [
+                f"> **风险复核提示**：共 **{len(flagged)}** 道题需人工复核（高风险 {high} 题，中风险 {medium} 题）：{ids_str}",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "| 序号 | ID | 原题号 | 共享材料 | 状态 | 最终答案 | 备注 |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
     for idx, item in enumerate(ordered, 1):
         ctx_col = item.context_id or "-"
+        risk_tag = _format_risk_tag(item)
         if item.status == "done" and item.result is not None:
             pick = item.result.pick or "-"
             notes: list[str] = []
             if item.is_stale(contexts):
                 notes.append("材料已变更")
+            if risk_tag:
+                notes.append(risk_tag)
             if item.result.warning:
                 notes.append(item.result.warning)
             note_str = "；".join(notes) or "-"
             status_str = "完成"
         else:
             pick = "-"
-            note_str = item.result.error if (item.result and item.result.error) else "-"
+            notes = []
+            if risk_tag:
+                notes.append(risk_tag)
+            if item.result and item.result.error:
+                notes.append(item.result.error)
+            note_str = "；".join(notes) or "-"
             status_str = item.status
         lines.append(
             f"| {idx} | {item.id} | {item.label or '-'} | {ctx_col} | {status_str} | **{pick}** | {note_str} |"
@@ -128,6 +184,15 @@ def export_answers_markdown(
         lines.append(f"### {idx}. {item.id}{title_suffix}")
         if item.context_id and item.context_id in contexts:
             lines.append(f"- 绑定材料：`{item.context_id}`")
+        if item.needs_review:
+            level_zh = "高风险" if item.risk_level == "high" else "中风险"
+            risk_tag = _format_risk_tag(item)
+            lines.append(f"- **风险提示**：{risk_tag}（{level_zh}，风险分 {item.risk_score}）")
+            for flag in item.risk_flags:
+                fl = str(flag.get("label") or "").strip()
+                fd = str(flag.get("detail") or "").strip()
+                if fl or fd:
+                    lines.append(f"  - {fl}：{fd}" if (fl and fd) else f"  - {fl or fd}")
         if item.result is not None and item.result.answer:
             lines.append("")
             lines.append(item.result.answer.strip())

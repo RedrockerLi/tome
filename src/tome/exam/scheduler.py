@@ -1,0 +1,908 @@
+"""Solve queue, priority scheduling, VLM/LLM mutual-exclusion service orchestration, and worker loops."""
+
+from __future__ import annotations
+
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Sequence
+
+from tome.ocr import OCRBackend, OcrError
+from tome.services import ServiceError
+
+from .exporter import compose_question_prompt
+from .models import QuestionItem, QuestionResultRecord
+from .risk import assess_question_risk, extract_solve_diagnostics
+
+if TYPE_CHECKING:
+    from .session import ExamSession
+
+
+def _clear_item_risk_locked(item: QuestionItem) -> None:
+    """Reset persisted risk telemetry before re-queuing or re-solving an item."""
+    item.needs_review = False
+    item.risk_level = "none"
+    item.risk_score = 0
+    item.risk_flags = []
+    item.solve_diagnostics = None
+
+
+class ExamScheduler:
+    """Orchestrates OCR/solver workers, priority queueing, VLM/LLM GPU service swaps, and crop VLM OCR."""
+
+    def __init__(self, session: ExamSession) -> None:
+        self._session = session
+
+    # ------------------------------------------------------------------
+    # Worker thread lifecycle
+    # ------------------------------------------------------------------
+
+    def start_workers(self) -> None:
+        s = self._session
+        s._ocr_thread = threading.Thread(
+            target=self.ocr_worker_loop,
+            name="tome-exam-ocr",
+            daemon=True,
+        )
+        s._solver_thread = threading.Thread(
+            target=self.solver_worker_loop,
+            name="tome-exam-solver",
+            daemon=True,
+        )
+        s._ocr_thread.start()
+        s._solver_thread.start()
+
+    def close(self) -> None:
+        s = self._session
+        s._stop_event.set()
+        with s._lock:
+            s._ocr_cv.notify_all()
+            s._solver_cv.notify_all()
+        s._ocr_thread.join(timeout=3.0)
+        s._solver_thread.join(timeout=3.0)
+        with s._lock:
+            for b in (s._ocr_backend, s._vlm_crop_backend):
+                if b is not None:
+                    try:
+                        b.close()
+                    except Exception:
+                        pass
+            s._ocr_backend = None
+            s._vlm_crop_backend = None
+            if s._solver_close is not None:
+                try:
+                    s._solver_close()
+                except Exception:
+                    pass
+                s._solver_close = None
+                s._solver = None
+                s._solver_ready = False
+        s.service_manager.stop_all_managed()
+
+    # ------------------------------------------------------------------
+    # OCR backend selection & phase switching
+    # ------------------------------------------------------------------
+
+    def set_ocr_backend(self, backend_name: str) -> dict[str, Any]:
+        s = self._session
+        name = str(backend_name or "").strip().lower()
+        if name not in ("vlm", "cpu"):
+            raise ValueError(f"不支持的 OCR 后端: {backend_name!r}")
+        with s._lock:
+            if s._phase == "ocr_running":
+                raise RuntimeError("OCR 正在运行中，请等待本批结束后再切换引擎。")
+            s._ocr_backend_name = name
+            s._persist_locked()
+        s._emit_snapshot()
+        return s.snapshot()
+
+    def start_ocr_batch(self, *, image_ids: list[str] | None = None) -> dict[str, Any]:
+        """Queue uploaded/errored images for OCR and enter OCR phase (or run CPU OCR alongside solving)."""
+        s = self._session
+        with s._lock:
+            targets = (
+                [iid for iid in image_ids if iid in s._images]
+                if image_ids is not None
+                else [
+                    iid
+                    for iid in s._image_order
+                    if s._images[iid].status in ("uploaded", "error")
+                ]
+            )
+            if not targets:
+                raise ValueError("没有待识别的图片。")
+
+            if s._phase in ("switching_to_solver", "switching_to_ocr"):
+                raise RuntimeError("后端正在切换中，请稍候。")
+
+            # If currently solving and OCR backend requires exclusive GPU, require explicit switch_to_ocr.
+            if s._phase == "solving" and s._ocr_backend_name == "vlm":
+                ocr_backend = self.ensure_ocr_backend_object_locked()
+                if ocr_backend.exclusive_gpu:
+                    for iid in targets:
+                        s._images[iid].status = "queued_ocr"
+                        s._images[iid].error = ""
+                    s._phase = "switching_to_ocr"
+                    s._phase_message = "正在等待当前题目结束后切回 VLM OCR 补扫..."
+                    s._phase_error = ""
+                    s._persist_locked()
+                    s._ocr_cv.notify_all()
+                    s._solver_cv.notify_all()
+                else:
+                    for iid in targets:
+                        s._images[iid].status = "queued_ocr"
+                        s._images[iid].error = ""
+                    s._persist_locked()
+                    s._ocr_cv.notify_all()
+            else:
+                for iid in targets:
+                    s._images[iid].status = "queued_ocr"
+                    s._images[iid].error = ""
+                if s._phase != "solving":
+                    s._phase = "ocr_running"
+                    s._phase_message = f"正在使用 {s._ocr_backend_name.upper()} 执行批量 OCR..."
+                    s._phase_error = ""
+                s._persist_locked()
+                s._ocr_cv.notify_all()
+
+        s._emit_snapshot()
+        return s.snapshot()
+
+    def trigger_switch_to_solver(self) -> dict[str, Any]:
+        """Manually initiate transition to Solver phase (stops OCR GPU service, starts pure-text solver)."""
+        s = self._session
+        with s._lock:
+            if s._phase in ("solving", "switching_to_solver"):
+                return s.snapshot()
+            if s._phase == "ocr_running":
+                has_active_ocr = any(
+                    s._images[iid].status in ("queued_ocr", "ocr_running")
+                    for iid in s._image_order
+                )
+                if has_active_ocr:
+                    raise RuntimeError("仍有图片在 OCR 队列中，请等待本批 OCR 完成。")
+            s._phase = "switching_to_solver"
+            s._phase_message = "正在切换至纯文本推理后端并预热知识库..."
+            s._phase_error = ""
+            s._persist_locked()
+        s._emit_snapshot()
+        threading.Thread(
+            target=self.run_transition_to_solver,
+            name="tome-exam-switch-solver",
+            daemon=True,
+        ).start()
+        return s.snapshot()
+
+    def trigger_switch_to_ocr(self) -> dict[str, Any]:
+        """Explicitly pause solving (after current question completes) to run queued VLM OCR."""
+        s = self._session
+        with s._lock:
+            pending = [
+                iid
+                for iid in s._image_order
+                if s._images[iid].status in ("uploaded", "queued_ocr", "error")
+            ]
+            if not pending:
+                raise ValueError("没有待补扫的图片。")
+            for iid in pending:
+                s._images[iid].status = "queued_ocr"
+                s._images[iid].error = ""
+            if s._phase == "solving":
+                s._phase = "switching_to_ocr"
+                s._phase_message = "等待当前题目完成后暂停推理并切回 OCR..."
+            else:
+                s._phase = "ocr_running"
+                s._phase_message = f"正在使用 {s._ocr_backend_name.upper()} 执行 OCR..."
+            s._phase_error = ""
+            s._persist_locked()
+            s._ocr_cv.notify_all()
+            s._solver_cv.notify_all()
+        s._emit_snapshot()
+        return s.snapshot()
+
+    # ------------------------------------------------------------------
+    # Solve queue & priority scheduling actions
+    # ------------------------------------------------------------------
+
+    def confirm_item(self, item_id: str) -> dict[str, Any]:
+        s = self._session
+        with s._lock:
+            it = s._items.get(item_id)
+            if it is None:
+                raise KeyError(f"题目不存在: {item_id}")
+            if not it.text.strip():
+                raise ValueError("题目内容为空，无法送入答题队列。")
+            if it.status in ("draft", "error"):
+                _clear_item_risk_locked(it)
+                it.status = "queued"
+                it.queue_seq = s._next_queue_seq
+                s._next_queue_seq += 1
+                s._persist_locked()
+                s._solver_cv.notify_all()
+            out = it.to_dict(s._contexts)
+        s._emit_snapshot()
+        return out
+
+    def confirm_batch(self, item_ids: list[str] | None = None) -> list[str]:
+        s = self._session
+        confirmed: list[str] = []
+        with s._lock:
+            if item_ids is not None:
+                candidates = [iid for iid in item_ids if iid in s._items]
+            else:
+                candidates = [
+                    e.id
+                    for e in s._stream_order
+                    if e.kind == "question" and e.id in s._items
+                ]
+            for iid in candidates:
+                it = s._items[iid]
+                if it.status in ("draft", "error") and it.text.strip():
+                    _clear_item_risk_locked(it)
+                    it.status = "queued"
+                    it.queue_seq = s._next_queue_seq
+                    s._next_queue_seq += 1
+                    confirmed.append(iid)
+            if confirmed:
+                s._persist_locked()
+                s._solver_cv.notify_all()
+        if confirmed:
+            s._emit_snapshot()
+        return confirmed
+
+    def rerun_item(self, item_id: str) -> dict[str, Any]:
+        s = self._session
+        with s._lock:
+            it = s._items.get(item_id)
+            if it is None:
+                raise KeyError(f"题目不存在: {item_id}")
+            if it.status == "solving":
+                raise RuntimeError("题目正在求解中。")
+            if not it.text.strip():
+                raise ValueError("题目内容为空，无法重算。")
+            _clear_item_risk_locked(it)
+            it.status = "queued"
+            it.queue_seq = s._next_queue_seq
+            s._next_queue_seq += 1
+            s._persist_locked()
+            s._solver_cv.notify_all()
+            out = it.to_dict(s._contexts)
+        s._emit_snapshot()
+        return out
+
+    def rerun_context_items(self, context_id: str, *, only_stale: bool = True) -> list[str]:
+        """Re-queue done/error items bound to `context_id` (by default only stale items)."""
+        s = self._session
+        requeued: list[str] = []
+        with s._lock:
+            if context_id not in s._contexts:
+                raise KeyError(f"共享材料不存在: {context_id}")
+            for entry in s._stream_order:
+                if entry.kind != "question" or entry.id not in s._items:
+                    continue
+                it = s._items[entry.id]
+                if it.context_id != context_id:
+                    continue
+                if it.status in ("draft", "queued", "solving"):
+                    continue
+                if only_stale and not it.is_stale(s._contexts) and it.status != "error":
+                    continue
+                _clear_item_risk_locked(it)
+                it.status = "queued"
+                it.queue_seq = s._next_queue_seq
+                s._next_queue_seq += 1
+                requeued.append(it.id)
+            if requeued:
+                s._persist_locked()
+                s._solver_cv.notify_all()
+        if requeued:
+            s._emit_snapshot()
+        return requeued
+
+    def prioritize_item(self, item_id: str) -> dict[str, Any]:
+        s = self._session
+        with s._lock:
+            it = s._items.get(item_id)
+            if it is None:
+                raise KeyError(f"题目不存在: {item_id}")
+            if it.status == "draft":
+                if not it.text.strip():
+                    raise ValueError("题目内容为空。")
+                _clear_item_risk_locked(it)
+                it.status = "queued"
+                it.queue_seq = s._next_queue_seq
+                s._next_queue_seq += 1
+            if it.status == "queued":
+                it.priority = s._priority_counter
+                s._priority_counter += 1
+                s._persist_locked()
+                s._solver_cv.notify_all()
+            out = it.to_dict(s._contexts)
+        s._emit_snapshot()
+        return out
+
+    # ------------------------------------------------------------------
+    # Local service control, logs & solver reload
+    # ------------------------------------------------------------------
+
+    def get_service_log_tail(self, name: str, *, lines: int = 80) -> str:
+        s = self._session
+        if not s.service_manager.has_service(name):
+            raise KeyError(f"未配置服务: {name}")
+        log_path = s.store.logs_dir / f"service_{name}.log"
+        if not log_path.is_file():
+            return ""
+        try:
+            all_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return ""
+        return "\n".join(all_lines[-max(1, int(lines)) :])
+
+    def control_service(self, service_name: str, action: str) -> dict[str, Any]:
+        """Execute a manual service lifecycle action (probe | start | stop | restart)."""
+        s = self._session
+        act = str(action or "").strip().lower()
+        if act not in ("probe", "start", "stop", "restart"):
+            raise ValueError(f"不支持的服务操作: {action!r}（可选 probe / start / stop / restart）")
+        if not s.service_manager.has_service(service_name):
+            raise KeyError(f"未配置服务: {service_name}")
+
+        if act == "probe":
+            st = s.service_manager.status(service_name, probe=True)
+            s._emit_snapshot()
+            return {"service": st.to_dict(), "state": s.snapshot(probe_services=False)}
+
+        if not s._inference_lock.acquire(blocking=False):
+            raise RuntimeError("当前有推理或 VLM 识图任务正在执行，请等待本题完成后再操作模型服务。")
+        try:
+            if act == "start":
+                st = s.service_manager.switch_to(service_name)
+                with s._lock:
+                    if service_name in (s._solver_text_service, self.resolve_vision_service_name()):
+                        s._active_solver_service = service_name
+            elif act == "stop":
+                st = s.service_manager.stop_service(service_name)
+                with s._lock:
+                    if s._active_solver_service == service_name:
+                        s._active_solver_service = ""
+            else:  # restart
+                st = s.service_manager.restart_service(service_name)
+                with s._lock:
+                    if service_name in (s._solver_text_service, self.resolve_vision_service_name()):
+                        s._active_solver_service = service_name
+        except ServiceError as exc:
+            raise RuntimeError(str(exc)) from exc
+        finally:
+            s._inference_lock.release()
+
+        s._emit_snapshot()
+        return {"service": st.to_dict(), "state": s.snapshot(probe_services=False)}
+
+    @staticmethod
+    def unpack_solver_factory_result(raw: tuple[Any, ...]) -> tuple[Any, Any, Callable[[], None]]:
+        if len(raw) == 3:
+            return raw[0], raw[1], raw[2]
+        if len(raw) == 2:
+            return raw[0], raw[0], raw[1]
+        raise RuntimeError(f"Unexpected solver_factory return tuple of length {len(raw)}")
+
+    def reload_solver_if_pending(self, *, non_blocking: bool = False) -> bool:
+        """Rebuild TomeSolver safely when settings changed."""
+        s = self._session
+        with s._lock:
+            if not s._solver_reload_pending:
+                return False
+        if non_blocking:
+            acquired = s._inference_lock.acquire(blocking=False)
+            if not acquired:
+                return False
+        else:
+            s._inference_lock.acquire()
+        try:
+            with s._lock:
+                if not s._solver_reload_pending:
+                    return False
+                old_close = s._solver_close
+                s._solver_close = None
+            if old_close is not None:
+                try:
+                    old_close()
+                except Exception:
+                    pass
+            new_text_solver, new_vision_solver, new_close = self.unpack_solver_factory_result(
+                s._solver_factory()
+            )
+            with s._lock:
+                s._solver = new_text_solver
+                s._vision_solver = new_vision_solver
+                s._solver_close = new_close
+                s._solver_ready = True
+                s._solver_reload_pending = False
+            return True
+        except Exception as exc:
+            with s._lock:
+                s._solver = None
+                s._vision_solver = None
+                s._phase = "error"
+                s._phase_error = f"重建解题引擎失败: {exc}"
+                s._solver_ready = False
+                s._solver_reload_pending = False
+            s._emit_snapshot()
+            return False
+        finally:
+            s._inference_lock.release()
+
+    # ------------------------------------------------------------------
+    # OCR / VLM backend resolution & on-demand VLM crop OCR
+    # ------------------------------------------------------------------
+
+    def ensure_ocr_backend_object_locked(self) -> OCRBackend:
+        s = self._session
+        if (
+            not s._ocr_reload_pending
+            and s._ocr_backend is not None
+            and s._ocr_backend_kind == s._ocr_backend_name
+        ):
+            return s._ocr_backend
+        if s._ocr_backend is not None:
+            try:
+                s._ocr_backend.close()
+            except Exception:
+                pass
+        backend = s._ocr_factory(s._ocr_backend_name)
+        s._ocr_backend = backend
+        s._ocr_backend_kind = s._ocr_backend_name
+        s._ocr_reload_pending = False
+        return backend
+
+    def ensure_vlm_crop_backend_locked(self) -> OCRBackend:
+        s = self._session
+        if s._vlm_crop_reload_pending:
+            if s._vlm_crop_backend is not None:
+                try:
+                    s._vlm_crop_backend.close()
+                except Exception:
+                    pass
+                s._vlm_crop_backend = None
+            s._vlm_crop_reload_pending = False
+        if not s._ocr_reload_pending and s._ocr_backend is not None and s._ocr_backend_kind == "vlm":
+            return s._ocr_backend
+        if s._vlm_crop_backend is None:
+            s._vlm_crop_backend = s._ocr_factory("vlm")
+        return s._vlm_crop_backend
+
+    def ocr_crop_region(
+        self,
+        source_image_id: str,
+        bbox: Sequence[float],
+        *,
+        target_kind: str = "",
+        target_id: str = "",
+        mode: str = "replace",
+        attach_crop: bool = True,
+        label: str = "",
+        after_entry: tuple[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Crop a region and run focused local VLM transcription, optionally attaching the crop."""
+        s = self._session
+        mode_norm = str(mode or "replace").strip().lower()
+        if mode_norm not in ("replace", "append", "new_context", "text_only"):
+            mode_norm = "replace"
+        kind = str(target_kind or "").strip().lower()
+
+        with s._lock:
+            s._stitcher.validate_crop_ocr_target_locked(mode_norm, kind, target_id)
+            crop = s._stitcher.create_crop_object_locked(source_image_id, bbox, label=label)
+            crop_path = s.store.resolve_image_path(crop.stored_path)
+            vlm_backend = self.ensure_vlm_crop_backend_locked()
+            vision_svc = self.resolve_vision_service_name() or vlm_backend.service_name
+
+        # Serialize with single-slot GPU solving so we never collide on llama-server -np 1.
+        with s._inference_lock:
+            if vision_svc and s.service_manager.has_service(vision_svc):
+                s.service_manager.switch_to(vision_svc)
+                with s._lock:
+                    s._active_solver_service = vision_svc
+                    if s._phase == "solving":
+                        s._phase_message = f"正在使用 {vision_svc} 逐题推理..."
+
+            recognize_crop_fn = getattr(vlm_backend, "recognize_crop", None)
+            if callable(recognize_crop_fn):
+                transcribed = str(recognize_crop_fn(crop_path, hint=label) or "").strip()
+            else:
+                draft = vlm_backend.recognize(crop_path, image_id=crop.id)
+                transcribed = draft.raw_text.strip()
+
+        with s._lock:
+            applied = s._stitcher.apply_crop_ocr_result_locked(
+                source_image_id=source_image_id,
+                crop=crop,
+                transcribed=transcribed,
+                mode_norm=mode_norm,
+                kind=kind,
+                target_id=target_id,
+                attach_crop=attach_crop,
+                label=label,
+                after_entry=after_entry,
+            )
+        s._emit_snapshot()
+        return applied
+
+    # ------------------------------------------------------------------
+    # VLM/LLM mutual-exclusion service resolution & transition
+    # ------------------------------------------------------------------
+
+    def resolve_vision_service_name(self) -> str:
+        s = self._session
+        cand = s._vision_service
+        if cand and s.service_manager.has_service(cand):
+            return cand
+        with s._lock:
+            if s._ocr_backend is not None and s._ocr_backend.service_name:
+                if s.service_manager.has_service(s._ocr_backend.service_name):
+                    return s._ocr_backend.service_name
+        return ""
+
+    def session_has_any_crops_locked(self) -> bool:
+        s = self._session
+        return any(ctx.crops for ctx in s._contexts.values()) or any(
+            it.crops for it in s._items.values()
+        )
+
+    def desired_solver_service_locked(self, *, needs_vision: bool) -> str:
+        s = self._session
+        text_svc = s._solver_text_service
+        vision_svc = self.resolve_vision_service_name()
+        if needs_vision and vision_svc:
+            return vision_svc
+        # Avoid needless GPU restarts if the vision service is already warm & active.
+        if s._active_solver_service and s._active_solver_service == vision_svc:
+            return vision_svc
+        return text_svc or vision_svc
+
+    def run_transition_to_solver(self) -> None:
+        """Stop conflicting GPU OCR service, start text or vision solver service, and warm up TomeSolver."""
+        s = self._session
+        try:
+            with s._lock:
+                initial_needs_vision = self.session_has_any_crops_locked()
+                target_svc = self.desired_solver_service_locked(needs_vision=initial_needs_vision)
+                ocr_svc = s._ocr_backend.service_name if s._ocr_backend is not None else ""
+                ocr_excl = s._ocr_backend.exclusive_gpu if s._ocr_backend is not None else False
+            if ocr_svc and ocr_excl and ocr_svc != target_svc and s.service_manager.has_service(ocr_svc):
+                s.service_manager.stop_service(ocr_svc)
+
+            if target_svc and s.service_manager.has_service(target_svc):
+                s.service_manager.switch_to(target_svc)
+                with s._lock:
+                    s._active_solver_service = target_svc
+
+            # Warm up KB + Embedding + LLM client once so first confirmed question starts immediately.
+            with s._lock:
+                need_solver = s._solver is None
+            if need_solver:
+                text_solver, vision_solver, close_fn = self.unpack_solver_factory_result(
+                    s._solver_factory()
+                )
+                with s._lock:
+                    s._solver = text_solver
+                    s._vision_solver = vision_solver
+                    s._solver_close = close_fn
+                    s._solver_ready = True
+
+            with s._lock:
+                s._solver_ready = True
+                if s._phase == "switching_to_solver":
+                    s._phase = "solving"
+                    svc_label = (
+                        f"（当前服务: {s._active_solver_service}）"
+                        if s._active_solver_service
+                        else ""
+                    )
+                    s._phase_message = f"推理后端与知识库已就绪{svc_label}，自动逐题消费已确认队列。"
+                    s._phase_error = ""
+                s._persist_locked()
+                s._solver_cv.notify_all()
+        except Exception as exc:
+            with s._lock:
+                s._phase = "error"
+                s._phase_error = str(exc)
+                s._phase_message = "切换推理后端失败，请检查配置或日志后重试。"
+                s._persist_locked()
+        s._emit_snapshot()
+
+    # ------------------------------------------------------------------
+    # Background worker loops (OCR & Solver)
+    # ------------------------------------------------------------------
+
+    def pick_next_ocr_image_locked(self) -> str | None:
+        s = self._session
+        for iid in s._image_order:
+            if s._images[iid].status == "queued_ocr":
+                return iid
+        return None
+
+    def ocr_worker_loop(self) -> None:
+        s = self._session
+        while not s._stop_event.is_set():
+            with s._ocr_cv:
+                while not s._stop_event.is_set():
+                    next_img_id = self.pick_next_ocr_image_locked()
+                    if next_img_id is not None:
+                        if s._phase == "switching_to_ocr":
+                            if s._solving_item_id is not None:
+                                s._ocr_cv.wait(timeout=0.3)
+                                continue
+                            s._phase = "ocr_running"
+                            s._phase_message = f"正在切回 {s._ocr_backend_name.upper()} 执行 OCR..."
+                            break
+                        if s._phase == "ocr_running":
+                            break
+                        if s._phase == "solving" and s._ocr_backend_name == "cpu":
+                            break
+                    s._ocr_cv.wait(timeout=0.5)
+
+                if s._stop_event.is_set():
+                    return
+
+                img = s._images[next_img_id]
+                img.status = "ocr_running"
+                img.error = ""
+                img_path = s.store.resolve_image_path(img.stored_path)
+                backend = self.ensure_ocr_backend_object_locked()
+                service_name = backend.service_name
+                s._persist_locked()
+
+            s._emit_snapshot()
+
+            # Ensure OCR service is running if configured (outside lock).
+            try:
+                if service_name and s.service_manager.has_service(service_name):
+                    s.service_manager.switch_to(service_name)
+                draft = backend.recognize(img_path, image_id=next_img_id)
+            except (ServiceError, OcrError, Exception) as exc:
+                with s._lock:
+                    if next_img_id in s._images:
+                        s._images[next_img_id].status = "error"
+                        s._images[next_img_id].error = str(exc)
+                    if isinstance(exc, ServiceError):
+                        s._phase = "error"
+                        s._phase_error = str(exc)
+                        s._phase_message = "OCR 服务启动失败"
+                    elif s._phase == "ocr_running" and self.pick_next_ocr_image_locked() is None:
+                        s._phase = "idle"
+                        s._phase_error = str(exc)
+                        s._phase_message = "OCR 队列已结束（含失败图片，可重试或手动启动推理）"
+                    s._persist_locked()
+                s._emit_snapshot()
+                continue
+
+            s.store.save_ocr_draft(draft)
+            should_auto_switch = False
+            with s._lock:
+                if next_img_id in s._images:
+                    cur_img = s._images[next_img_id]
+                    cur_img.status = "done"
+                    cur_img.warnings = list(draft.warnings)
+                    cur_img.backend = draft.backend
+                    cur_img.parser = draft.parser
+                    s._stitcher.ingest_page_draft_locked(draft)
+
+                has_more_ocr = self.pick_next_ocr_image_locked() is not None
+                if not has_more_ocr and s._phase == "ocr_running":
+                    if s.exam_cfg.auto_switch_after_ocr:
+                        s._phase = "switching_to_solver"
+                        s._phase_message = "全部图片 OCR 完成，正在自动切换并预热纯文本推理后端..."
+                        s._phase_error = ""
+                        should_auto_switch = True
+                    else:
+                        s._phase = "idle"
+                        s._phase_message = "全部图片 OCR 完成，可手动启动推理。"
+                s._persist_locked()
+
+            s._emit_snapshot()
+
+            if should_auto_switch:
+                self.run_transition_to_solver()
+
+    def pick_next_queued_item_locked(self) -> str | None:
+        s = self._session
+        queued = [it for it in s._items.values() if it.status == "queued"]
+        if not queued:
+            return None
+        vision_svc = self.resolve_vision_service_name()
+        vision_active = bool(vision_svc and s._active_solver_service == vision_svc)
+        # Highest explicit user priority first; when vision service is already running,
+        # batch vision items ahead of text items to minimize future swaps, otherwise pure FIFO.
+        queued.sort(
+            key=lambda it: (
+                -it.priority,
+                0 if (vision_active and it.needs_vision(s._contexts)) else 1,
+                it.queue_seq,
+            )
+        )
+        return queued[0].id
+
+    def solver_worker_loop(self) -> None:
+        s = self._session
+        while not s._stop_event.is_set():
+            with s._solver_cv:
+                while not s._stop_event.is_set():
+                    if s._phase == "solving" and s._solver is not None:
+                        next_qid = self.pick_next_queued_item_locked()
+                        if next_qid is not None:
+                            break
+                    s._solver_cv.wait(timeout=0.5)
+
+                if s._stop_event.is_set():
+                    return
+
+                need_reload = s._solver_reload_pending
+
+            if need_reload:
+                self.reload_solver_if_pending(non_blocking=False)
+
+            with s._solver_cv:
+                if s._stop_event.is_set():
+                    return
+                if next_qid not in s._items or s._items[next_qid].status != "queued" or s._solver is None:
+                    continue
+
+                item = s._items[next_qid]
+                _clear_item_risk_locked(item)
+                item.status = "solving"
+                s._solving_item_id = next_qid
+                s._live_stream_text = ""
+                s._live_tool_calls = []
+
+                ctx_id_snapshot = item.context_id
+                ctx_ver_snapshot = (
+                    s._contexts[ctx_id_snapshot].version
+                    if (ctx_id_snapshot and ctx_id_snapshot in s._contexts)
+                    else None
+                )
+                eff_crops = item.effective_crops(s._contexts)
+                crop_ids_snapshot = [c.id for c in eff_crops]
+                crop_paths: list[Path] = []
+                for c in eff_crops:
+                    try:
+                        p = s.store.resolve_image_path(c.stored_path)
+                        if p.is_file():
+                            crop_paths.append(p)
+                    except Exception:
+                        pass
+                item_needs_vision = bool(crop_paths)
+                target_svc = self.desired_solver_service_locked(needs_vision=item_needs_vision)
+                current_svc = s._active_solver_service
+                composed_prompt = compose_question_prompt(item, s._contexts, s._stream_order)
+                solver = (s._vision_solver or s._solver) if item_needs_vision else s._solver
+                stream_enabled = getattr(s, "_stream_solve", True)
+                s._persist_locked()
+
+            s._emit_snapshot()
+
+            def _on_event(ev: dict[str, Any]) -> None:
+                kind = ev.get("event")
+                if kind == "delta" and ev.get("type") == "content":
+                    chunk = str(ev.get("text") or "")
+                    if chunk:
+                        with s._lock:
+                            s._live_stream_text += chunk
+                        s._broadcast(
+                            {
+                                "event": "solve_delta",
+                                "item_id": next_qid,
+                                "type": "content",
+                                "text": chunk,
+                            }
+                        )
+                elif kind == "tool_call":
+                    with s._lock:
+                        s._live_tool_calls.append(dict(ev))
+                    s._broadcast(
+                        {
+                            "event": "solve_tool_call",
+                            "item_id": next_qid,
+                            "tool": dict(ev),
+                        }
+                    )
+                elif kind in ("stage", "budget_wrapup"):
+                    s._broadcast({"event": "solve_stage", "item_id": next_qid, **ev})
+
+            try:
+                with s._inference_lock:
+                    if target_svc and target_svc != current_svc and s.service_manager.has_service(target_svc):
+                        with s._lock:
+                            s._phase_message = (
+                                f"题面含附图，正在自动切换至多模态服务 {target_svc}..."
+                                if item_needs_vision
+                                else f"正在切换至推理服务 {target_svc}..."
+                            )
+                        s._emit_snapshot()
+                        s.service_manager.switch_to(target_svc)
+                        with s._lock:
+                            s._active_solver_service = target_svc
+                            s._phase_message = f"正在使用 {target_svc} 逐题推理..."
+                        s._emit_snapshot()
+
+                    send_images = crop_paths if item_needs_vision else []
+                    solve_kwargs: dict[str, Any] = {
+                        "stream": stream_enabled,
+                        "on_event": _on_event,
+                    }
+                    if send_images:
+                        solve_kwargs["images"] = send_images
+                    res = solver.solve(composed_prompt, **solve_kwargs)
+
+                diagnostics = extract_solve_diagnostics(res)
+                assessment = assess_question_risk(res)
+                record = QuestionResultRecord(
+                    pick=res.pick,
+                    answer=res.answer,
+                    reasoning=res.reasoning,
+                    warning=res.warning,
+                    error=res.error,
+                    elapsed_sec=res.elapsed_sec,
+                    tool_rounds=res.tool_rounds,
+                    tool_calls=[tc.to_dict() for tc in res.tool_calls],
+                    sources=res.all_sources(),
+                    usage=res.usage.to_dict(),
+                    wrapup_reason=res.wrapup_reason,
+                    calculator_exposed=res.calculator_exposed,
+                    used_vision=bool(send_images),
+                )
+                record.apply_risk_assessment(assessment, diagnostics=diagnostics)
+                status_after = "done"
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                err_payload = {"status": "error", "error": err_msg}
+                diagnostics = extract_solve_diagnostics(err_payload)
+                assessment = assess_question_risk(err_payload)
+                record = QuestionResultRecord(error=err_msg)
+                record.apply_risk_assessment(assessment, diagnostics=diagnostics)
+                status_after = "error"
+
+            item_snapshot: dict[str, Any] | None = None
+            with s._lock:
+                cur_item = s._items.get(next_qid)
+                if cur_item is not None:
+                    cur_item.status = status_after
+                    cur_item.result = record
+                    cur_item.apply_risk_assessment(assessment, diagnostics=diagnostics)
+                    if status_after == "done":
+                        cur_item.solved_context_id = ctx_id_snapshot
+                        cur_item.solved_context_version = ctx_ver_snapshot
+                        cur_item.solved_crop_ids = crop_ids_snapshot
+                    item_snapshot = cur_item.to_dict(s._contexts)
+                s._solving_item_id = None
+                s._live_stream_text = ""
+                s._live_tool_calls = []
+                s._persist_locked()
+                s.store.append_result(
+                    {
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "item_id": next_qid,
+                        "status": status_after,
+                        "context_id": ctx_id_snapshot,
+                        "context_version": ctx_ver_snapshot,
+                        "crop_ids": crop_ids_snapshot,
+                        "used_vision": record.used_vision,
+                        "needs_review": record.needs_review,
+                        "risk_level": record.risk_level,
+                        "risk_score": record.risk_score,
+                        "risk_flags": list(record.risk_flags),
+                        "result": record.to_dict(),
+                    }
+                )
+                # Wake OCR thread in case user requested switching back to VLM OCR.
+                s._ocr_cv.notify_all()
+
+            if item_snapshot is not None:
+                s._broadcast(
+                    {
+                        "event": "question_solved" if status_after == "done" else "question_error",
+                        "item_id": next_qid,
+                        "item": item_snapshot,
+                    }
+                )
+            s._emit_snapshot()

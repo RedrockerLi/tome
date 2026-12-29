@@ -15,6 +15,7 @@ from fastapi import Body, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from tome.doctor import run_doctor
 from tome.exam import ExamSession
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -30,7 +31,12 @@ def _handle_session_error(exc: Exception) -> HTTPException:
     return HTTPException(status_code=500, detail=str(exc))
 
 
-def create_exam_app(session: ExamSession, *, close_on_shutdown: bool = False) -> FastAPI:
+def create_exam_app(
+    session: ExamSession,
+    *,
+    close_on_shutdown: bool = False,
+    web_port: int | None = None,
+) -> FastAPI:
     """Create a thin FastAPI application wrapping an ExamSession."""
 
     @asynccontextmanager
@@ -52,6 +58,28 @@ def create_exam_app(session: ExamSession, *, close_on_shutdown: bool = False) ->
     @app.get("/api/state")
     async def get_state(probe: bool = Query(default=False)) -> dict[str, Any]:
         return session.snapshot(probe_services=probe)
+
+    @app.get("/api/doctor")
+    async def get_doctor() -> dict[str, Any]:
+        gcfg = getattr(session, "global_cfg", None)
+        kb_profile = getattr(session, "kb_profile", None)
+        kb_name = kb_profile.name if kb_profile is not None else None
+        exam_cfg = getattr(session, "exam_cfg", None)
+        active_port = (
+            int(web_port)
+            if web_port is not None
+            else (int(exam_cfg.port) if exam_cfg is not None else 8765)
+        )
+        report = await asyncio.to_thread(
+            run_doctor,
+            root=gcfg.root if gcfg is not None else None,
+            config_file=gcfg.config_path if gcfg is not None else None,
+            kb_name=kb_name,
+            web_port=active_port,
+            exclude_ports={active_port},
+            embedding_profile=getattr(session, "_embedding_profile_override", None),
+        )
+        return report.to_dict()
 
     @app.get("/api/events")
     async def stream_events() -> StreamingResponse:
@@ -513,7 +541,7 @@ def run_exam_server(
             "缺少 uvicorn 依赖，请安装: pip install -e '.[exam]'"
         ) from exc
 
-    app = create_exam_app(session, close_on_shutdown=True)
+    app = create_exam_app(session, close_on_shutdown=True, web_port=port)
     url = f"http://{host}:{port}"
     print(f"[exam] Session directory: {session.store.root}")
     print(f"[exam] Workbench URL: {url}")

@@ -17,9 +17,9 @@
 
 ### 答案规范化
 选择题模型输出通过 `normalize_choice_answer()` 处理：
-1. 从末行提取 `最终答案 <字母>`（同时兼容 `答案：`、`正确选项：` 与纯字母末行）；
-2. 解析正文中的逐项判断（如 `A 正确 ... B 错误 ...`）；
-3. 若所有选项均给出唯一判断且与末行冲突，按完整逐项判断纠正并附提示；若同一选项自相矛盾或未提取出有效字母，则清空 `pick` 并写入 `warning`（Benchmark 中记为 `unparsed_pick`）。
+1. 优先解析回答末尾的独立 JSON 代码块（`{"judgments": {"A": true, ...}, "answer": "AC"}`），校验 `answer` 合法性并与逐项 `judgments` 交叉核对；若 `answer` 缺失但 `judgments` 完整，按完整逐项判断推导出规范答案；若两者冲突，保留提取结果并写入人工复核提示；
+2. 未附带末尾 JSON 代码块时，回退至末行 `最终答案 <字母>`（兼容 `答案：`、`正确选项：` 与纯字母末行）及正文逐项判断正则提取；
+3. 若所有选项均给出唯一正文判断且与末行冲突，按完整逐项判断纠正并附提示；若同一选项自相矛盾、选项与正文判断冲突或未提取出有效字母，则清空 `pick` 并写入 `warning`（Benchmark 中记为 `unparsed_pick`）。
 
 ---
 
@@ -30,7 +30,7 @@
 2. 计算 Phase-1 软截止时间 soft_deadline（当 agent.time_budget_sec > 0 时为 t0 + max(0, time_budget_sec - wrapup_reserve_sec)）
 3. 若 retrieval.prefetch_enabled == true：
      执行 1 次 batched HybridRetriever.prefetch() -> 拼入用户消息
-4. 根据全局 config.yaml 中的 tools 构建 ToolRegistry（按开关动态注册工具）
+4. 根据当前知识库 kb/<name>/profile.yaml 中的 tools 配置构建 ToolRegistry（按开关与门控规则动态注册工具）
 5. Phase 1（受 soft_deadline 约束）：
      - 预检索完成或每轮工具调用前后若已达到 soft_deadline，直接进入 Phase 2 收尾
      - 最多循环 agent.max_tool_rounds 轮，每次调用向 OpenAICompatClient.chat_completions() 传入 deadline=soft_deadline
@@ -44,7 +44,7 @@
 7. 选择题执行 normalize_choice_answer()，返回 SolveResult
 ```
 
-`SolveResult` 包含：`status`、`answer`、`pick`、`reasoning`、`warning`、`prefetch_sources`、`tool_sources`、`tool_calls`、`tool_rounds`、`usage`、`elapsed_sec`、`error`、`wrapup_reason`（`""` / `"max_tool_rounds"` / `"time_budget"`）。
+`SolveResult` 包含：`status`、`answer`、`pick`、`reasoning`、`warning`、`prefetch_sources`、`tool_sources`、`tool_calls`、`tool_rounds`、`usage`、`elapsed_sec`、`error`、`wrapup_reason`（`""` / `"max_tool_rounds"` / `"time_budget"`）、`calculator_exposed`，以及用于考场复核风险评估的诊断信号字段。
 
 ---
 
@@ -129,10 +129,10 @@ registry.register(
 tome solve --kb gpu_exam "关于 CUDA 共享内存 Bank Conflict，下列正确的是？\nA. 同址广播不产生冲突\nB. 任意步长均无冲突"
 
 # 从文件读取完整题目，默认流式输出并指定模型 profile
-tome solve --kb gpu_exam --file question.txt --llm openai-default
+tome solve --kb gpu_exam --file question.txt --llm qwen4-text
 
-# 关闭流式输出
-tome solve --kb gpu_exam --file question.txt --llm openai-default --no-stream
+# 关闭流式输出或临时指定时间预算
+tome solve --kb gpu_exam --file question.txt --llm qwen4-text --no-stream --time-budget 180
 ```
 
 标准输出打印最终答案；标准错误打印工具调用轨迹、`status`、`pick`、`tool_rounds`、`tool_calls`、`tokens`、`elapsed` 与引用来源列表。

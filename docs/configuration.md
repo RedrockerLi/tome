@@ -322,7 +322,7 @@ synonyms:
 tome config show
 tome config show --key models
 tome config show --kb gpu_exam
-tome config show --key tools
+tome config show --kb gpu_exam --key tools
 
 # 设置点分键（不传 --kb 修改 config.yaml，传 --kb 修改对应 profile.yaml）
 tome config set models.profiles.qwen4-text.max_tokens 16384

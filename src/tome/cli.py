@@ -29,6 +29,7 @@ from tome.config import (
     resolve_service_specs,
     set_yaml_value,
 )
+from tome.doctor import print_doctor_report, run_doctor
 from tome.embeddings import create_embedding_backend, download_embedding_model
 from tome.kb import HybridRetriever, KnowledgeStore, build_kb
 from tome.llm import OpenAICompatClient
@@ -366,6 +367,18 @@ def _cmd_exam(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    report = run_doctor(
+        kb_name=args.kb,
+        web_port=args.web_port,
+    )
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print_doctor_report(report)
+    return 0 if report.ok else 1
+
+
 def _cmd_config(args: argparse.Namespace) -> int:
     gcfg = load_global_config()
     action = args.config_action
@@ -559,6 +572,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override agent.wrapup_reserve_sec reserved from time budget before wrap-up.",
     )
     p_exam.set_defaults(func=_cmd_exam)
+
+    p_doctor = sub.add_parser(
+        "doctor",
+        help="Run offline pre-exam readiness checks (config, binaries, models, ports, KB, OCR, URLs).",
+    )
+    p_doctor.add_argument(
+        "--kb",
+        default=None,
+        help="Knowledge base name to verify profile and embedding alignment.",
+    )
+    p_doctor.add_argument(
+        "--web-port",
+        type=int,
+        default=8765,
+        help="Web workbench port to check (default: 8765).",
+    )
+    p_doctor.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON report.",
+    )
+    p_doctor.set_defaults(func=_cmd_doctor)
 
     p_cfg = sub.add_parser("config", help="Inspect or modify YAML configuration.")
     cfg_sub = p_cfg.add_subparsers(dest="config_action", required=True)

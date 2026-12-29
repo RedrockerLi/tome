@@ -7,6 +7,25 @@ from typing import Any, Literal
 
 StreamEntryKind = Literal["context", "question"]
 
+_VALID_RISK_LEVELS = frozenset({"none", "medium", "high"})
+
+
+def _normalize_risk_level(raw: Any) -> str:
+    val = str(raw or "none").strip().lower()
+    return val if val in _VALID_RISK_LEVELS else "none"
+
+
+def _normalize_risk_flags(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    return [dict(item) for item in raw if isinstance(item, dict)]
+
+
+def _normalize_diagnostics(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, dict):
+        return dict(raw)
+    return None
+
 
 @dataclass
 class ImageCrop:
@@ -167,6 +186,26 @@ class QuestionResultRecord:
     wrapup_reason: str = ""
     calculator_exposed: bool = False
     used_vision: bool = False
+    needs_review: bool = False
+    risk_level: str = "none"
+    risk_score: int = 0
+    risk_flags: list[dict[str, Any]] = field(default_factory=list)
+    solve_diagnostics: dict[str, Any] | None = None
+
+    def apply_risk_assessment(
+        self,
+        assessment: Any,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> None:
+        """Populate risk fields from a RiskAssessment (or equivalent dict)."""
+        data = assessment.to_dict() if hasattr(assessment, "to_dict") else dict(assessment)
+        self.needs_review = bool(data.get("needs_review", False))
+        self.risk_level = _normalize_risk_level(data.get("risk_level"))
+        self.risk_score = max(0, int(data.get("risk_score", 0)))
+        raw_flags = data.get("flags") if "flags" in data else data.get("risk_flags")
+        self.risk_flags = _normalize_risk_flags(raw_flags)
+        if diagnostics is not None:
+            self.solve_diagnostics = dict(diagnostics)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -183,6 +222,11 @@ class QuestionResultRecord:
             "wrapup_reason": self.wrapup_reason,
             "calculator_exposed": self.calculator_exposed,
             "used_vision": self.used_vision,
+            "needs_review": self.needs_review,
+            "risk_level": self.risk_level,
+            "risk_score": self.risk_score,
+            "risk_flags": [dict(f) for f in self.risk_flags],
+            "solve_diagnostics": dict(self.solve_diagnostics) if self.solve_diagnostics is not None else None,
         }
 
     @classmethod
@@ -203,6 +247,11 @@ class QuestionResultRecord:
             wrapup_reason=str(data.get("wrapup_reason") or ""),
             calculator_exposed=bool(data.get("calculator_exposed", False)),
             used_vision=bool(data.get("used_vision", False)),
+            needs_review=bool(data.get("needs_review", False)),
+            risk_level=_normalize_risk_level(data.get("risk_level")),
+            risk_score=max(0, int(data.get("risk_score", 0) or 0)),
+            risk_flags=_normalize_risk_flags(data.get("risk_flags")),
+            solve_diagnostics=_normalize_diagnostics(data.get("solve_diagnostics")),
         )
 
 
@@ -224,6 +273,28 @@ class QuestionItem:
     has_figure: bool = False
     crops: list[ImageCrop] = field(default_factory=list)
     result: QuestionResultRecord | None = None
+    needs_review: bool = False
+    risk_level: str = "none"
+    risk_score: int = 0
+    risk_flags: list[dict[str, Any]] = field(default_factory=list)
+    solve_diagnostics: dict[str, Any] | None = None
+
+    def apply_risk_assessment(
+        self,
+        assessment: Any,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> None:
+        """Populate risk fields on this item (and attached result if present)."""
+        data = assessment.to_dict() if hasattr(assessment, "to_dict") else dict(assessment)
+        self.needs_review = bool(data.get("needs_review", False))
+        self.risk_level = _normalize_risk_level(data.get("risk_level"))
+        self.risk_score = max(0, int(data.get("risk_score", 0)))
+        raw_flags = data.get("flags") if "flags" in data else data.get("risk_flags")
+        self.risk_flags = _normalize_risk_flags(raw_flags)
+        if diagnostics is not None:
+            self.solve_diagnostics = dict(diagnostics)
+        if self.result is not None:
+            self.result.apply_risk_assessment(data, diagnostics=diagnostics)
 
     def effective_crops(self, contexts: dict[str, ContextBlock] | None = None) -> list[ImageCrop]:
         """Return ordered unique crops attached via global contexts, bound context, and the item itself."""
@@ -287,6 +358,11 @@ class QuestionItem:
             "needs_vision": bool(eff_crops),
             "effective_crop_count": len(eff_crops),
             "result": self.result.to_dict() if self.result is not None else None,
+            "needs_review": self.needs_review,
+            "risk_level": self.risk_level,
+            "risk_score": self.risk_score,
+            "risk_flags": [dict(f) for f in self.risk_flags],
+            "solve_diagnostics": dict(self.solve_diagnostics) if self.solve_diagnostics is not None else None,
         }
 
     @classmethod
@@ -299,6 +375,28 @@ class QuestionItem:
             for c in (data.get("crops") or [])
             if isinstance(c, dict) and c.get("id")
         ]
+        result = QuestionResultRecord.from_dict(data.get("result"))
+        has_top_risk = any(
+            k in data for k in ("needs_review", "risk_level", "risk_score", "risk_flags", "solve_diagnostics")
+        )
+        if has_top_risk:
+            needs_review = bool(data.get("needs_review", False))
+            risk_level = _normalize_risk_level(data.get("risk_level"))
+            risk_score = max(0, int(data.get("risk_score", 0) or 0))
+            risk_flags = _normalize_risk_flags(data.get("risk_flags"))
+            solve_diagnostics = _normalize_diagnostics(data.get("solve_diagnostics"))
+        elif result is not None:
+            needs_review = result.needs_review
+            risk_level = result.risk_level
+            risk_score = result.risk_score
+            risk_flags = [dict(f) for f in result.risk_flags]
+            solve_diagnostics = dict(result.solve_diagnostics) if result.solve_diagnostics is not None else None
+        else:
+            needs_review = False
+            risk_level = "none"
+            risk_score = 0
+            risk_flags = []
+            solve_diagnostics = None
         return cls(
             id=str(data["id"]),
             text=str(data.get("text") or ""),
@@ -315,7 +413,12 @@ class QuestionItem:
             parse_warnings=[str(w) for w in (data.get("parse_warnings") or []) if str(w).strip()],
             has_figure=bool(data.get("has_figure", False)),
             crops=crops,
-            result=QuestionResultRecord.from_dict(data.get("result")),
+            result=result,
+            needs_review=needs_review,
+            risk_level=risk_level,
+            risk_score=risk_score,
+            risk_flags=risk_flags,
+            solve_diagnostics=solve_diagnostics,
         )
 
 

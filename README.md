@@ -175,6 +175,9 @@ tome config use-model embedding qwen3-embedding
 面向多页试卷拍照的场景，提供本机 Web 工作台（`http://127.0.0.1:8765`），将「批量传图排序 → CPU 秒扫建流（或整页 VLM）→ 连续题流人工核对（共享材料绑定/前向连带解绑、原图交互框选附图、局部 VLM 精识）→ 自动按需调度多模态/纯文本推理后端 → 逐题干净推理」串成重叠流水线：
 
 ```bash
+# 考前离线就绪体检（核对配置、本地模型权重、端口、知识库向量对齐与 RapidOCR）
+tome doctor --kb gpu_exam
+
 # 启动考场工作台（默认使用 config.yaml 中的 ocr.default_backend 与 exam 配置）
 tome exam --kb gpu_exam
 
@@ -182,6 +185,8 @@ tome exam --kb gpu_exam
 tome exam --kb gpu_exam --ocr cpu --port 8765
 tome exam --kb gpu_exam --resume runs/exam_gpu_exam_20261229_150000
 ```
+
+完整操作流程、框选附图、Web 设置热刷新与风险题复核说明见 [考场 Web 工作台指南](docs/exam-workbench.md)。
 
 核心特性：
 - **CPU 极速建流 + 局部 VLM 精识**：默认使用离线 CPU `rapidocr`（约 2 秒/页，不占 GPU，自动剥离页眉页脚、识别共享材料标题与全局考生须知并自动无缝拼接跨页连续选项）；也支持切换整页 VLM OCR。遇到图示、复杂矩阵或被识别歪的代码段时，可在右侧原图对照区直接拖拽画框，一键**附加为卡片附图**或调用本地 VLM **局部精识**填入。
@@ -243,11 +248,13 @@ tome bench --kb gpu_exam \
 - `summary.json`：总准确率、得分率、按 `suite`/`kind`/`tag` 分组、延迟分位、工具调用分布与错误分类
 - `report.md`：可读 Markdown 评测报告
 
-## 测试
+## 测试与 CI
 
 ```bash
 python3 -m pytest -v
 ```
+
+仓库在 `.github/workflows/ci.yml` 中配置了 GitHub Actions 工作流，在向 `main` 分支推送或提交 Pull Request 时自动安装依赖并运行 `pytest`。
 
 ## 文档导航
 
@@ -255,6 +262,7 @@ python3 -m pytest -v
 - [配置指南](docs/configuration.md)：`.env`、`config.yaml`、`kb/<name>/profile.yaml` 全部字段与 `tome config` 命令
 - [知识库建库与混合检索](docs/knowledge-base.md)：动态 Collection、4 种切分器、增量/全量建库、BM25 + 向量 RRF 与批量 `prefetch`
 - [解题引擎与工具系统](docs/solver-and-tools.md)：单块题面解析、不定项校验、`TomeSolver` 循环、`search_knowledge` 与安全计算器扩展
+- [考场 Web 工作台指南](docs/exam-workbench.md)：`tome exam` 全流程、考前 `tome doctor` 体检、跨页拼接、材料绑定、图示框选、服务调度、Web 设置热刷新与风险题复核
 - [Benchmark 评测与数据格式](docs/benchmark.md)：JSONL Schema、并发/重试/续跑参数、错误分类与报告产物
 - [CLI 与开发参考](docs/cli-reference.md)：全部子命令速查、典型流程与源码模块索引
 

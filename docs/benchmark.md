@@ -56,7 +56,7 @@ tome bench --kb gpu_exam --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl --limit 
 # 3. 按分组/标签并发评测
 tome bench --kb gpu_exam \
   --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl \
-  --llm openai-default \
+  --llm qwen4-text \
   --suites midterm,final \
   --tags 共享内存,全局内存 \
   --concurrency 4 \
@@ -72,16 +72,19 @@ tome bench --kb gpu_exam \
 | --- | --- | --- |
 | `--kb` | 知识库名称（必填） | — |
 | `--dataset` | JSONL 评测集路径（必填） | — |
-| `--llm` | 指定 `config.yaml` 中的 LLM profile | `default_llm` |
-| `--embedding-backend` | 临时覆盖 Embedding 后端（`llama_cpp` / `openai_api`） | `config.yaml` 配置 |
+| `--llm` | 指定 `config.yaml` 中的 Chat 模型 Profile | `models.solver_text` |
+| `--embedding` | 临时指定 `config.yaml` 中的 Embedding 模型 Profile | `models.embedding` |
 | `--suites` | 逗号分隔的 `suite` 过滤 | 全部 |
 | `--tags` | 逗号分隔的 `tags` 过滤（命中任一标签即保留） | 全部 |
 | `--limit` | 截取过滤后的前 `N` 题 | 全部 |
-| `--concurrency` | 并发线程数 | `4` |
+| `--concurrency` | 并发线程数 | `1` |
 | `--max-retries` | 仅对 `retryable_error` 自动重试的最大次数 | `2` |
 | `--retry-backoff` | 重试 `retryable_error` 前的指数退避基数（秒，上限 `30.0`） | `2.0` |
 | `--resume` | 指定已有运行目录断点续跑，跳过已完成项，自动重跑 `retryable_error` 并覆盖 `results.jsonl` 中对应的旧错误行 | 无 |
 | `--dry-run` | 仅校验环境与题库，不执行求解 | `false` |
+| `--stream` / `--no-stream` | 是否启用 SSE 流式响应 | `true` |
+| `--time-budget` | 覆盖 `agent.time_budget_sec`（单题软预算，单位秒，`0` 为关闭） | `profile.yaml` 配置 |
+| `--wrapup-reserve` | 覆盖 `agent.wrapup_reserve_sec`（收尾抢答预留时间，单位秒） | `profile.yaml` 配置 |
 
 ---
 

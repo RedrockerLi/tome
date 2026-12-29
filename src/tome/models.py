@@ -153,6 +153,13 @@ class SolveResult:
     error: str = ""
     wrapup_reason: str = ""
     calculator_exposed: bool = False
+    wrap_up_triggered: bool = False
+    retrieval_attempted: bool = False
+    retrieval_hit_count: int = 0
+    retrieval_top_score: float | None = None
+    answer_extraction_method: str = ""
+    tool_error_count: int = 0
+    tool_retry_count: int = 0
 
     def all_sources(self) -> list[dict[str, Any]]:
         seen: set[str] = set()
@@ -165,6 +172,20 @@ class SolveResult:
                 seen.add(cid)
             out.append(item)
         return out
+
+    def diagnostics_dict(self) -> dict[str, Any]:
+        return {
+            "wrap_up_triggered": self.wrap_up_triggered,
+            "wrapup_reason": self.wrapup_reason,
+            "retrieval_attempted": self.retrieval_attempted,
+            "retrieval_hit_count": self.retrieval_hit_count,
+            "retrieval_top_score": self.retrieval_top_score,
+            "answer_extraction_method": self.answer_extraction_method,
+            "tool_error_count": self.tool_error_count,
+            "tool_retry_count": self.tool_retry_count,
+            "tool_rounds": self.tool_rounds,
+            "warning": self.warning,
+        }
 
 
 @dataclass
