@@ -13,14 +13,43 @@ from .models import ContextBlock, QuestionItem, StreamEntry
 def compose_question_prompt(
     item: QuestionItem,
     contexts: dict[str, ContextBlock],
+    stream_order: Iterable[StreamEntry] | None = None,
 ) -> str:
-    """Compose a clean single-block prompt for TomeSolver (optional shared context + question)."""
-    q_text = (item.text or "").strip()
+    """Compose a clean single-block prompt for TomeSolver (global notes + shared context + question)."""
+    parts: list[str] = []
+
+    # Collect global instruction blocks (e.g. exam-wide defaults/constants) in stream order.
+    global_blocks: list[ContextBlock] = []
+    seen_globals: set[str] = set()
+    if stream_order is not None:
+        for entry in stream_order:
+            if entry.kind == "context" and entry.id in contexts and entry.id not in seen_globals:
+                c = contexts[entry.id]
+                if c.is_global and c.id != item.context_id and c.content.strip():
+                    global_blocks.append(c)
+                    seen_globals.add(c.id)
+    for cid, c in contexts.items():
+        if c.is_global and cid != item.context_id and cid not in seen_globals and c.content.strip():
+            global_blocks.append(c)
+            seen_globals.add(cid)
+    if global_blocks:
+        g_text = "\n\n".join(c.content.strip() for c in global_blocks)
+        parts.append(f"【试卷通用约定】\n{g_text}")
+
     if item.context_id:
         ctx = contexts.get(item.context_id)
         if ctx is not None and ctx.content.strip():
-            return f"【共享材料】\n{ctx.content.strip()}\n\n{q_text}".strip()
-    return q_text
+            parts.append(f"【共享材料】\n{ctx.content.strip()}")
+
+    q_text = (item.text or "").strip()
+    if q_text:
+        parts.append(q_text)
+
+    eff_crops = item.effective_crops(contexts)
+    if eff_crops:
+        parts.append(f"（本题附带 {len(eff_crops)} 张原图局部截图，请结合附图内容作答。）")
+
+    return "\n\n".join(parts).strip()
 
 
 def _ordered_questions(

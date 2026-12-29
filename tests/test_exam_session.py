@@ -444,3 +444,141 @@ def test_forward_cascade_unbind_respects_boundaries_and_supports_undo(tmp_path: 
         assert snap2["items"]["Q7"]["context_id"] == "C1"
     finally:
         session.close()
+
+
+
+class _MultimodalFakeSolver:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, list[Path]]] = []
+
+    def solve(
+        self,
+        question_text: str,
+        *,
+        images: list[Path] | None = None,
+        stream: bool = True,
+        on_event=None,
+    ) -> SolveResult:
+        imgs = list(images or [])
+        self.calls.append((question_text, imgs))
+        pick = "A" if imgs else "B"
+        return SolveResult(
+            status="done",
+            answer=f"最终答案 {pick}",
+            pick=pick,
+            elapsed_sec=0.08,
+        )
+
+
+class _CropAwareFakeOcr(_FakeOcrBackend):
+    def recognize_crop(self, image_path: Path, *, hint: str = "") -> str:
+        return f"VLM_CROP_TEXT({image_path.name})"
+
+
+class _DualSolverServiceManager(_FakeServiceManager):
+    def __init__(self) -> None:
+        ServiceManager.__init__(
+            self,
+            {
+                "solver_vlm": ServiceSpec(name="solver_vlm", exclusive_gpu=True),
+                "solver_llm": ServiceSpec(name="solver_llm", exclusive_gpu=True),
+            },
+        )
+        self.actions = []
+        self._running = set()
+
+
+def test_global_context_cross_page_stitching_crops_and_vision_service_switch(tmp_path: Path) -> None:
+    store = ExamStore(tmp_path / "run_vision")
+    svc = _DualSolverServiceManager()
+    ocr = _CropAwareFakeOcr(
+        {
+            "p1": [
+                DraftBlock(kind="context", label="考生须知", text="默认 Warp=32", is_global=True),
+                DraftBlock(kind="question", label="1", text="1. 独立题？\nA. 1\nB. 2\nC. 3\nD. 4"),
+                DraftBlock(kind="context", label="【参考材料一】CFG", text="如下控制流图", has_figure=True),
+                DraftBlock(kind="question", label="2", text="2. 跨页题？\nA. 一\nB. 二"),
+            ],
+            "p2": [
+                DraftBlock(kind="question", label="", text="C. 三\nD. 四"),
+            ],
+        },
+        service_name="",
+    )
+    solver = _MultimodalFakeSolver()
+
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=store,
+        exam_cfg=ExamConfig(
+            solver_service="solver_llm",
+            solver_vlm_service="solver_vlm",
+            solver_vision_mode="auto",
+            auto_switch_after_ocr=True,
+        ),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda kind: _CropAwareFakeOcr({}, service_name="solver_vlm") if kind == "vlm" else ocr,
+        solver_factory=lambda: (solver, lambda: None),
+        service_manager=svc,
+    )
+    try:
+        raw = _png_bytes()
+        session.add_images([("p1.png", raw), ("p2.png", raw)])
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["phase"] == "solving")
+
+        snap = session.snapshot()
+        # Global C1 did NOT hijack Q1; Q2 auto-stitched page 2's C/D options!
+        assert snap["contexts"]["C1"]["is_global"] is True
+        assert snap["items"]["Q1"]["context_id"] is None
+        assert snap["items"]["Q2"]["context_id"] == "C2"
+        assert "D. 四" in snap["items"]["Q2"]["text"]
+        assert snap["items"]["Q2"]["source_image_ids"] == ["img_001", "img_002"]
+        assert snap["items"]["Q2"]["parse_warnings"] == []
+        # Initially 0 crops -> auto mode started pure-text solver_llm!
+        assert snap["active_solver_service"] == "solver_llm"
+
+        # Solve pure-text Q1 first -> uses solver_llm, gets global note, no images.
+        session.confirm_item("Q1")
+        _wait_until(lambda: session.snapshot()["items"]["Q1"]["status"] == "done")
+        assert "【试卷通用约定】" in solver.calls[0][0]
+        assert "默认 Warp=32" in solver.calls[0][0]
+        assert solver.calls[0][1] == []
+        assert session.snapshot()["items"]["Q1"]["result"]["pick"] == "B"
+
+        # Now user crops CFG diagram on img_001 and attaches to C2 -> Q2 becomes needs_vision=True!
+        crop = session.attach_crop(
+            "img_001",
+            [0.1, 0.2, 0.7, 0.5],
+            target_kind="context",
+            target_id="C2",
+            label="CFG图",
+        )
+        assert crop["id"] == "crop_001"
+        assert session.snapshot()["items"]["Q2"]["needs_vision"] is True
+
+        # Confirm Q2 -> auto mode seamlessly switches solver_llm -> solver_vlm and passes crop image!
+        session.confirm_item("Q2")
+        _wait_until(lambda: session.snapshot()["items"]["Q2"]["status"] == "done")
+        assert session.snapshot()["active_solver_service"] == "solver_vlm"
+        assert ("stop", "solver_llm") in svc.actions
+        assert ("start", "solver_vlm") in svc.actions
+        assert len(solver.calls[1][1]) == 1
+        assert solver.calls[1][1][0].name == "crop_001.jpg"
+        assert session.snapshot()["items"]["Q2"]["result"]["used_vision"] is True
+        assert session.snapshot()["items"]["Q2"]["result"]["pick"] == "A"
+
+        # On-demand VLM crop OCR on Q1 replaces text and marks Q1 stale because crop was attached!
+        res_ocr = session.ocr_crop_region(
+            "img_001",
+            [0.05, 0.05, 0.8, 0.4],
+            target_kind="question",
+            target_id="Q1",
+            mode="replace",
+            attach_crop=True,
+        )
+        assert res_ocr["attached"] is True
+        assert "VLM_CROP_TEXT" in session.snapshot()["items"]["Q1"]["text"]
+        assert session.snapshot()["items"]["Q1"]["stale"] is True
+    finally:
+        session.close()

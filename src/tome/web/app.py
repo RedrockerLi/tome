@@ -96,6 +96,107 @@ def create_exam_app(session: ExamSession, *, close_on_shutdown: bool = False) ->
             raise HTTPException(status_code=404, detail="图片文件不存在")
         return FileResponse(path)
 
+    @app.get("/api/crops/{crop_id}")
+    async def get_crop(crop_id: str) -> FileResponse:
+        try:
+            path = session.get_crop_path(crop_id)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="裁图文件不存在")
+        return FileResponse(path)
+
+    @app.post("/api/crops")
+    async def create_crop(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        bbox = payload.get("bbox")
+        if not isinstance(bbox, list) or len(bbox) < 4:
+            raise HTTPException(status_code=400, detail="bbox 必须为 4 元归一化数组 [x, y, w, h]")
+        try:
+            crop = session.attach_crop(
+                str(payload.get("source_image_id") or ""),
+                [float(v) for v in bbox[:4]],
+                target_kind=str(payload.get("target_kind") or ""),
+                target_id=str(payload.get("target_id") or ""),
+                label=str(payload.get("label") or ""),
+            )
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"crop": crop, "state": session.snapshot()}
+
+    @app.post("/api/crops/new-context")
+    async def create_context_from_crop(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        bbox = payload.get("bbox")
+        if not isinstance(bbox, list) or len(bbox) < 4:
+            raise HTTPException(status_code=400, detail="bbox 必须为 4 元归一化数组 [x, y, w, h]")
+        after = payload.get("after")
+        after_entry = (
+            (str(after["kind"]), str(after["id"]))
+            if isinstance(after, dict) and after.get("kind") and after.get("id")
+            else None
+        )
+        try:
+            res = session.create_context_from_crop(
+                str(payload.get("source_image_id") or ""),
+                [float(v) for v in bbox[:4]],
+                title=str(payload.get("title") or ""),
+                content=str(payload.get("content") or ""),
+                after_entry=after_entry,
+            )
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {**res, "state": session.snapshot()}
+
+    @app.post("/api/crops/ocr")
+    async def ocr_crop_region(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        bbox = payload.get("bbox")
+        if not isinstance(bbox, list) or len(bbox) < 4:
+            raise HTTPException(status_code=400, detail="bbox 必须为 4 元归一化数组 [x, y, w, h]")
+        after = payload.get("after")
+        after_entry = (
+            (str(after["kind"]), str(after["id"]))
+            if isinstance(after, dict) and after.get("kind") and after.get("id")
+            else None
+        )
+        try:
+            res = await asyncio.to_thread(
+                session.ocr_crop_region,
+                str(payload.get("source_image_id") or ""),
+                [float(v) for v in bbox[:4]],
+                target_kind=str(payload.get("target_kind") or ""),
+                target_id=str(payload.get("target_id") or ""),
+                mode=str(payload.get("mode") or "replace"),
+                attach_crop=bool(payload.get("attach_crop", True)),
+                label=str(payload.get("label") or ""),
+                after_entry=after_entry,
+            )
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {**res, "state": session.snapshot()}
+
+    @app.delete("/api/crops/{target_kind}/{target_id}/{crop_id}")
+    async def delete_crop(target_kind: str, target_id: str, crop_id: str) -> dict[str, Any]:
+        try:
+            session.delete_crop(target_kind, target_id, crop_id)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"ok": True, "state": session.snapshot()}
+
+    @app.get("/api/services/{service_name}/logs")
+    async def get_service_logs(service_name: str, lines: int = Query(default=80, ge=1, le=500)) -> dict[str, Any]:
+        try:
+            log_text = session.get_service_log_tail(service_name, lines=lines)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"name": service_name, "log": log_text}
+
+    @app.post("/api/solver/vision-mode")
+    async def set_solver_vision_mode(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            state = session.set_solver_vision_mode(str(payload.get("mode") or ""))
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"state": state}
+
     @app.post("/api/images")
     async def upload_images(files: list[UploadFile] = File(...)) -> dict[str, Any]:
         loaded: list[tuple[str, bytes]] = []
@@ -170,6 +271,7 @@ def create_exam_app(session: ExamSession, *, close_on_shutdown: bool = False) ->
         ctx = session.create_context(
             content=str(body.get("content") or ""),
             title=str(body.get("title") or ""),
+            is_global=bool(body.get("is_global", False)),
             after_entry=after_entry,
         )
         return {"context": ctx, "state": session.snapshot()}
@@ -181,6 +283,7 @@ def create_exam_app(session: ExamSession, *, close_on_shutdown: bool = False) ->
                 context_id,
                 content=str(payload["content"]) if "content" in payload else None,
                 title=str(payload["title"]) if "title" in payload else None,
+                is_global=bool(payload["is_global"]) if "is_global" in payload else None,
             )
         except Exception as exc:
             raise _handle_session_error(exc) from exc

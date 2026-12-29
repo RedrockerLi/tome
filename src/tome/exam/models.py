@@ -9,6 +9,44 @@ StreamEntryKind = Literal["context", "question"]
 
 
 @dataclass
+class ImageCrop:
+    """A cropped visual region from an uploaded exam photo attached to a ContextBlock or QuestionItem."""
+
+    id: str
+    source_image_id: str
+    stored_path: str
+    bbox: list[float]  # [x, y, w, h] normalized in [0.0, 1.0]
+    label: str = ""
+    width: int = 0
+    height: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "source_image_id": self.source_image_id,
+            "stored_path": self.stored_path,
+            "bbox": [round(float(v), 5) for v in self.bbox[:4]],
+            "label": self.label,
+            "width": self.width,
+            "height": self.height,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ImageCrop:
+        raw_bbox = data.get("bbox") or [0.0, 0.0, 1.0, 1.0]
+        bbox = [float(v) for v in raw_bbox[:4]] if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) >= 4 else [0.0, 0.0, 1.0, 1.0]
+        return cls(
+            id=str(data["id"]),
+            source_image_id=str(data.get("source_image_id") or ""),
+            stored_path=str(data.get("stored_path") or ""),
+            bbox=bbox,
+            label=str(data.get("label") or ""),
+            width=int(data.get("width", 0)),
+            height=int(data.get("height", 0)),
+        )
+
+
+@dataclass
 class ExamImage:
     id: str
     filename: str
@@ -57,6 +95,9 @@ class ContextBlock:
     source_image_ids: list[str] = field(default_factory=list)
     scope_range: list[int] | None = None
     scope_count: int | None = None
+    is_global: bool = False
+    has_figure: bool = False
+    crops: list[ImageCrop] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -67,6 +108,9 @@ class ContextBlock:
             "source_image_ids": list(self.source_image_ids),
             "scope_range": list(self.scope_range) if self.scope_range is not None else None,
             "scope_count": self.scope_count,
+            "is_global": self.is_global,
+            "has_figure": self.has_figure,
+            "crops": [c.to_dict() for c in self.crops],
         }
 
     @classmethod
@@ -89,6 +133,11 @@ class ContextBlock:
                     scope_count = val
             except (TypeError, ValueError):
                 pass
+        crops = [
+            ImageCrop.from_dict(c)
+            for c in (data.get("crops") or [])
+            if isinstance(c, dict) and c.get("id")
+        ]
         return cls(
             id=str(data["id"]),
             title=str(data.get("title") or data["id"]),
@@ -97,6 +146,9 @@ class ContextBlock:
             source_image_ids=[str(x) for x in (data.get("source_image_ids") or [])],
             scope_range=scope_range,
             scope_count=scope_count,
+            is_global=bool(data.get("is_global", False)),
+            has_figure=bool(data.get("has_figure", False)),
+            crops=crops,
         )
 
 
@@ -114,6 +166,7 @@ class QuestionResultRecord:
     usage: dict[str, int] = field(default_factory=dict)
     wrapup_reason: str = ""
     calculator_exposed: bool = False
+    used_vision: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -129,6 +182,7 @@ class QuestionResultRecord:
             "usage": dict(self.usage),
             "wrapup_reason": self.wrapup_reason,
             "calculator_exposed": self.calculator_exposed,
+            "used_vision": self.used_vision,
         }
 
     @classmethod
@@ -148,6 +202,7 @@ class QuestionResultRecord:
             usage={str(k): int(v) for k, v in (data.get("usage") or {}).items()},
             wrapup_reason=str(data.get("wrapup_reason") or ""),
             calculator_exposed=bool(data.get("calculator_exposed", False)),
+            used_vision=bool(data.get("used_vision", False)),
         )
 
 
@@ -160,12 +215,40 @@ class QuestionItem:
     binding_source: str = "auto"  # scope | vlm | auto | manual
     solved_context_id: str | None = None
     solved_context_version: int | None = None
+    solved_crop_ids: list[str] = field(default_factory=list)
     source_image_ids: list[str] = field(default_factory=list)
     status: str = "draft"  # draft | queued | solving | done | error
     priority: int = 0
     queue_seq: int = 0
     parse_warnings: list[str] = field(default_factory=list)
+    has_figure: bool = False
+    crops: list[ImageCrop] = field(default_factory=list)
     result: QuestionResultRecord | None = None
+
+    def effective_crops(self, contexts: dict[str, ContextBlock] | None = None) -> list[ImageCrop]:
+        """Return ordered unique crops attached via global contexts, bound context, and the item itself."""
+        out: list[ImageCrop] = []
+        seen: set[str] = set()
+        if contexts:
+            for ctx in contexts.values():
+                if ctx.is_global and ctx.id != self.context_id:
+                    for c in ctx.crops:
+                        if c.id not in seen:
+                            out.append(c)
+                            seen.add(c.id)
+            if self.context_id and self.context_id in contexts:
+                for c in contexts[self.context_id].crops:
+                    if c.id not in seen:
+                        out.append(c)
+                        seen.add(c.id)
+        for c in self.crops:
+            if c.id not in seen:
+                out.append(c)
+                seen.add(c.id)
+        return out
+
+    def needs_vision(self, contexts: dict[str, ContextBlock] | None = None) -> bool:
+        return bool(self.effective_crops(contexts))
 
     def is_stale(self, contexts: dict[str, ContextBlock]) -> bool:
         if self.status != "done":
@@ -176,10 +259,14 @@ class QuestionItem:
             ctx = contexts.get(self.context_id)
             if ctx is None or self.solved_context_version != ctx.version:
                 return True
+        current_crop_ids = [c.id for c in self.effective_crops(contexts)]
+        if current_crop_ids != list(self.solved_crop_ids):
+            return True
         return False
 
     def to_dict(self, contexts: dict[str, ContextBlock] | None = None) -> dict[str, Any]:
         stale = self.is_stale(contexts) if contexts is not None else False
+        eff_crops = self.effective_crops(contexts)
         return {
             "id": self.id,
             "label": self.label,
@@ -188,12 +275,17 @@ class QuestionItem:
             "binding_source": self.binding_source,
             "solved_context_id": self.solved_context_id,
             "solved_context_version": self.solved_context_version,
+            "solved_crop_ids": list(self.solved_crop_ids),
             "stale": stale,
             "source_image_ids": list(self.source_image_ids),
             "status": self.status,
             "priority": self.priority,
             "queue_seq": self.queue_seq,
             "parse_warnings": list(self.parse_warnings),
+            "has_figure": self.has_figure,
+            "crops": [c.to_dict() for c in self.crops],
+            "needs_vision": bool(eff_crops),
+            "effective_crop_count": len(eff_crops),
             "result": self.result.to_dict() if self.result is not None else None,
         }
 
@@ -202,6 +294,11 @@ class QuestionItem:
         raw_ctx = data.get("context_id")
         raw_solved_ctx = data.get("solved_context_id")
         raw_solved_ver = data.get("solved_context_version")
+        crops = [
+            ImageCrop.from_dict(c)
+            for c in (data.get("crops") or [])
+            if isinstance(c, dict) and c.get("id")
+        ]
         return cls(
             id=str(data["id"]),
             text=str(data.get("text") or ""),
@@ -210,11 +307,14 @@ class QuestionItem:
             binding_source=str(data.get("binding_source") or "auto"),
             solved_context_id=str(raw_solved_ctx) if raw_solved_ctx else None,
             solved_context_version=int(raw_solved_ver) if raw_solved_ver is not None else None,
+            solved_crop_ids=[str(x) for x in (data.get("solved_crop_ids") or [])],
             source_image_ids=[str(x) for x in (data.get("source_image_ids") or [])],
             status=str(data.get("status") or "draft"),
             priority=int(data.get("priority", 0)),
             queue_seq=int(data.get("queue_seq", 0)),
             parse_warnings=[str(w) for w in (data.get("parse_warnings") or []) if str(w).strip()],
+            has_figure=bool(data.get("has_figure", False)),
+            crops=crops,
             result=QuestionResultRecord.from_dict(data.get("result")),
         )
 

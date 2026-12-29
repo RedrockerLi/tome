@@ -42,13 +42,16 @@ tome init
 `tome init` 执行以下操作：
 - 创建 `kb/`、`runs/`、`models/embeddings/` 目录；
 - 若 `.env` 不存在，从 `.env.example` 复制生成 `.env`（已有 `.env` 保持不变）；
-- 当 `embedding.backend` 为 `llama_cpp` 时，检查 `llama-server` 是否可用，并按 `config.yaml` 中的 `mirrors`（默认 `hf-mirror.com`、`huggingface.co`）自动下载并校验 `Qwen3-Embedding-0.6B-Q8_0.gguf`（支持 HTTP 206 断点续传与 SHA256 校验；本地已有合法文件则直接跳过）。
+- 当 `embedding.backend` 为 `llama_cpp` 时，检查 `llama-server` 是否可用，并按 `config.yaml` 中的 `mirrors`（默认 `hf-mirror.com`、`huggingface.co`）自动下载并校验 `Qwen3-Embedding-0.6B-Q8_0.gguf`（支持 HTTP 206 断点续传与 SHA256 校验；本地已有合法文件则直接跳过）；
+- 检查并自动安装并预热本地离线 CPU OCR 依赖 `rapidocr`（ONNX Runtime + PP-OCRv4 本地权重；已安装则校验本地权重后跳过）。
 
 常用选项：
-- `--skip-model`：跳过模型下载；
-- `--mirror <URL>`：指定优先镜像源；
+- `--skip-model`：跳过 Embedding 模型下载；
+- `--skip-ocr`：跳过 CPU OCR 依赖安装；
+- `--mirror <URL>`：指定 Embedding 下载优先镜像源；
+- `--pip-index <URL>`：指定 CPU OCR 安装使用的 pip 镜像源；
 - `--no-sha256`：跳过 SHA256 校验（仍校验字节大小）；
-- `--force`：强制重新下载。
+- `--force`：强制重新下载/重新安装。
 
 ### 3. 配置 API Key 与 Embedding 后端
 
@@ -158,7 +161,7 @@ tome config use-llm openai-default
 
 ## 考场流水线工作台（`tome exam`）
 
-面向多页试卷拍照的场景，提供本机 Web 工作台（`http://127.0.0.1:8765`），将「批量传图排序 → 流式 OCR 与预拆分 → 连续题流人工核对（共享材料绑定/解绑）→ OCR 结束自动切换并预热纯文本推理后端 → 逐题干净推理」串成重叠流水线：
+面向多页试卷拍照的场景，提供本机 Web 工作台（`http://127.0.0.1:8765`），将「批量传图排序 → CPU 秒扫建流（或整页 VLM）→ 连续题流人工核对（共享材料绑定/前向连带解绑、原图交互框选附图、局部 VLM 精识）→ 自动按需调度多模态/纯文本推理后端 → 逐题干净推理」串成重叠流水线：
 
 ```bash
 # 启动考场工作台（默认使用 config.yaml 中的 ocr.default_backend 与 exam 配置）
@@ -170,10 +173,10 @@ tome exam --kb gpu_exam --resume runs/exam_gpu_exam_20261229_150000
 ```
 
 核心特性：
-- **双 OCR 后端可拔插**：支持本地视觉模型（OpenAI 兼容接口 + 结构化 JSON 输出，失败自动回退规则拆分）与轻量离线 CPU `rapidocr-onnxruntime`。
-- **服务托管与网关解耦**：模型推理请求始终走 `llm_profiles.<name>.base_url`（如本地网关 `http://localhost:8800/v1`）；`services` 配置段独立管理底层进程启停、健康检查（如 `http://127.0.0.1:3033/health`）与独占 GPU 切换。全部图片 OCR 完成后自动停止带视觉模块的 OCR 服务并预热纯文本推理后端。
-- **连续题流与共享材料单源同步**：核对区不按页割裂，支持跨页向上合并、拆分、转换材料/题目类型、绑定或解绑共享材料；修改共享材料后未开算题目自动同步，已算完题目标黄提示并可一键重算本组过期题。
-- **逐题干净上下文与落盘导出**：每题独立拼装「共享材料 + 题干选项」调用 `TomeSolver.solve()`，全程落盘至 `runs/exam_<kb>_<timestamp>/`，支持 `--resume` 恢复及导出答案表（`.txt`/`.md`）与标准 `benchmark.jsonl`。
+- **CPU 极速建流 + 局部 VLM 精识**：默认使用离线 CPU `rapidocr`（约 2 秒/页，不占 GPU，自动剥离页眉页脚、识别共享材料标题与全局考生须知并自动无缝拼接跨页连续选项）；也支持切换整页 VLM OCR。遇到图示、复杂矩阵或被识别歪的代码段时，可在右侧原图对照区直接拖拽画框，一键**附加为卡片附图**或调用本地 VLM **局部精识**填入。
+- **按需视觉求解与服务托管**：模型推理请求统一走 `llm_profiles.<name>.base_url`（如本地网关 `http://localhost:8800/v1`）；`services` 独立管理 `solver_vlm`（含 `--mmproj`）与 `solver_llm`（纯文本）进程启停、健康检查与独占 GPU 切换，点击顶栏服务徽标可实时查看后台日志。`solver_vision_mode: auto` 在纯文本试卷上自动使用纯文本后端，存在附图或局部 VLM 精识时自动无缝切换至多模态后端并优先批量求解含图题。
+- **连续题流、全局约定与共享材料单源同步**：支持「全卷通用」全局约定卡片（如考生须知/硬件默认参数）自动注入每道题且不占用局部材料绑定；支持跨页向上合并、光标拆分、材料/题目互转、前向连带解绑与一键撤销；修改共享材料文字或增删附图后未开算题目自动同步，已算完题目标黄提示并可一键重算本组过期题。
+- **逐题干净上下文与落盘导出**：每题独立拼装「全局约定 + 共享材料 + 题干选项 + 附图」调用 `TomeSolver.solve()`，全程落盘至 `runs/exam_<kb>_<timestamp>/`（含 `images/`、`crops/`、`ocr/`、`logs/`），支持 `--resume` 恢复及导出答案表（`.txt`/`.md`）与标准 `benchmark.jsonl`。
 
 ## Benchmark 规范与批量评测
 

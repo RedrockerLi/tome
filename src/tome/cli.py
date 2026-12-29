@@ -26,6 +26,7 @@ from tome.config import (
 from tome.embeddings import create_embedding_backend, download_embedding_model
 from tome.kb import HybridRetriever, KnowledgeStore, build_kb
 from tome.llm import OpenAICompatClient
+from tome.ocr import ensure_cpu_ocr_installed
 
 
 def _split_csv(raw: str | None) -> list[str] | None:
@@ -70,6 +71,14 @@ def _cmd_init(args: argparse.Namespace) -> int:
             print(f"[init] Embedding model ready: {dest}")
         else:
             print("[init] Skipped embedding model download (--skip-model).")
+    if not args.skip_ocr:
+        ensure_cpu_ocr_installed(
+            gcfg,
+            force=bool(args.force),
+            pip_index=args.pip_index,
+        )
+    else:
+        print("[init] Skipped CPU OCR installation (--skip-ocr).")
     print("[init] Workspace initialization complete.")
     return 0
 
@@ -389,11 +398,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_sys_init = sub.add_parser("init", help="Initialize workspace directories, .env, and download local embedding model.")
+    p_sys_init = sub.add_parser("init", help="Initialize workspace directories, .env, local embedding model, and CPU OCR.")
     p_sys_init.add_argument("--skip-model", action="store_true", help="Skip downloading the local GGUF embedding model.")
+    p_sys_init.add_argument("--skip-ocr", action="store_true", help="Skip installing the local CPU OCR package.")
     p_sys_init.add_argument("--mirror", default=None, help="Override primary download mirror URL.")
+    p_sys_init.add_argument("--pip-index", default=None, help="Override pip index URL when installing CPU OCR.")
     p_sys_init.add_argument("--no-sha256", action="store_true", help="Skip SHA256 checksum verification.")
-    p_sys_init.add_argument("--force", action="store_true", help="Force re-download even if a valid file exists.")
+    p_sys_init.add_argument("--force", action="store_true", help="Force re-download/re-install even if already present.")
     p_sys_init.set_defaults(func=_cmd_init)
 
     p_init = sub.add_parser("kb-init", help="Initialize a new exam knowledge base directory.")

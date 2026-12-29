@@ -158,3 +158,73 @@ def test_cli_parses_exam_command() -> None:
     assert args.ocr == "cpu"
     assert args.port == 9000
     assert args.no_browser is True
+
+
+
+def test_web_api_crops_vision_mode_global_context_and_logs(tmp_path: Path) -> None:
+    kb_dir = tmp_path / "kb" / "demo"
+    kb_dir.mkdir(parents=True)
+    store = ExamStore(tmp_path / "run_web_crops")
+    (store.logs_dir / "service_solver_llm.log").write_text("line1\nline2\nready\n", encoding="utf-8")
+
+    class _CropOcr(_StubOcr):
+        def recognize_crop(self, _path: Path, *, hint: str = "") -> str:
+            return "TRANSCRIBED_MATRIX"
+
+    session = ExamSession(
+        kb_profile=KBProfile(name="demo", domain="Demo", kb_dir=kb_dir, profile_path=kb_dir / "profile.yaml"),
+        store=store,
+        exam_cfg=ExamConfig(solver_service="solver_llm", auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: _CropOcr(),
+        solver_factory=lambda: (_StubSolver(), lambda: None),
+        service_manager=_StubServices(),
+    )
+    app = create_exam_app(session, close_on_shutdown=True)
+    with TestClient(app) as client:
+        png = _png_bytes()
+        up = client.post("/api/images", files=[("files", ("p1.png", png, "image/png"))]).json()
+        img_id = up["state"]["images"][0]["id"]
+
+        # Create global context + toggle global flag
+        c = client.post("/api/contexts", json={"title": "考生须知", "content": "Warp=32", "is_global": True}).json()["context"]
+        assert c["is_global"] is True
+        c_upd = client.patch(f"/api/contexts/{c['id']}", json={"is_global": False}).json()["context"]
+        assert c_upd["is_global"] is False
+
+        # Attach crop & fetch cropped JPEG
+        r_crop = client.post(
+            "/api/crops",
+            json={"source_image_id": img_id, "bbox": [0.1, 0.1, 0.5, 0.5], "target_kind": "context", "target_id": c["id"]},
+        )
+        assert r_crop.status_code == 200
+        crop_id = r_crop.json()["crop"]["id"]
+        assert client.get(f"/api/crops/{crop_id}").status_code == 200
+
+        # On-demand VLM crop OCR onto a question
+        q = client.post("/api/items", json={"text": "1. old"}).json()["item"]
+        r_ocr = client.post(
+            "/api/crops/ocr",
+            json={
+                "source_image_id": img_id,
+                "bbox": [0.1, 0.1, 0.6, 0.6],
+                "target_kind": "question",
+                "target_id": q["id"],
+                "mode": "replace",
+                "attach_crop": True,
+            },
+        )
+        assert r_ocr.status_code == 200
+        assert r_ocr.json()["state"]["items"][q["id"]]["text"] == "TRANSCRIBED_MATRIX"
+
+        # Delete crop
+        assert client.delete(f"/api/crops/context/{c['id']}/{crop_id}").status_code == 200
+
+        # Vision mode switch & service log tail
+        r_vm = client.post("/api/solver/vision-mode", json={"mode": "always"})
+        assert r_vm.status_code == 200
+        assert r_vm.json()["state"]["solver_vision_mode"] == "always"
+
+        r_log = client.get("/api/services/solver_llm/logs?lines=10")
+        assert r_log.status_code == 200
+        assert "ready" in r_log.json()["log"]

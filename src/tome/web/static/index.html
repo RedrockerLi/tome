@@ -16,14 +16,22 @@
     </div>
     <div class="topbar-right">
       <div id="service-pills" class="service-pills"></div>
-      <label class="inline-control" title="选择 OCR 引擎">
+      <label class="inline-control" title="选择批量 OCR 引擎（CPU 约 2 秒/页；局部图/公式可随时框选用 VLM 精识）">
         <span>OCR:</span>
         <select id="ocr-backend-select">
-          <option value="vlm">本地 VLM</option>
-          <option value="cpu">CPU RapidOCR</option>
+          <option value="cpu">CPU 极速扫</option>
+          <option value="vlm">整页 VLM</option>
         </select>
       </label>
-      <button id="btn-switch-solver" class="btn btn-primary btn-sm" title="切换并预热纯文本推理后端">启动推理</button>
+      <label class="inline-control" title="答题后端的视觉能力调度策略">
+        <span>看图求解:</span>
+        <select id="vision-mode-select">
+          <option value="auto">自动按需</option>
+          <option value="always">全程多模态</option>
+          <option value="off">仅纯文本</option>
+        </select>
+      </label>
+      <button id="btn-switch-solver" class="btn btn-primary btn-sm" title="切换并预热推理后端与知识库">启动推理</button>
       <button id="btn-switch-ocr" class="btn btn-secondary btn-sm hidden" title="暂停推理并切回 OCR 补扫">切回 OCR 补扫</button>
       <div class="export-group">
         <a class="btn btn-ghost btn-sm" href="/api/export/answers?format=txt" target="_blank">答案 .txt</a>
@@ -79,14 +87,14 @@
         </div>
       </div>
       <div id="stream-list" class="stream-list">
-        <div class="empty-state">上传试卷照片并点击「开始批量 OCR」后，识别出的共享材料与题目会按连续流逐页出现；你也可以手动添加材料或题目。</div>
+        <div class="empty-state">上传试卷照片并点击「开始批量 OCR」后，识别出的共享材料与题目会按连续流逐页出现；含图或复杂公式处可在右侧直接框选原图附加或 VLM 精识。</div>
       </div>
     </section>
 
     <aside class="inspector-pane">
       <div class="inspector-tabs">
         <button id="tab-answer" class="inspector-tab active">答案与实时推理</button>
-        <button id="tab-image" class="inspector-tab">原图对照</button>
+        <button id="tab-image" class="inspector-tab">原图对照与框选</button>
         <label class="follow-toggle">
           <input id="chk-auto-follow" type="checkbox" checked />
           <span>跟随当前求解</span>
@@ -105,18 +113,67 @@
             <button id="btn-img-next" class="btn btn-secondary btn-xs">下一页</button>
           </div>
           <div class="image-zoom">
+            <button id="btn-crop-mode" class="btn btn-secondary btn-xs" title="在原图上拖拽框选图示、矩阵或代码段">✂ 框选区域</button>
             <button class="btn btn-ghost btn-xs zoom-btn active" data-zoom="fit">适应</button>
             <button class="btn btn-ghost btn-xs zoom-btn" data-zoom="100">100%</button>
             <button class="btn btn-ghost btn-xs zoom-btn" data-zoom="150">150%</button>
             <button class="btn btn-ghost btn-xs zoom-btn" data-zoom="200">200%</button>
           </div>
         </div>
+
+        <div id="crop-dock" class="crop-dock hidden">
+          <div class="crop-dock-row">
+            <label class="inline-control">
+              <span>目标卡片:</span>
+              <select id="crop-target-select"></select>
+            </label>
+            <label class="inline-control" title="VLM 精识文字的同时保留裁剪原图给模型看">
+              <input id="chk-crop-attach-also" type="checkbox" checked />
+              <span>精识时保留附图</span>
+            </label>
+            <span id="crop-coords-label" class="muted">在下方图片上按住鼠标左键拖拽画框</span>
+          </div>
+          <div class="crop-dock-actions">
+            <button id="btn-crop-attach" class="btn btn-primary btn-xs" disabled>📎 附加为附图</button>
+            <button id="btn-crop-vlm-replace" class="btn btn-secondary btn-xs" disabled>🔍 VLM 精识替换</button>
+            <button id="btn-crop-vlm-append" class="btn btn-secondary btn-xs" disabled>🔍 VLM 精识追加</button>
+            <button id="btn-crop-new-ctx" class="btn btn-secondary btn-xs" disabled>+ 框选新建图示材料</button>
+            <button id="btn-crop-clear" class="btn btn-ghost btn-xs" disabled>清除选区</button>
+          </div>
+          <div id="crop-busy-bar" class="crop-busy-bar hidden">⏳ 正在调用本地 VLM 精识框选区域，请稍候（约 15–20 秒）…</div>
+        </div>
+
         <div id="image-viewer-body" class="image-viewer-body">
-          <div class="empty-state">点击任意卡片上的「原图」角标或缩略图即可在此放大对照。</div>
+          <div class="empty-state">点击任意卡片上的「原图」/「✂ 框选附图」或缩略图即可在此对照与框选。</div>
         </div>
       </div>
     </aside>
   </main>
+
+  <div id="log-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <strong id="log-modal-title">服务日志</strong>
+        <div class="modal-actions">
+          <button id="btn-log-refresh" class="btn btn-secondary btn-xs">刷新</button>
+          <button id="btn-log-close" class="btn btn-ghost btn-xs">关闭</button>
+        </div>
+      </div>
+      <pre id="log-modal-body" class="log-pre"></pre>
+    </div>
+  </div>
+
+  <div id="crop-preview-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-dialog-img">
+      <div class="modal-header">
+        <strong id="crop-preview-title">附图预览</strong>
+        <button id="btn-crop-preview-close" class="btn btn-ghost btn-xs">关闭</button>
+      </div>
+      <div class="crop-preview-wrap">
+        <img id="crop-preview-img" src="" alt="附图预览" />
+      </div>
+    </div>
+  </div>
 
   <div id="toast" class="toast hidden"></div>
   <script src="/static/app.js"></script>

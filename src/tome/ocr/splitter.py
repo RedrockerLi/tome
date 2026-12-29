@@ -11,21 +11,66 @@ from tome.question import parse_question
 from .base import DraftBlock, PageDraft
 
 _OPT_LINE_RE = re.compile(
-    r"^[ \t]*(?:\(([A-Ha-h])\)|\[([A-Ha-h])\]|([A-Ha-h])[.、:：．)\]])[ \t]+"
+    r"^[ \t]*(?:\(([A-Ha-h])\)|\[([A-Ha-h])\]|([A-Ha-h])[.、:：．)\]])[ \t]*(?=\S)"
 )
 _INLINE_OPT_RE = re.compile(
-    r"(?:^|(?<=[\s?:;。！？]))(?:\(([A-Ha-h])\)|\[([A-Ha-h])\]|([A-Ha-h])[.、:：．)\]])[ \t]+"
+    r"(?:^|(?<=[\s?:;。！？]))(?:\(([A-Ha-h])\)|\[([A-Ha-h])\]|([A-Ha-h])[.、:：．)\]])[ \t]*(?=\S)"
 )
 _QUESTION_LABEL_RE = re.compile(
     r"^\s*(?:第\s*(\d+(?:\.\d+)?)\s*题|([A-Za-z]?\d+(?:\.\d+)?)\s*[.、．:：)）]|[（(\[【]\s*(\d+(?:\.\d+)?)\s*[）)\]】])"
 )
 _CODE_FENCE_RE = re.compile(r"^\s*```")
 _CODE_LINE_HINT_RE = re.compile(
-    r"^\s*(?:#include\b|import\s+\w|from\s+\w+\s+import\b|def\s+\w+|class\s+\w+|"
-    r"struct\s+\w+|void\s+\w+|int\s+\w+|float\s+\w+|double\s+\w+|@\w+|"
+    r"^\s*(?:#include\b|#define\b|#pragma\b|import\s+\w|from\s+\w+\s+import\b|def\s+\w+|class\s+\w+|"
+    r"struct\s+\w+|void\s+\w+|int\s+\w+|float\s+\w+|double\s+\w+|__global__\b|__device__\b|@\w+|"
     r"for\s*\(|while\s*\(|if\s*\(|else\b|return\b|[{}];?\s*$)"
 )
-_QUESTION_CUE_RE = re.compile(r"[？?]|下列|以下|哪一?项|哪[些个种]|是多少|应为|正确的是|错误的是|which\b|what\b|how\s+many\b", re.IGNORECASE)
+_QUESTION_CUE_RE = re.compile(
+    r"[？?]|下列|以下|哪一?项|哪[些个种]|是多少|应为|正确的是|错误的是|准确的是|分别为|依次为|"
+    r"[（(]\s*[)）]\s*[。.]?\s*$|which\b|what\b|how\s+many\b",
+    re.IGNORECASE,
+)
+
+# Running headers / footers commonly printed on exam pages.
+_PAGE_FOOTER_RE = re.compile(
+    r"^\s*(?:"
+    r"第\s*\d+\s*页(?:\s*/\s*共\s*\d+\s*页)?|"
+    r"Page\s+\d+(?:\s*(?:of|/)\s*\d+)?|"
+    r"[-—–]\s*\d+\s*[-—–]|"
+    r"\d+\s*/\s*\d+"
+    r")\s*$",
+    re.IGNORECASE,
+)
+_RUNNING_HEADER_RE = re.compile(
+    r"^\s*(?:"
+    r"《[^》]{2,60}》[^\n]*(?:试卷|试题|考试|测验|选择题|满分|共\s*\d+\s*题)[^\n]*|"
+    r"[^\n]{0,40}(?:模拟试卷|考试试卷|期末试卷|期中试卷|测试卷)[^\n]*(?:共\s*\d+\s*题|满分\s*\d+|选择题)[^\n]*"
+    r")\s*$"
+)
+
+# Boxed or titled shared material headers (domain-agnostic).
+_MATERIAL_HEADING_RE = re.compile(
+    r"^\s*(?:"
+    r"【[^】]{1,40}(?:材料|代码|资料|背景|图示|图表|案例|阅读|文本|附录|程序|函数|片段|场景)[^】]*】|"
+    r"\[(?:参考材料|参考代码|背景材料|阅读材料|公共材料|材料|代码|Material|Passage|Code|Listing|Figure|Context)\b[^\]]*\]|"
+    r"(?:参考材料|参考代码|背景材料|阅读材料|公共材料|案例材料)\s*[一二三四五六七八九十0-9A-Za-z]*\s*(?:[:：]|\s|$)|"
+    r"(?:Material|Passage|Code\s+Listing|Shared\s+Context)\s+[A-Z0-9IVX]+(?:[:：\s]|$)"
+    r")",
+    re.IGNORECASE,
+)
+
+# Global exam cover / instructions headings (apply across the whole paper without hijacking local material binding).
+_GLOBAL_INSTR_RE = re.compile(
+    r"^\s*(?:考生须知|答题须知|考试须知|注意事项|作答说明|Exam\s+Instructions?|General\s+Instructions?)\s*[:：]?",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# Cue that a block references an embedded figure/diagram that text-only OCR cannot fully capture.
+_FIGURE_CUE_RE = re.compile(
+    r"如下[^\n。]{0,12}图|如图(?:所示)?|下图|上图|见图|图示|控制流图|流程图|电路图|示意图|时序图|波形图|结构图|架构图|"
+    r"图中所有|图\s*\d+|\b(?:figure|fig\.|diagram|chart|graph|circuit)\b",
+    re.IGNORECASE,
+)
 
 _RANGE_PATTERNS = (
     re.compile(r"(?:第\s*)?(\d{1,3})\s*[-~～–—至到]\s*(\d{1,3})\s*题"),
@@ -92,6 +137,67 @@ def has_section_break(text: str) -> bool:
     return bool(_SECTION_BREAK_RE.search(text or ""))
 
 
+def looks_like_global_instructions(text: str) -> bool:
+    """Return True when a context block looks like cover/exam-wide instructions (e.g. 考生须知)."""
+    head = "\n".join((text or "").splitlines()[:6])
+    return bool(_GLOBAL_INSTR_RE.search(head))
+
+
+def has_figure_cue(text: str) -> bool:
+    """Return True when text explicitly references a diagram/figure that may need image cropping."""
+    return bool(_FIGURE_CUE_RE.search(text or ""))
+
+
+def extract_material_title(text: str) -> str:
+    """Extract a concise display title from the first line of a context material block."""
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if _MATERIAL_HEADING_RE.match(s):
+            return s[:64]
+        if _GLOBAL_INSTR_RE.match(s):
+            return s.rstrip(":：")[:40] or "考生须知"
+        break
+    return ""
+
+
+def strip_page_chrome(lines: list[str]) -> list[str]:
+    """Remove standard page-number footers and single-line running exam headers at page edges."""
+    if not lines:
+        return []
+    out = list(lines)
+    # Strip trailing blank lines and page footers (e.g. "第 2 页 / 共 16 页").
+    while out:
+        last = out[-1].strip()
+        if not last or _PAGE_FOOTER_RE.match(last):
+            out.pop()
+        else:
+            break
+
+    # Strip leading blank lines and page footers or single-line running headers.
+    while out:
+        first = out[0].strip()
+        if not first or _PAGE_FOOTER_RE.match(first):
+            out.pop(0)
+            continue
+        if _RUNNING_HEADER_RE.match(first):
+            # Only strip running header if there is actual content following it.
+            if len(out) > 1:
+                out.pop(0)
+                continue
+        break
+
+    # Also drop standalone page-footer lines embedded near the bottom (within last 3 lines).
+    cleaned: list[str] = []
+    n = len(out)
+    for idx, ln in enumerate(out):
+        if idx >= max(0, n - 3) and _PAGE_FOOTER_RE.match(ln.strip()):
+            continue
+        cleaned.append(ln)
+    return cleaned
+
+
 def apply_ocr_replacements(
     text: str,
     replacements: Sequence[tuple[str, str]] | None = None,
@@ -135,7 +241,6 @@ def _line_option_letters(line: str) -> list[str]:
     m = _OPT_LINE_RE.match(line)
     if m:
         first = (m.group(1) or m.group(2) or m.group(3)).upper()
-        # Check if multiple options sit inline on the same row (e.g. "A. 1   B. 2   C. 3   D. 4")
         inline = [
             (im.group(1) or im.group(2) or im.group(3)).upper()
             for im in _INLINE_OPT_RE.finditer(line)
@@ -176,23 +281,23 @@ def _find_option_groups(lines: list[str]) -> list[_OptionGroup]:
             if cur_start is not None:
                 stripped = line.strip()
                 if not stripped:
-                    # Blank line terminates option block once we already have >= 2 options.
                     if len(cur_letters) >= 2:
                         _flush(idx)
+                elif _MATERIAL_HEADING_RE.match(stripped) and len(cur_letters) >= 2:
+                    _flush(idx)
+                elif _GLOBAL_INSTR_RE.match(stripped) and len(cur_letters) >= 2:
+                    _flush(idx)
                 elif _QUESTION_LABEL_RE.match(stripped) and len(cur_letters) >= 2:
                     _flush(idx)
                 elif _CODE_LINE_HINT_RE.match(line) and len(cur_letters) >= 2:
                     _flush(idx)
                 else:
-                    # Multi-line continuation of previous option text.
                     cur_last_opt_line = idx
             continue
 
-        # We found option letter(s) on this line.
         if letters[0] == "A":
             if cur_start is not None:
                 _flush(idx)
-            # Validate consecutive sequence within the single line (e.g. A B C D)
             expected = "ABCDEFGH"[: len(letters)]
             if "".join(letters) == expected:
                 cur_start = idx
@@ -219,6 +324,8 @@ def _looks_like_context_material(text: str) -> bool:
     lines = [ln for ln in text.splitlines() if ln.strip()]
     if not lines:
         return False
+    if _MATERIAL_HEADING_RE.match(lines[0]) or _GLOBAL_INSTR_RE.search("\n".join(lines[:3])):
+        return True
     if "```" in text:
         return True
     code_hits = sum(1 for ln in lines if _CODE_LINE_HINT_RE.match(ln))
@@ -227,6 +334,64 @@ def _looks_like_context_material(text: str) -> bool:
     if len(lines) >= 4 or len(text.strip()) >= 180:
         return True
     return False
+
+
+def _looks_like_partial_question(text: str) -> bool:
+    """Detect a cross-page trailing question fragment (e.g. stem + only option A)."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return False
+    if _MATERIAL_HEADING_RE.match(lines[0]) or _GLOBAL_INSTR_RE.match(lines[0]):
+        return False
+    if _QUESTION_LABEL_RE.match(lines[0]):
+        if _QUESTION_CUE_RE.search(text):
+            return True
+        if any(_line_option_letters(ln) == ["A"] for ln in lines[1:]):
+            return True
+    return False
+
+
+def _extract_leading_continuation_options(pre_lines: list[str]) -> tuple[str, list[str]]:
+    """If `pre_lines` starts with cross-page continuation options (B./C./D. without A.), split them off."""
+    first_idx = next((i for i, ln in enumerate(pre_lines) if ln.strip()), None)
+    if first_idx is None:
+        return "", pre_lines
+
+    first_letters = _line_option_letters(pre_lines[first_idx])
+    if not first_letters or first_letters[0] == "A":
+        return "", pre_lines
+
+    expected_idx = "ABCDEFGH".find(first_letters[0])
+    if expected_idx < 1:
+        return "", pre_lines
+
+    cur_letters = list(first_letters)
+    end_idx = first_idx + 1
+    for idx in range(first_idx + 1, len(pre_lines)):
+        line = pre_lines[idx]
+        stripped = line.strip()
+        if not stripped:
+            end_idx = idx
+            break
+        if _MATERIAL_HEADING_RE.match(stripped) or _QUESTION_LABEL_RE.match(stripped) or _GLOBAL_INSTR_RE.match(stripped):
+            end_idx = idx
+            break
+        letters = _line_option_letters(line)
+        if letters:
+            next_pos = expected_idx + len(cur_letters)
+            want = "ABCDEFGH"[next_pos : next_pos + len(letters)]
+            if want and "".join(letters) == want:
+                cur_letters.extend(letters)
+                end_idx = idx + 1
+                continue
+            end_idx = idx
+            break
+        # Multi-line continuation of current option text
+        end_idx = idx + 1
+
+    frag = "\n".join(pre_lines[first_idx:end_idx]).strip()
+    rest = pre_lines[end_idx:]
+    return frag, rest
 
 
 def _split_leading_context_and_stem(
@@ -238,6 +403,27 @@ def _split_leading_context_and_stem(
     raw = "\n".join(pre_lines).strip()
     if not raw:
         return "", ""
+
+    # Case 0: Explicit shared material heading present inside pre_lines.
+    mat_idx = next(
+        (i for i, ln in enumerate(pre_lines) if _MATERIAL_HEADING_RE.match(ln.strip())),
+        None,
+    )
+    if mat_idx is not None:
+        # Find the last numbered question stem after the material heading.
+        for idx in range(len(pre_lines) - 1, mat_idx, -1):
+            if _QUESTION_LABEL_RE.match(pre_lines[idx]):
+                before = "\n".join(pre_lines[:idx]).strip()
+                after = "\n".join(pre_lines[idx:]).strip()
+                if before and after:
+                    return before, after
+        # Or blank-line split after material heading where tail looks like a question stem.
+        for idx in range(len(pre_lines) - 1, mat_idx, -1):
+            if not pre_lines[idx].strip():
+                before = "\n".join(pre_lines[:idx]).strip()
+                after = "\n".join(pre_lines[idx + 1 :]).strip()
+                if before and after and _QUESTION_CUE_RE.search(after):
+                    return before, after
 
     # Case 1: Fenced code block followed by a clear question stem after the closing fence.
     fence_indices = [i for i, ln in enumerate(pre_lines) if _CODE_FENCE_RE.match(ln)]
@@ -278,6 +464,27 @@ def _split_leading_context_and_stem(
     return "", raw
 
 
+def _make_context_block(text: str) -> DraftBlock:
+    s_range, s_cnt = extract_context_scope(text)
+    is_glob = looks_like_global_instructions(text)
+    title = extract_material_title(text)
+    fig = (not is_glob) and has_figure_cue(text)
+    warnings: list[str] = []
+    if fig:
+        warnings.append("本材料提及图示/图表，建议在右侧「原图对照」框选图形并附加为附图")
+    return DraftBlock(
+        kind="context",
+        text=text,
+        label=title,
+        warnings=warnings,
+        scope_range=s_range,
+        scope_count=s_cnt,
+        breaks_context=has_section_break(text),
+        is_global=is_glob,
+        has_figure=fig,
+    )
+
+
 def split_page_text(
     raw_text: str,
     *,
@@ -303,23 +510,87 @@ def split_page_text(
             warnings=page_warnings,
         )
 
-    lines = cleaned.splitlines()
+    lines = strip_page_chrome(cleaned.splitlines())
+    cleaned = "\n".join(lines).strip()
+    if not cleaned:
+        page_warnings.append("本页仅含页眉页脚，未识别到正文。")
+        return PageDraft(
+            image_id=image_id,
+            raw_text="",
+            blocks=[],
+            backend=backend,
+            parser=parser,
+            warnings=page_warnings,
+        )
+
     groups = _find_option_groups(lines)
     blocks: list[DraftBlock] = []
 
     if not groups:
-        # Whole page has no complete A..H option sequence: either shared material/code or a cross-page fragment.
-        if _looks_like_context_material(cleaned):
-            s_range, s_cnt = extract_context_scope(cleaned)
+        # Check for leading cross-page continuation options (e.g., B/C/D at page top) before material.
+        cont_frag, rest_lines = _extract_leading_continuation_options(lines)
+        if cont_frag:
             blocks.append(
                 DraftBlock(
-                    kind="context",
-                    text=cleaned,
-                    scope_range=s_range,
-                    scope_count=s_cnt,
-                    breaks_context=has_section_break(cleaned),
+                    kind="question",
+                    text=cont_frag,
+                    label="",
+                    warnings=["页首续接选项，建议点击「↑ 向上合并」并入上一页末题"],
+                    uses_context="auto",
                 )
             )
+            rest_text = "\n".join(rest_lines).strip()
+            if rest_text:
+                if _looks_like_partial_question(rest_text):
+                    blocks.append(
+                        DraftBlock(
+                            kind="question",
+                            text=rest_text,
+                            label=extract_question_label(rest_text),
+                            warnings=["页尾题目不完整（可能跨页截断），请与下一页页首合并"],
+                            uses_context="none" if has_section_break(rest_text) else "auto",
+                            breaks_context=has_section_break(rest_text),
+                            has_figure=has_figure_cue(rest_text),
+                        )
+                    )
+                elif _looks_like_context_material(rest_text):
+                    blocks.append(_make_context_block(rest_text))
+                else:
+                    blocks.append(
+                        DraftBlock(
+                            kind="question",
+                            text=rest_text,
+                            label=extract_question_label(rest_text),
+                            warnings=["未检测到完整选项，可能为跨页片段（可向上合并或转为共享材料）"],
+                            uses_context="none" if has_section_break(rest_text) else "auto",
+                            breaks_context=has_section_break(rest_text),
+                            has_figure=has_figure_cue(rest_text),
+                        )
+                    )
+            return PageDraft(
+                image_id=image_id,
+                raw_text=cleaned,
+                blocks=blocks,
+                backend=backend,
+                parser=parser,
+                warnings=page_warnings,
+            )
+
+        if _looks_like_partial_question(cleaned):
+            breaks = has_section_break(cleaned)
+            blocks.append(
+                DraftBlock(
+                    kind="question",
+                    text=cleaned,
+                    label=extract_question_label(cleaned),
+                    warnings=["题目选项不完整（可能跨页截断），请与下一页页首合并"],
+                    uses_context="none" if breaks else "auto",
+                    breaks_context=breaks,
+                    has_figure=has_figure_cue(cleaned),
+                )
+            )
+        elif _looks_like_context_material(cleaned):
+            blocks.append(_make_context_block(cleaned))
         else:
             breaks = has_section_break(cleaned)
             blocks.append(
@@ -330,6 +601,7 @@ def split_page_text(
                     warnings=["未检测到完整选项，可能为跨页片段（可向上合并或转为共享材料）"],
                     uses_context="none" if breaks else "auto",
                     breaks_context=breaks,
+                    has_figure=has_figure_cue(cleaned),
                 )
             )
         return PageDraft(
@@ -347,21 +619,26 @@ def split_page_text(
         opt_lines = lines[grp.start_line : grp.end_line]
         has_more = g_idx + 1 < len(groups)
 
+        # On the very first block of the page, peel off cross-page continuation options (B/C/D).
+        if g_idx == 0:
+            cont_frag, pre_lines = _extract_leading_continuation_options(pre_lines)
+            if cont_frag:
+                blocks.append(
+                    DraftBlock(
+                        kind="question",
+                        text=cont_frag,
+                        label="",
+                        warnings=["页首续接选项，建议点击「↑ 向上合并」并入上一页末题"],
+                        uses_context="auto",
+                    )
+                )
+
         ctx_text, stem_text = _split_leading_context_and_stem(
             pre_lines,
             has_following_questions=has_more,
         )
         if ctx_text:
-            s_range, s_cnt = extract_context_scope(ctx_text)
-            blocks.append(
-                DraftBlock(
-                    kind="context",
-                    text=ctx_text,
-                    scope_range=s_range,
-                    scope_count=s_cnt,
-                    breaks_context=has_section_break(ctx_text),
-                )
-            )
+            blocks.append(_make_context_block(ctx_text))
 
         opt_text = "\n".join(opt_lines).strip()
         q_text = f"{stem_text}\n{opt_text}".strip() if stem_text else opt_text
@@ -377,6 +654,7 @@ def split_page_text(
                 warnings=q_warnings,
                 uses_context="none" if stem_breaks else "auto",
                 breaks_context=stem_breaks,
+                has_figure=has_figure_cue(stem_text),
             )
         )
         cursor = grp.end_line
@@ -384,17 +662,21 @@ def split_page_text(
     # Handle trailing lines after the last option group on the page.
     trailing = "\n".join(lines[cursor:]).strip()
     if trailing:
-        if _looks_like_context_material(trailing) and not _QUESTION_CUE_RE.search(trailing.splitlines()[-1]):
-            s_range, s_cnt = extract_context_scope(trailing)
+        if _looks_like_partial_question(trailing):
+            breaks = has_section_break(trailing)
             blocks.append(
                 DraftBlock(
-                    kind="context",
+                    kind="question",
                     text=trailing,
-                    scope_range=s_range,
-                    scope_count=s_cnt,
-                    breaks_context=has_section_break(trailing),
+                    label=extract_question_label(trailing),
+                    warnings=["页尾题目不完整（可能跨页截断），请与下一页页首合并"],
+                    uses_context="none" if breaks else "auto",
+                    breaks_context=breaks,
+                    has_figure=has_figure_cue(trailing),
                 )
             )
+        elif _looks_like_context_material(trailing) and not _QUESTION_CUE_RE.search(trailing.splitlines()[-1]):
+            blocks.append(_make_context_block(trailing))
         else:
             breaks = has_section_break(trailing)
             blocks.append(
@@ -405,6 +687,7 @@ def split_page_text(
                     warnings=["页尾片段未含完整选项，可能与下一页合并"],
                     uses_context="none" if breaks else "auto",
                     breaks_context=breaks,
+                    has_figure=has_figure_cue(trailing),
                 )
             )
 

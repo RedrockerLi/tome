@@ -1,4 +1,4 @@
-"""Local or remote OpenAI-compatible Vision LLM OCR backend with structured block extraction."""
+"""Local or remote OpenAI-compatible Vision LLM OCR backend with structured block extraction and crop OCR."""
 
 from __future__ import annotations
 
@@ -20,7 +20,9 @@ from .splitter import (
     apply_ocr_replacements,
     extract_context_scope,
     extract_question_label,
+    has_figure_cue,
     has_section_break,
+    looks_like_global_instructions,
     split_page_text,
     validate_question_block,
 )
@@ -31,21 +33,31 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IG
 _VLM_SYSTEM_PROMPT = (
     "你是一个高精度试卷 OCR 与版面结构化转录器。你的唯一任务是逐字还原图片中的文字、代码、公式和选项，并按阅读顺序切分为区块。\n"
     "严格要求：\n"
-    "1. 只转录原图内容，绝不解题、绝不给出答案、绝不改写或补全原图未出现的文字。\n"
-    "2. 完整保留代码缩进、大小写、运算符、下标、标点、数学符号和选项字母（A/B/C/D 等）。\n"
-    "3. 仅输出一个 JSON 对象，格式如下：\n"
+    "1. 只转录原图正文，绝不解题、绝不给出答案、绝不改写或省略任何选项；忽略重复的页眉（如试卷标题栏）与页脚（如“第 X 页 / 共 Y 页”）。\n"
+    "2. 每道选择题的 text 字段必须同时包含完整题干和全部选项（A. / B. / C. / D. ...），严禁只抄题干而漏掉选项。\n"
+    "3. 完整保留代码缩进、大小写、运算符、下标、标点、数学矩阵/公式和选项字母。\n"
+    "4. 仅输出一个 JSON 对象，格式如下：\n"
     '{"blocks": [\n'
-    '  {"kind": "context", "label": "材料标识(可空)", "text": "完整原文", "question_range": [起始题号, 结束题号]或null, "question_count": 题数或null},\n'
-    '  {"kind": "question", "label": "题号(可空)", "text": "完整题干与选项", "uses_context": "current" | "previous" | "none"}\n'
+    '  {"kind": "context", "label": "材料标识(可空)", "text": "完整原文", "question_range": [起始题号, 结束题号]或null, "question_count": 题数或null, "is_global": false, "has_figure": false},\n'
+    '  {"kind": "question", "label": "题号(可空)", "text": "完整题干与全部选项", "uses_context": "current" | "previous" | "none", "has_figure": false}\n'
     "]}\n"
-    "4. 分类与绑定标注规则：\n"
-    '   - "context"：供多道选择题共用的公共背景材料、代码段、参数说明或表格；若图中有题号范围提示（如“回答第9-13题”“Questions 9 to 13”）或题数提示（如“回答以下3题”），填入 question_range 或 question_count。\n'
-    '   - "question"：单道题目（含题干与选项；仅服务于本题的简短代码保留在本题内；跨页残缺题按原样输出）。\n'
+    "5. 分类与绑定标注规则：\n"
+    '   - "context"：供多道选择题共用的公共背景材料、代码段、流程图/控制流图或考生须知；若为全卷通用的“考生须知/常量约定”，置 "is_global": true；若包含图示/表格，在 text 中客观描述图结构并置 "has_figure": true。\n'
+    '   - "question"：单道题目（含题干与全部选项；仅服务于本题的简短代码保留在本题内；跨页残缺题按原样输出）。\n'
     '   - "uses_context"：\n'
-    '       * "current"：依赖本页上方出现的共享材料/代码（注意：即使题干简短未复述函数名，但明显依赖上文参数/代码才能作答的连续小题，也必须标 "current"）。\n'
+    '       * "current"：依赖本页上方出现的共享材料/代码。\n'
     '       * "previous"：位于页首且明显承接上一页共享材料/代码的连续小题。\n'
-    '       * "none"：题干完整自洽的独立概念题，或位于新大题/新分节标题之后、不依赖前文共享材料的题目。\n'
-    "5. 不要输出 JSON 之外的任何说明文字。"
+    '       * "none"：题干完整自洽的独立题，或位于新大题/新分节标题之后、不依赖前文共享材料的题目。\n'
+    "6. 不要输出 JSON 之外的任何说明文字。"
+)
+
+_CROP_SYSTEM_PROMPT = (
+    "你是一个高精度试卷局部区域 OCR 转录器。请严格逐字转录用户裁剪的这张试卷局部截图中的全部内容：\n"
+    "1. 只转录原图内容，绝不解题、绝不给出答案、绝不添加多余说明。\n"
+    "2. 若为代码，严格保留每一行的缩进、变量名、运算符、分号与注释（不要保留左侧印刷行号，除非代码本身引用行号）。\n"
+    "3. 若为数学公式或矩阵，使用清晰的 LaTeX（如 \\begin{pmatrix}...\\end{pmatrix}）准确还原所有元素与正负号。\n"
+    "4. 若为流程图、控制流图、电路图或表格，先抄录图中文字，再用简洁准确的结构化列表列出节点、有向边/连线或表格单元格。\n"
+    "5. 若为选择题，完整保留题干与 A/B/C/D 全部选项。"
 )
 
 
@@ -96,6 +108,14 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _extract_text_part(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, list):
+        return "".join(str(part.get("text", "")) for part in raw if isinstance(part, dict))
+    return str(raw)
+
+
 def parse_vlm_structured_response(
     raw_response: str,
     *,
@@ -122,6 +142,7 @@ def parse_vlm_structured_response(
             if not text:
                 continue
             label = str(entry.get("label") or "").strip()
+            has_fig = bool(entry.get("has_figure", False))
             if kind == "context":
                 scope_range: tuple[int, int] | None = None
                 raw_range = entry.get("question_range")
@@ -145,14 +166,26 @@ def parse_vlm_structured_response(
                     inferred_range, inferred_cnt = extract_context_scope(f"{label}\n{text}")
                     scope_range = scope_range or inferred_range
                     scope_count = scope_count or inferred_cnt
+                is_glob = bool(entry.get("is_global", False)) or looks_like_global_instructions(
+                    f"{label}\n{text}"
+                )
+                fig = (not is_glob) and (has_fig or has_figure_cue(text))
+                ctx_warns = (
+                    ["本材料含图示/图表，建议在右侧「原图对照」框选原图附加给模型查看"]
+                    if fig
+                    else []
+                )
                 blocks.append(
                     DraftBlock(
                         kind="context",
                         text=text,
                         label=label,
+                        warnings=ctx_warns,
                         scope_range=scope_range,
                         scope_count=scope_count,
                         breaks_context=has_section_break(f"{label}\n{text}"),
+                        is_global=is_glob,
+                        has_figure=fig,
                     )
                 )
             else:
@@ -173,6 +206,7 @@ def parse_vlm_structured_response(
                         warnings=b_warnings,
                         uses_context=raw_use,  # type: ignore[arg-type]
                         breaks_context=breaks,
+                        has_figure=has_fig or has_figure_cue(text),
                     )
                 )
             raw_parts.append(text)
@@ -200,7 +234,7 @@ def parse_vlm_structured_response(
 
 
 class VlmOcrBackend:
-    """OpenAI-compatible Vision LLM OCR backend."""
+    """OpenAI-compatible Vision LLM OCR backend supporting full-page and cropped-region OCR."""
 
     name = "vlm"
 
@@ -225,6 +259,90 @@ class VlmOcrBackend:
             trust_env=not _is_loopback(self._base_url),
         )
 
+    def _post_chat_text(self, body: dict[str, Any], *, stream: bool = True) -> str:
+        headers = {"Content-Type": "application/json"}
+        if self.cfg.api_key:
+            headers["Authorization"] = f"Bearer {self.cfg.api_key}"
+
+        req_body = dict(body)
+        if stream:
+            req_body["stream"] = True
+            headers["Accept"] = "text/event-stream"
+        else:
+            req_body["stream"] = False
+            headers["Accept"] = "application/json"
+
+        url = f"{self._base_url}/chat/completions"
+        if not stream:
+            try:
+                resp = self._http.post(url, headers=headers, json=req_body)
+            except httpx.HTTPError as exc:
+                raise OcrError(f"VLM OCR 请求失败 ({self._base_url}): {exc}") from exc
+            if resp.status_code >= 400:
+                snippet = " ".join(resp.text.split())[:300]
+                raise OcrError(f"VLM OCR 接口返回 HTTP {resp.status_code}: {snippet}")
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise OcrError(f"VLM OCR 返回非 JSON 响应: {exc}") from exc
+            return self._extract_sync_content(data)
+
+        # Streaming mode avoids client read-timeout during long local VLM generations,
+        # while seamlessly handling JSON responses (e.g. mock transports or non-streaming proxies).
+        content_parts: list[str] = []
+        try:
+            with self._http.stream("POST", url, headers=headers, json=req_body) as resp:
+                if resp.status_code >= 400:
+                    resp.read()
+                    snippet = " ".join(resp.text.split())[:300]
+                    raise OcrError(f"VLM OCR 接口返回 HTTP {resp.status_code}: {snippet}")
+                ctype = resp.headers.get("content-type", "").lower()
+                if "application/json" in ctype and "text/event-stream" not in ctype:
+                    resp.read()
+                    try:
+                        data = resp.json()
+                    except ValueError as exc:
+                        raise OcrError(f"VLM OCR 返回非 JSON 响应: {exc}") from exc
+                    return self._extract_sync_content(data)
+                for raw_line in resp.iter_lines():
+                    line = raw_line.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    payload_str = line[5:].strip()
+                    if payload_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(payload_str)
+                    except ValueError:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    if chunk.get("error"):
+                        raise OcrError(f"VLM OCR 流式返回错误: {chunk['error']}")
+                    choices = chunk.get("choices") or []
+                    if not choices or not isinstance(choices[0], dict):
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    piece = _extract_text_part(delta.get("content"))
+                    if piece:
+                        content_parts.append(piece)
+        except OcrError:
+            raise
+        except httpx.HTTPError as exc:
+            raise OcrError(f"VLM OCR 请求失败 ({self._base_url}): {exc}") from exc
+
+        return "".join(content_parts)
+
+    @staticmethod
+    def _extract_sync_content(data: Any) -> str:
+        if not isinstance(data, dict):
+            raise OcrError("VLM OCR 返回格式异常。")
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise OcrError("VLM OCR 响应缺少 choices 字段。")
+        msg = choices[0].get("message") or {}
+        return _extract_text_part(msg.get("content"))
+
     def recognize(self, image_path: Path, *, image_id: str) -> PageDraft:
         if not self.cfg.model:
             raise OcrError("VLM OCR 未配置 model，请在 config.yaml 的 ocr.vlm.model 中设置。")
@@ -243,7 +361,7 @@ class VlmOcrBackend:
                     "content": [
                         {
                             "type": "text",
-                            "text": "请完整转录这张试卷页面，并按 JSON blocks 格式划分共享材料与独立题目。",
+                            "text": "请完整转录这张试卷页面，并按 JSON blocks 格式划分共享材料与独立题目（切勿漏掉选项 A/B/C/D）。",
                         },
                         {
                             "type": "image_url",
@@ -256,45 +374,52 @@ class VlmOcrBackend:
         if self.cfg.extra_body:
             body.update(self.cfg.extra_body)
 
-        headers = {"Content-Type": "application/json"}
-        if self.cfg.api_key:
-            headers["Authorization"] = f"Bearer {self.cfg.api_key}"
-
-        try:
-            resp = self._http.post(
-                f"{self._base_url}/chat/completions",
-                headers=headers,
-                json=body,
-            )
-        except httpx.HTTPError as exc:
-            raise OcrError(f"VLM OCR 请求失败 ({self._base_url}): {exc}") from exc
-
-        if resp.status_code >= 400:
-            snippet = " ".join(resp.text.split())[:300]
-            raise OcrError(f"VLM OCR 接口返回 HTTP {resp.status_code}: {snippet}")
-
-        try:
-            data = resp.json()
-        except ValueError as exc:
-            raise OcrError(f"VLM OCR 返回非 JSON 响应: {exc}") from exc
-
-        choices = data.get("choices") or []
-        if not choices or not isinstance(choices[0], dict):
-            raise OcrError("VLM OCR 响应缺少 choices 字段。")
-        msg = choices[0].get("message") or {}
-        content = msg.get("content", "")
-        if isinstance(content, list):
-            content = "".join(
-                str(part.get("text", ""))
-                for part in content
-                if isinstance(part, dict)
-            )
+        content = self._post_chat_text(body, stream=True)
         return parse_vlm_structured_response(
-            str(content or ""),
+            content,
             image_id=image_id,
             replacements=self.replacements,
             extra_warnings=prepared.warnings,
         )
+
+    def recognize_crop(self, image_path: Path, *, hint: str = "") -> str:
+        """Fast focused transcription of a user-cropped exam region (code, matrix, diagram, question)."""
+        if not self.cfg.model:
+            raise OcrError("VLM OCR 未配置 model，请在 config.yaml 的 ocr.vlm.model 中设置。")
+        prepared = prepare_image(image_path, max_side=min(1536, self.max_image_side), prefer_jpeg=True)
+        b64 = base64.b64encode(prepared.data).decode("ascii")
+        data_url = f"data:{prepared.mime_type};base64,{b64}"
+
+        user_prompt = "请逐字精准转录这张局部截图中的内容："
+        if hint.strip():
+            user_prompt = f"{user_prompt}（区域说明：{hint.strip()}）"
+
+        body: dict[str, Any] = {
+            "model": self.cfg.model,
+            "temperature": 0.0,
+            "max_tokens": min(4096, self.cfg.max_tokens),
+            "messages": [
+                {"role": "system", "content": _CROP_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": user_prompt},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                },
+            ],
+        }
+        # Disable long thinking for focused single-crop transcription unless explicitly configured.
+        extra = dict(self.cfg.extra_body or {})
+        ctk = dict(extra.get("chat_template_kwargs") or {}) if isinstance(extra.get("chat_template_kwargs"), dict) else {}
+        ctk.setdefault("enable_thinking", False)
+        extra["chat_template_kwargs"] = ctk
+        body.update(extra)
+
+        raw = self._post_chat_text(body, stream=True)
+        clean, _ = extract_think_blocks(raw, allow_unclosed=True)
+        clean = apply_ocr_replacements(clean.strip(), self.replacements)
+        return clean.strip()
 
     def close(self) -> None:
         if self._owns_client:

@@ -6,6 +6,7 @@ from tome.config import GlobalConfig, KBProfile, resolve_ocr_config, resolve_ser
 
 from .base import BlockKind, DraftBlock, OCRBackend, OcrError, PageDraft
 from .cpu_rapidocr import RapidOcrBackend, reconstruct_lines_from_boxes
+from .installer import ensure_cpu_ocr_installed, is_cpu_ocr_installed
 from .preprocess import PreparedImage, prepare_image
 from .splitter import (
     apply_ocr_replacements,
@@ -56,9 +57,11 @@ __all__ = [
     "VlmOcrBackend",
     "apply_ocr_replacements",
     "create_ocr_backend",
+    "ensure_cpu_ocr_installed",
     "extract_context_scope",
     "extract_numeric_label",
     "has_section_break",
+    "is_cpu_ocr_installed",
     "parse_vlm_structured_response",
     "prepare_image",
     "reconstruct_lines_from_boxes",

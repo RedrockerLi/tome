@@ -70,20 +70,21 @@ DEFAULT_AGENT: dict[str, Any] = {
 }
 
 DEFAULT_OCR: dict[str, Any] = {
-    "default_backend": "vlm",
+    "default_backend": "cpu",
     "max_image_side": 2048,
     "vlm": {
         "base_url": "http://localhost:8800/v1",
         "model": "",
         "api_key_env": "OPENAI_API_KEY",
-        "service": "ocr_vlm",
-        "timeout_sec": 120.0,
+        "service": "solver_vlm",
+        "timeout_sec": 240.0,
         "temperature": 0.0,
         "max_tokens": 8192,
         "extra_body": {},
     },
     "cpu": {
         "engine": "rapidocr",
+        "package": "rapidocr",
     },
 }
 
@@ -91,6 +92,8 @@ DEFAULT_EXAM: dict[str, Any] = {
     "host": "127.0.0.1",
     "port": 8765,
     "solver_service": "solver_llm",
+    "solver_vlm_service": "solver_vlm",
+    "solver_vision_mode": "auto",
     "auto_switch_after_ocr": True,
     "concurrency": 1,
 }
@@ -122,6 +125,8 @@ class ExamConfig:
     host: str = "127.0.0.1"
     port: int = 8765
     solver_service: str = ""
+    solver_vlm_service: str = ""
+    solver_vision_mode: str = "auto"  # auto | always | off
     auto_switch_after_ocr: bool = True
     concurrency: int = 1
 
@@ -440,10 +445,15 @@ def resolve_ocr_config(
 
 def resolve_exam_config(global_cfg: GlobalConfig) -> ExamConfig:
     raw_exam = global_cfg.exam if isinstance(global_cfg.exam, dict) else {}
+    vmode = str(raw_exam.get("solver_vision_mode") or "auto").strip().lower()
+    if vmode not in ("auto", "always", "off"):
+        vmode = "auto"
     return ExamConfig(
         host=str(raw_exam.get("host") or "127.0.0.1").strip() or "127.0.0.1",
         port=int(raw_exam.get("port", 8765)),
         solver_service=str(raw_exam.get("solver_service") or "").strip(),
+        solver_vlm_service=str(raw_exam.get("solver_vlm_service") or "").strip(),
+        solver_vision_mode=vmode,
         auto_switch_after_ocr=bool(raw_exam.get("auto_switch_after_ocr", True)),
         concurrency=max(1, int(raw_exam.get("concurrency", 1))),
     )

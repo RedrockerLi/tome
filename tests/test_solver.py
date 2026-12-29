@@ -493,3 +493,51 @@ def test_solver_auto_calculator_gating_and_quota_preserves_kv_prefix(tmp_path: P
         assert llm_calc.calls[0]["tools"] == llm_calc.calls[1]["tools"] == llm_calc.calls[2]["tools"]
     finally:
         store.close()
+
+
+
+def test_solver_multimodal_images_and_budget_wrapup_on_list_content(tmp_path: Path) -> None:
+    from PIL import Image
+
+    img_path = tmp_path / "cfg_crop.jpg"
+    Image.new("RGB", (320, 180), (240, 240, 240)).save(img_path, format="JPEG")
+
+    gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=False, max_rounds=2)
+    clock = {"now": 10.0}
+    try:
+        # 1. Normal multimodal solve passes OpenAI image_url parts + visual system prompt hint.
+        llm = FakeLLM([ChatResponse(content="结合附图判断 A 正确，B 错误。\n最终答案 A")])
+        solver = TomeSolver(profile, retriever, llm, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
+        res = solver.solve("4. 图中回边有哪些？\nA. B7->B4\nB. 无", images=[img_path])
+        assert res.pick == "A"
+        sys_msg = llm.calls[0]["messages"][0]["content"]
+        user_msg = llm.calls[0]["messages"][1]["content"]
+        assert "附图" in sys_msg
+        assert isinstance(user_msg, list)
+        assert user_msg[0]["type"] == "text"
+        assert user_msg[1]["type"] == "image_url"
+        assert user_msg[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+        # 2. Immediate soft_deadline wrap-up (has_draft=False) on multimodal list content must not crash.
+        llm_wrap = FakeLLM([ChatResponse(content="A 正确，B 错误。\n最终答案 A")])
+        solver2 = TomeSolver(
+            profile,
+            retriever,
+            llm_wrap,  # type: ignore[arg-type]
+            tools_cfg=gcfg.tools,
+            monotonic_fn=lambda: clock["now"],
+        )
+        res2 = solver2.solve(
+            "4. 图中回边有哪些？\nA. B7->B4\nB. 无",
+            images=[img_path],
+            time_budget_sec=10.0,
+            wrapup_reserve_sec=20.0,
+        )
+        assert res2.pick == "A"
+        assert res2.wrapup_reason == "time_budget"
+        wrap_user = llm_wrap.calls[0]["messages"][1]["content"]
+        assert isinstance(wrap_user, list)
+        assert wrap_user[-1]["type"] == "text"
+        assert "思考时间预算已到" in wrap_user[-1]["text"]
+    finally:
+        store.close()

@@ -155,3 +155,52 @@ def test_missing_start_command_raises_when_unhealthy(tmp_path: Path) -> None:
     )
     with pytest.raises(ServiceError, match="no start_command"):
         mgr.ensure_started("ocr_vlm")
+
+
+
+def test_status_snapshot_does_not_block_during_service_startup(tmp_path: Path) -> None:
+    import threading
+
+    flag = tmp_path / "slow.ready"
+    script = tmp_path / "slow_svc.py"
+    script.write_text(
+        f"import pathlib, signal, sys, time\n"
+        f"time.sleep(0.45)\n"
+        f"pathlib.Path({str(flag)!r}).write_text('ok')\n"
+        f"signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+        f"while True: time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    mgr = ServiceManager(
+        {
+            "solver_vlm": ServiceSpec(
+                name="solver_vlm",
+                start_command=[sys.executable, str(script)],
+                health_url="http://127.0.0.1:19998/health",
+                startup_timeout_sec=10,
+            )
+        },
+        logs_dir=tmp_path / "logs",
+        health_probe_fn=lambda _u, _t: flag.is_file(),
+        poll_interval_sec=0.05,
+    )
+    observed: list[str] = []
+    latencies: list[float] = []
+
+    def _start() -> None:
+        mgr.ensure_started("solver_vlm")
+
+    t = threading.Thread(target=_start)
+    try:
+        t.start()
+        time.sleep(0.1)
+        t0 = time.monotonic()
+        st = mgr.status("solver_vlm", probe=False)
+        latencies.append(time.monotonic() - t0)
+        observed.append(st.state)
+        t.join(timeout=10.0)
+        assert latencies[0] < 0.15
+        assert observed[0] in ("starting", "running")
+        assert mgr.status("solver_vlm", probe=False).state == "running"
+    finally:
+        mgr.stop_all_managed()

@@ -122,7 +122,8 @@ class ServiceManager:
         self._poll_interval = max(0.05, float(poll_interval_sec))
         self._on_status = on_status
 
-        self._lock = threading.RLock()
+        self._op_lock = threading.RLock()
+        self._state_lock = threading.RLock()
         self._managed: dict[str, _ManagedProcess] = {}
         self._states: dict[str, ServiceStatus] = {
             name: ServiceStatus(
@@ -176,14 +177,14 @@ class ServiceManager:
     def is_healthy(self, name: str, *, timeout_sec: float = 2.0) -> bool:
         spec = self._require_spec(name)
         if not spec.health_url:
-            with self._lock:
+            with self._state_lock:
                 mp = self._managed.get(name)
                 return mp is not None and mp.proc.poll() is None
         return bool(self._health_probe(spec.health_url, timeout_sec))
 
     def status(self, name: str, *, probe: bool = False) -> ServiceStatus:
         spec = self._require_spec(name)
-        with self._lock:
+        with self._state_lock:
             mp = self._managed.get(name)
             st = self._states.get(name) or ServiceStatus(
                 name=name,
@@ -191,8 +192,8 @@ class ServiceManager:
                 health_url=spec.health_url,
                 exclusive_gpu=spec.exclusive_gpu,
             )
-            if mp is not None and mp.proc.poll() is not None:
-                # Managed process died unexpectedly.
+            if mp is not None and mp.proc.poll() is not None and st.state not in ("starting", "stopping"):
+                # Managed process died unexpectedly outside an active transition.
                 self._cleanup_handle_locked(name)
                 st = ServiceStatus(
                     name=name,
@@ -204,21 +205,34 @@ class ServiceManager:
                     log_path=str(mp.log_path or ""),
                 )
                 self._states[name] = st
-            elif probe:
-                healthy = self.is_healthy(name)
-                if mp is not None:
-                    st.healthy = healthy
+                return ServiceStatus(**st.__dict__)
+            if not probe:
+                return ServiceStatus(**st.__dict__)
+            is_managed = mp is not None
+            cur_state = st.state
+
+        healthy = self.is_healthy(name)
+        with self._state_lock:
+            st = self._states.get(name) or ServiceStatus(
+                name=name,
+                state=cur_state,
+                health_url=spec.health_url,
+                exclusive_gpu=spec.exclusive_gpu,
+            )
+            if is_managed:
+                st.healthy = healthy
+                if st.state not in ("stopping",):
                     st.state = "running" if healthy else "starting"
-                elif healthy:
-                    st.healthy = True
-                    st.managed = False
-                    st.state = "external"
-                else:
-                    st.healthy = False
-                    st.managed = False
-                    if st.state not in ("starting", "stopping", "error"):
-                        st.state = "stopped"
-                self._states[name] = st
+            elif healthy:
+                st.healthy = True
+                st.managed = False
+                st.state = "external"
+            else:
+                st.healthy = False
+                st.managed = False
+                if st.state not in ("starting", "stopping", "error"):
+                    st.state = "stopped"
+            self._states[name] = st
             return ServiceStatus(**st.__dict__)
 
     def all_statuses(self, *, probe: bool = False) -> dict[str, dict[str, Any]]:
@@ -230,8 +244,9 @@ class ServiceManager:
     def ensure_started(self, name: str) -> ServiceStatus:
         """Ensure service is healthy; reuse external healthy instance or launch configured command."""
         spec = self._require_spec(name)
-        with self._lock:
-            mp = self._managed.get(name)
+        with self._op_lock:
+            with self._state_lock:
+                mp = self._managed.get(name)
             if mp is not None and mp.proc.poll() is None:
                 if not spec.health_url or self._health_probe(spec.health_url, 2.0):
                     st = ServiceStatus(
@@ -244,11 +259,13 @@ class ServiceManager:
                         exclusive_gpu=spec.exclusive_gpu,
                         log_path=str(mp.log_path or ""),
                     )
-                    self._states[name] = st
+                    with self._state_lock:
+                        self._states[name] = st
                     self._emit(st)
                     return st
             elif mp is not None:
-                self._cleanup_handle_locked(name)
+                with self._state_lock:
+                    self._cleanup_handle_locked(name)
 
             # Reuse already-running external service if healthy.
             if spec.health_url and self._health_probe(spec.health_url, 2.0):
@@ -261,7 +278,8 @@ class ServiceManager:
                     health_url=spec.health_url,
                     exclusive_gpu=spec.exclusive_gpu,
                 )
-                self._states[name] = st
+                with self._state_lock:
+                    self._states[name] = st
                 self._emit(st)
                 return st
 
@@ -284,7 +302,8 @@ class ServiceManager:
                     exclusive_gpu=spec.exclusive_gpu,
                     error=err,
                 )
-                self._states[name] = st
+                with self._state_lock:
+                    self._states[name] = st
                 self._emit(st)
                 raise ServiceError(err)
 
@@ -325,16 +344,11 @@ class ServiceManager:
                     log_path=str(log_path or ""),
                     error=err,
                 )
-                self._states[name] = st
+                with self._state_lock:
+                    self._states[name] = st
                 self._emit(st)
                 raise ServiceError(err) from exc
 
-            self._managed[name] = _ManagedProcess(
-                spec=spec,
-                proc=proc,
-                log_file=log_file,
-                log_path=log_path,
-            )
             starting = ServiceStatus(
                 name=name,
                 state="starting",
@@ -345,14 +359,22 @@ class ServiceManager:
                 exclusive_gpu=spec.exclusive_gpu,
                 log_path=str(log_path or ""),
             )
-            self._states[name] = starting
+            with self._state_lock:
+                self._managed[name] = _ManagedProcess(
+                    spec=spec,
+                    proc=proc,
+                    log_file=log_file,
+                    log_path=log_path,
+                )
+                self._states[name] = starting
             self._emit(starting)
 
             deadline = time.monotonic() + spec.startup_timeout_sec
             while time.monotonic() < deadline:
                 rc = proc.poll()
                 if rc is not None:
-                    self._cleanup_handle_locked(name)
+                    with self._state_lock:
+                        self._cleanup_handle_locked(name)
                     tail = _tail_file(log_path)
                     detail = f"\n{tail}" if tail else ""
                     err = f"Service '{name}' exited early with code {rc}.{detail}"
@@ -366,7 +388,8 @@ class ServiceManager:
                         log_path=str(log_path or ""),
                         error=err,
                     )
-                    self._states[name] = st
+                    with self._state_lock:
+                        self._states[name] = st
                     self._emit(st)
                     raise ServiceError(err)
 
@@ -381,7 +404,8 @@ class ServiceManager:
                         exclusive_gpu=spec.exclusive_gpu,
                         log_path=str(log_path or ""),
                     )
-                    self._states[name] = st
+                    with self._state_lock:
+                        self._states[name] = st
                     self._emit(st)
                     return st
 
@@ -405,20 +429,22 @@ class ServiceManager:
                 log_path=str(log_path or ""),
                 error=err,
             )
-            self._states[name] = st
+            with self._state_lock:
+                self._states[name] = st
             self._emit(st)
             raise ServiceError(err)
 
     def switch_to(self, target_name: str) -> ServiceStatus:
         """Stop conflicting managed exclusive-GPU services, then ensure target service is started."""
         target = self._require_spec(target_name)
-        with self._lock:
+        with self._op_lock:
             if target.exclusive_gpu:
-                to_stop = [
-                    name
-                    for name, mp in list(self._managed.items())
-                    if name != target_name and mp.spec.exclusive_gpu
-                ]
+                with self._state_lock:
+                    to_stop = [
+                        name
+                        for name, mp in list(self._managed.items())
+                        if name != target_name and mp.spec.exclusive_gpu
+                    ]
                 for name in to_stop:
                     self.stop_service(name)
             return self.ensure_started(target_name)
@@ -426,8 +452,9 @@ class ServiceManager:
     def stop_service(self, name: str) -> ServiceStatus:
         """Stop a managed service (never kills externally started processes without stop_command)."""
         spec = self._require_spec(name)
-        with self._lock:
-            mp = self._managed.get(name)
+        with self._op_lock:
+            with self._state_lock:
+                mp = self._managed.get(name)
             if mp is None:
                 st = ServiceStatus(
                     name=name,
@@ -437,7 +464,8 @@ class ServiceManager:
                     health_url=spec.health_url,
                     exclusive_gpu=spec.exclusive_gpu,
                 )
-                self._states[name] = st
+                with self._state_lock:
+                    self._states[name] = st
                 self._emit(st)
                 return st
 
@@ -451,7 +479,8 @@ class ServiceManager:
                 exclusive_gpu=spec.exclusive_gpu,
                 log_path=str(mp.log_path or ""),
             )
-            self._states[name] = stopping
+            with self._state_lock:
+                self._states[name] = stopping
             self._emit(stopping)
 
             has_stop = bool(
@@ -485,7 +514,8 @@ class ServiceManager:
                     except subprocess.TimeoutExpired:
                         pass
 
-            self._cleanup_handle_locked(name)
+            with self._state_lock:
+                self._cleanup_handle_locked(name)
 
             # Wait briefly for health endpoint/port to actually close so GPU VRAM & port are released.
             if spec.health_url:
@@ -505,13 +535,15 @@ class ServiceManager:
                 exclusive_gpu=spec.exclusive_gpu,
                 log_path=str(mp.log_path or ""),
             )
-            self._states[name] = st
+            with self._state_lock:
+                self._states[name] = st
             self._emit(st)
             return st
 
     def stop_all_managed(self) -> None:
-        with self._lock:
-            names = list(self._managed.keys())
+        with self._op_lock:
+            with self._state_lock:
+                names = list(self._managed.keys())
             for name in names:
                 try:
                     self.stop_service(name)

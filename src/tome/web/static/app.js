@@ -22,6 +22,7 @@
     data: null,
     selectedItemId: null,
     selectedImageId: null,
+    selectedTarget: null, // { kind: "context"|"question", id: string }
     inspectorTab: "answer",
     imageZoom: "fit",
     filter: "all",
@@ -30,6 +31,15 @@
     dirtyContexts: new Map(), // context_id -> { title, content }
     dirtyItems: new Map(), // item_id -> { label, text }
     dragImageId: null,
+    // Interactive region cropper state
+    cropMode: false,
+    cropBbox: null, // [x, y, w, h] normalized 0..1 for current selectedImageId
+    cropImageId: null,
+    cropBusy: false,
+    cropDragging: false,
+    cropAnchor: null, // { x, y }
+    // Service log modal
+    logModalService: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -52,7 +62,7 @@
     }
     el.classList.remove("hidden");
     clearTimeout(showToast._timer);
-    const ms = (opts && opts.durationMs) || (opts && opts.actionLabel ? 6500 : 2400);
+    const ms = (opts && opts.durationMs) || (opts && opts.actionLabel ? 6500 : 2800);
     showToast._timer = setTimeout(() => el.classList.add("hidden"), ms);
   }
 
@@ -91,7 +101,6 @@
     const prevPhase = state.data ? state.data.phase : null;
     state.data = nextData;
 
-    // Auto-collapse upload tray once OCR starts for the first time.
     if (prevPhase === "idle" && nextData.phase === "ocr_running" && !state.uploadCollapsed) {
       state.uploadCollapsed = true;
     }
@@ -102,6 +111,16 @@
       state.selectedItemId = null;
     }
 
+    if (state.selectedTarget) {
+      const { kind, id } = state.selectedTarget;
+      const exists = kind === "context" ? Boolean(nextData.contexts[id]) : Boolean(nextData.items[id]);
+      if (!exists) state.selectedTarget = null;
+    }
+    if (!state.selectedTarget && nextData.stream_order.length > 0) {
+      const first = nextData.stream_order[0];
+      state.selectedTarget = { kind: first.kind, id: first.id };
+    }
+
     if (!state.selectedImageId && nextData.images.length > 0) {
       state.selectedImageId = nextData.images[0].id;
     } else if (
@@ -109,6 +128,11 @@
       !nextData.images.some((im) => im.id === state.selectedImageId)
     ) {
       state.selectedImageId = nextData.images.length > 0 ? nextData.images[0].id : null;
+    }
+
+    if (state.cropImageId && state.cropImageId !== state.selectedImageId) {
+      state.cropBbox = null;
+      state.cropImageId = state.selectedImageId;
     }
 
     renderAll();
@@ -143,21 +167,28 @@
     if (ocrSel.value !== d.ocr_backend) ocrSel.value = d.ocr_backend;
     ocrSel.disabled = d.phase === "ocr_running" || d.phase === "switching_to_ocr";
 
-    // Service pills
+    const visSel = $("vision-mode-select");
+    if (visSel && d.solver_vision_mode && visSel.value !== d.solver_vision_mode) {
+      visSel.value = d.solver_vision_mode;
+    }
+
+    // Clickable service pills (open live log modal)
     const svcWrap = $("service-pills");
     const svcs = d.services || {};
     svcWrap.innerHTML = Object.keys(svcs)
       .map((name) => {
         const s = svcs[name];
-        return `<span class="svc-pill" title="${escapeHtml(s.health_url || "")} (${escapeHtml(s.state)})">
-          <span class="svc-dot ${escapeHtml(s.state)}"></span>${escapeHtml(name)}
-        </span>`;
+        const activeMark = d.active_solver_service === name ? " ★" : "";
+        return `<button class="svc-pill" data-open-log="${escapeHtml(name)}" title="点击查看 ${escapeHtml(name)} 实时日志 (${escapeHtml(s.state)})">
+          <span class="svc-dot ${escapeHtml(s.state)}"></span>${escapeHtml(name)}${activeMark}
+        </button>`;
       })
       .join("");
 
     const btnSolver = $("btn-switch-solver");
     const btnOcr = $("btn-switch-ocr");
-    btnSolver.disabled = d.phase === "solving" || d.phase === "switching_to_solver" || d.phase === "ocr_running";
+    btnSolver.disabled =
+      d.phase === "solving" || d.phase === "switching_to_solver" || d.phase === "ocr_running";
     btnSolver.textContent = d.solver_ready ? "推理已就绪" : "启动推理";
 
     const hasPendingExtra = d.counts.images_uploaded > 0 || d.counts.images_error > 0;
@@ -214,7 +245,8 @@
 
     const btnStart = $("btn-start-ocr");
     const runnable = c.images_uploaded + c.images_error;
-    btnStart.disabled = runnable === 0 || d.phase === "switching_to_solver" || d.phase === "switching_to_ocr";
+    btnStart.disabled =
+      runnable === 0 || d.phase === "switching_to_solver" || d.phase === "switching_to_ocr";
     btnStart.textContent = runnable > 0 ? `开始批量 OCR (${runnable})` : "开始批量 OCR";
 
     $("upload-body").classList.toggle("hidden", state.uploadCollapsed);
@@ -267,19 +299,39 @@
     return true;
   }
 
+  function renderCropsStrip(kind, targetId, crops, disabled) {
+    if (!crops || !crops.length) return "";
+    const thumbs = crops
+      .map(
+        (c) => `
+      <div class="crop-thumb" data-preview-crop="${escapeHtml(c.id)}" title="${escapeHtml(c.label || c.id)} (${c.width}×${c.height})，点击放大">
+        <img src="/api/crops/${encodeURIComponent(c.id)}" alt="${escapeHtml(c.label || c.id)}" />
+        ${
+          disabled
+            ? ""
+            : `<button class="crop-thumb-del" data-del-crop="${escapeHtml(kind)}:${escapeHtml(targetId)}:${escapeHtml(c.id)}" title="移除附图">×</button>`
+        }
+        <div class="crop-thumb-meta">${escapeHtml(c.label || c.id)} · ${c.width}×${c.height}</div>
+      </div>`
+      )
+      .join("");
+    return `<div class="card-crops">${thumbs}</div>`;
+  }
+
   function renderStream() {
     const d = state.data;
     const container = $("stream-list");
 
-    // Preserve focus & cursor if user is actively editing inside stream-list.
     const activeEl = document.activeElement;
     const activeKey = activeEl ? activeEl.dataset && activeEl.dataset.editKey : null;
-    const selStart = activeEl && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
-    const selEnd = activeEl && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
+    const selStart =
+      activeEl && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
+    const selEnd =
+      activeEl && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
 
     if (d.stream_order.length === 0) {
       container.innerHTML =
-        '<div class="empty-state">上传试卷照片并点击「开始批量 OCR」后，识别出的共享材料与题目会按连续流逐页出现；你也可以手动添加材料或题目。</div>';
+        '<div class="empty-state">上传试卷照片并点击「开始批量 OCR」后，识别出的共享材料与题目会按连续流逐页出现；含图或复杂公式处可在右侧直接框选原图附加或 VLM 精识。</div>';
       return;
     }
 
@@ -300,29 +352,51 @@
         const contentVal = dirty ? dirty.content : ctx.content;
         const isDirty = Boolean(dirty);
         const srcBtns = (ctx.source_image_ids || [])
-          .map((iid) => `<button class="btn btn-ghost btn-xs" data-view-img="${escapeHtml(iid)}">原图 ${escapeHtml(iid)}</button>`)
+          .map(
+            (iid) =>
+              `<button class="btn btn-ghost btn-xs" data-view-img="${escapeHtml(iid)}">原图 ${escapeHtml(iid)}</button>`
+          )
           .join("");
         const scopeText = ctx.scope_range
           ? `范围 ${ctx.scope_range[0]}–${ctx.scope_range[1]}`
           : ctx.scope_count
           ? `共 ${ctx.scope_count} 题`
           : "";
+        const isTargetSelected =
+          state.selectedTarget &&
+          state.selectedTarget.kind === "context" &&
+          state.selectedTarget.id === ctx.id;
+        const defaultImgId =
+          (ctx.source_image_ids && ctx.source_image_ids[0]) || state.selectedImageId || "";
+        const hasCrops = (ctx.crops || []).length > 0;
 
         htmlParts.push(`
-          <article class="card card-context" data-entry-kind="context" data-entry-id="${escapeHtml(ctx.id)}">
+          <article class="card card-context ${isTargetSelected ? "selected" : ""}" data-entry-kind="context" data-entry-id="${escapeHtml(ctx.id)}" data-select-target="context:${escapeHtml(ctx.id)}">
             <div class="card-header">
               <div class="card-header-left">
                 <span class="badge badge-info">共享材料 ${escapeHtml(ctx.id)} · v${ctx.version}</span>
+                ${ctx.is_global ? '<span class="badge badge-global">全卷通用</span>' : ""}
+                ${hasCrops ? `<span class="badge badge-vision">👁 附图 ${ctx.crops.length}</span>` : ""}
                 ${scopeText ? `<span class="badge badge-neutral">${escapeHtml(scopeText)}</span>` : ""}
                 <input class="title-input" data-ctx-title="${escapeHtml(ctx.id)}" data-edit-key="ctx-title:${escapeHtml(ctx.id)}" value="${escapeHtml(titleVal)}" />
-                <span class="muted">已绑定 ${total} 题</span>
+                <label class="global-toggle" title="勾选后作为全卷通用约定注入每道题，不占用局部材料绑定">
+                  <input type="checkbox" data-ctx-global="${escapeHtml(ctx.id)}" ${ctx.is_global ? "checked" : ""} />
+                  <span>全局生效</span>
+                </label>
+                ${!ctx.is_global ? `<span class="muted">已绑定 ${total} 题</span>` : ""}
                 ${srcBtns}
               </div>
               <div class="card-header-right">
+                <button class="btn btn-secondary btn-xs" data-crop-for="context:${escapeHtml(ctx.id)}:${escapeHtml(defaultImgId)}" title="跳到原图并框选图示/代码附加或 VLM 精识">✂ 框选附图</button>
                 ${isDirty ? '<span class="badge badge-warn">未保存</span>' : ""}
                 <button class="btn btn-primary btn-xs" data-save-ctx="${escapeHtml(ctx.id)}">保存材料</button>
               </div>
             </div>
+            ${
+              ctx.has_figure && !hasCrops
+                ? '<div class="warn-pill">🖼 检测到本材料含图示/图表，建议点右上角「✂ 框选附图」框出原图给多模态模型直接查看</div>'
+                : ""
+            }
             ${
               stale > 0
                 ? `<div class="stale-banner">
@@ -331,6 +405,7 @@
                   </div>`
                 : ""
             }
+            ${renderCropsStrip("context", ctx.id, ctx.crops, false)}
             <textarea class="card-editor" data-ctx-content="${escapeHtml(ctx.id)}" data-edit-key="ctx-body:${escapeHtml(ctx.id)}">${escapeHtml(contentVal)}</textarea>
             <div class="card-footer">
               <div class="card-actions">
@@ -338,7 +413,7 @@
                 <button class="btn btn-ghost btn-xs" data-convert="context:${escapeHtml(ctx.id)}">转为题目</button>
                 <button class="btn btn-danger-ghost btn-xs" data-del-ctx="${escapeHtml(ctx.id)}">删除材料</button>
               </div>
-              <span class="muted">修改并保存后，未开算题目自动同步；已算题标黄待你确认重算</span>
+              <span class="muted">修改文字或附图后，未开算题目自动同步；已算题标黄待你确认重算</span>
             </div>
           </article>
         `);
@@ -353,29 +428,34 @@
         const solving = it.status === "solving";
 
         const statusClass = it.stale ? "status-stale" : `status-${it.status}`;
-        const statusBadgeClass =
-          it.stale
-            ? "badge-warn"
-            : it.status === "done"
-            ? "badge-success"
-            : it.status === "solving"
-            ? "badge-info"
-            : it.status === "error"
-            ? "badge-danger"
-            : "badge-neutral";
+        const statusBadgeClass = it.stale
+          ? "badge-warn"
+          : it.status === "done"
+          ? "badge-success"
+          : it.status === "solving"
+          ? "badge-info"
+          : it.status === "error"
+          ? "badge-danger"
+          : "badge-neutral";
         const statusText = it.stale ? "材料已变更" : STATUS_LABELS[it.status] || it.status;
 
         const ctxOptions = [
           `<option value="" ${!it.context_id ? "selected" : ""}>独立题（无共享材料）</option>`,
-          ...contextIds.map((cid) => {
-            const cObj = d.contexts[cid];
-            const sel = it.context_id === cid ? "selected" : "";
-            return `<option value="${escapeHtml(cid)}" ${sel}>绑定 ${escapeHtml(cid)} · ${escapeHtml(cObj.title)}</option>`;
-          }),
+          ...contextIds
+            .filter((cid) => !d.contexts[cid].is_global || it.context_id === cid)
+            .map((cid) => {
+              const cObj = d.contexts[cid];
+              const sel = it.context_id === cid ? "selected" : "";
+              const cropTag = cObj.crops && cObj.crops.length ? " [含图]" : "";
+              return `<option value="${escapeHtml(cid)}" ${sel}>绑定 ${escapeHtml(cid)} · ${escapeHtml(cObj.title)}${cropTag}</option>`;
+            }),
         ].join("");
 
         const srcBtns = (it.source_image_ids || [])
-          .map((iid) => `<button class="btn btn-ghost btn-xs" data-view-img="${escapeHtml(iid)}">原图 ${escapeHtml(iid)}</button>`)
+          .map(
+            (iid) =>
+              `<button class="btn btn-ghost btn-xs" data-view-img="${escapeHtml(iid)}">原图 ${escapeHtml(iid)}</button>`
+          )
           .join("");
         const bindHint =
           it.context_id && it.binding_source === "auto"
@@ -399,6 +479,9 @@
             ? `<span class="badge badge-danger">${escapeHtml(it.result.error.slice(0, 60))}</span>`
             : "";
 
+        const defaultImgId =
+          (it.source_image_ids && it.source_image_ids[0]) || state.selectedImageId || "";
+
         htmlParts.push(`
           <article class="card card-question ${statusClass} ${state.selectedItemId === it.id ? "selected" : ""}" data-entry-kind="question" data-entry-id="${escapeHtml(it.id)}" data-select-item="${escapeHtml(it.id)}">
             <div class="card-header">
@@ -406,16 +489,23 @@
                 <span class="card-id">${escapeHtml(it.id)}</span>
                 <input class="label-input" placeholder="原题号" data-item-label="${escapeHtml(it.id)}" data-edit-key="item-label:${escapeHtml(it.id)}" value="${escapeHtml(labelVal)}" ${solving ? "disabled" : ""} />
                 <span class="badge ${statusBadgeClass}">${statusText}</span>
+                ${
+                  it.needs_vision
+                    ? `<span class="badge badge-vision" title="本题求解时将自动附带 ${it.effective_crop_count} 张原图局部截图">👁 含图求解 (${it.effective_crop_count})</span>`
+                    : ""
+                }
                 <select class="ctx-select" data-item-ctx="${escapeHtml(it.id)}" ${solving ? "disabled" : ""}>${ctxOptions}</select>
                 ${bindHint}
                 ${srcBtns}
               </div>
               <div class="card-header-right">
                 ${ansInline}
+                ${!solving ? `<button class="btn btn-secondary btn-xs" data-crop-for="question:${escapeHtml(it.id)}:${escapeHtml(defaultImgId)}" title="框选本题矩阵/小图附加或 VLM 精识">✂ 框选附图</button>` : ""}
                 ${isDirty ? '<span class="badge badge-warn">未保存</span>' : ""}
               </div>
             </div>
             ${warns ? `<div class="warn-list">${warns}</div>` : ""}
+            ${renderCropsStrip("question", it.id, it.crops, solving)}
             <textarea class="card-editor" data-item-text="${escapeHtml(it.id)}" data-edit-key="item-body:${escapeHtml(it.id)}" ${solving ? "disabled" : ""}>${escapeHtml(textVal)}</textarea>
             <div class="card-footer">
               <div class="card-actions">
@@ -507,6 +597,8 @@
     const metaParts = [];
     if (it.label) metaParts.push(`原题号 ${it.label}`);
     if (it.context_id) metaParts.push(`绑定 ${it.context_id}`);
+    if (res && res.used_vision) metaParts.push("👁 多模态已看图");
+    else if (it.needs_vision) metaParts.push(`👁 含图待解 (${it.effective_crop_count})`);
     if (res && res.elapsed_sec) metaParts.push(`${res.elapsed_sec}s`);
     if (res && res.usage && res.usage.total_tokens) metaParts.push(`${res.usage.total_tokens} tok`);
     if (res && res.wrapup_reason) metaParts.push(`收尾: ${res.wrapup_reason}`);
@@ -544,12 +636,94 @@
     `;
   }
 
+  function renderCropDock() {
+    const d = state.data;
+    const dock = $("crop-dock");
+    const btnMode = $("btn-crop-mode");
+    btnMode.classList.toggle("btn-crop-active", state.cropMode);
+    btnMode.textContent = state.cropMode ? "✂ 退出框选" : "✂ 框选区域";
+
+    const showDock = state.cropMode || Boolean(state.cropBbox);
+    dock.classList.toggle("hidden", !showDock);
+    if (!showDock || !d) return;
+
+    const sel = $("crop-target-select");
+    const opts = [];
+    for (const e of d.stream_order) {
+      if (e.kind === "context" && d.contexts[e.id]) {
+        const c = d.contexts[e.id];
+        opts.push({
+          val: `context:${c.id}`,
+          label: `共享材料 ${c.id} · ${c.title.slice(0, 26)}`,
+        });
+      } else if (e.kind === "question" && d.items[e.id]) {
+        const it = d.items[e.id];
+        opts.push({
+          val: `question:${it.id}`,
+          label: `题目 ${it.id}${it.label ? ` (第${it.label}题)` : ""}`,
+        });
+      }
+    }
+    const curVal = state.selectedTarget
+      ? `${state.selectedTarget.kind}:${state.selectedTarget.id}`
+      : "";
+    sel.innerHTML = opts.length
+      ? opts
+          .map(
+            (o) =>
+              `<option value="${escapeHtml(o.val)}" ${o.val === curVal ? "selected" : ""}>${escapeHtml(o.label)}</option>`
+          )
+          .join("")
+      : '<option value="">（尚无卡片，可点「+ 框选新建图示材料」）</option>';
+
+    const hasBox = Boolean(state.cropBbox && state.cropBbox[2] >= 0.01 && state.cropBbox[3] >= 0.01);
+    const hasTarget = Boolean(state.selectedTarget && opts.length > 0);
+    const busy = state.cropBusy;
+
+    $("btn-crop-attach").disabled = !hasBox || !hasTarget || busy;
+    $("btn-crop-vlm-replace").disabled = !hasBox || !hasTarget || busy;
+    $("btn-crop-vlm-append").disabled = !hasBox || !hasTarget || busy;
+    $("btn-crop-new-ctx").disabled = !hasBox || busy;
+    $("btn-crop-clear").disabled = !hasBox || busy;
+    $("crop-busy-bar").classList.toggle("hidden", !busy);
+
+    const coordEl = $("crop-coords-label");
+    if (hasBox) {
+      const [x, y, w, h] = state.cropBbox;
+      coordEl.textContent = `已选区域: x=${Math.round(x * 100)}% y=${Math.round(y * 100)}% · 宽 ${Math.round(w * 100)}% × 高 ${Math.round(h * 100)}%`;
+    } else {
+      coordEl.textContent = "在下方图片上按住鼠标左键拖拽画框";
+    }
+  }
+
+  function updateCropBoxOverlay() {
+    const boxEl = document.getElementById("crop-box");
+    if (!boxEl) return;
+    if (!state.cropBbox || state.cropBbox[2] < 0.005 || state.cropBbox[3] < 0.005) {
+      boxEl.classList.add("hidden");
+      return;
+    }
+    const [x, y, w, h] = state.cropBbox;
+    boxEl.classList.remove("hidden");
+    boxEl.style.left = `${x * 100}%`;
+    boxEl.style.top = `${y * 100}%`;
+    boxEl.style.width = `${w * 100}%`;
+    boxEl.style.height = `${h * 100}%`;
+    const tag = boxEl.querySelector(".crop-box-tag");
+    if (tag) {
+      tag.textContent = `${Math.round(w * 100)}% × ${Math.round(h * 100)}%`;
+    }
+  }
+
   function renderImageViewer() {
     const d = state.data;
     const body = $("image-viewer-body");
+    renderCropDock();
+
     if (!d || !state.selectedImageId) {
       $("img-viewer-title").textContent = "未选择图片";
-      body.innerHTML = '<div class="empty-state">点击任意卡片上的「原图」角标或缩略图即可在此放大对照。</div>';
+      body.innerHTML =
+        '<div class="empty-state">点击任意卡片上的「原图」/「✂ 框选附图」或缩略图即可在此对照与框选。</div>';
       return;
     }
     const idx = d.images.findIndex((im) => im.id === state.selectedImageId);
@@ -562,11 +736,97 @@
     $("btn-img-prev").disabled = idx <= 0;
     $("btn-img-next").disabled = idx >= d.images.length - 1;
 
-    const zoomStyle =
+    const existingImg = document.getElementById("viewer-img");
+    const wantSrc = `/api/images/${encodeURIComponent(im.id)}`;
+    const stageEl = document.getElementById("crop-stage");
+    if (existingImg && existingImg.dataset.imgId === im.id && stageEl) {
+      // Update zoom & crop mode in-place without flashing or breaking pointer drag.
+      stageEl.classList.toggle("crop-mode", state.cropMode);
+      if (state.imageZoom === "fit") {
+        existingImg.className = "zoom-fit";
+        existingImg.style.width = "";
+        existingImg.style.maxWidth = "";
+      } else {
+        existingImg.className = "";
+        existingImg.style.width = `${state.imageZoom}%`;
+        existingImg.style.maxWidth = "none";
+      }
+      updateCropBoxOverlay();
+      return;
+    }
+
+    const zoomAttr =
       state.imageZoom === "fit"
         ? 'class="zoom-fit"'
         : `style="width: ${state.imageZoom}%; max-width: none;"`;
-    body.innerHTML = `<img src="/api/images/${encodeURIComponent(im.id)}" alt="${escapeHtml(im.filename)}" ${zoomStyle} />`;
+    body.innerHTML = `
+      <div id="crop-stage" class="crop-stage ${state.cropMode ? "crop-mode" : ""}">
+        <img id="viewer-img" data-img-id="${escapeHtml(im.id)}" src="${wantSrc}" alt="${escapeHtml(im.filename)}" draggable="false" ${zoomAttr} />
+        <div id="crop-overlay" class="crop-overlay">
+          <div id="crop-box" class="crop-box hidden"><span class="crop-box-tag"></span></div>
+        </div>
+      </div>
+    `;
+    wireCropOverlay();
+    updateCropBoxOverlay();
+  }
+
+  function wireCropOverlay() {
+    const overlay = document.getElementById("crop-overlay");
+    if (!overlay) return;
+
+    function normPoint(ev) {
+      const rect = overlay.getBoundingClientRect();
+      if (!rect.width || !rect.height) return { x: 0, y: 0 };
+      const x = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      const y = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+      return { x, y };
+    }
+
+    overlay.addEventListener("pointerdown", (e) => {
+      if (!state.cropMode || e.button !== 0) return;
+      e.preventDefault();
+      overlay.setPointerCapture(e.pointerId);
+      const pt = normPoint(e);
+      state.cropDragging = true;
+      state.cropAnchor = pt;
+      state.cropImageId = state.selectedImageId;
+      state.cropBbox = [pt.x, pt.y, 0, 0];
+      updateCropBoxOverlay();
+      renderCropDock();
+    });
+
+    overlay.addEventListener("pointermove", (e) => {
+      if (!state.cropDragging || !state.cropAnchor) return;
+      e.preventDefault();
+      const pt = normPoint(e);
+      const x0 = Math.min(state.cropAnchor.x, pt.x);
+      const y0 = Math.min(state.cropAnchor.y, pt.y);
+      const w = Math.abs(pt.x - state.cropAnchor.x);
+      const h = Math.abs(pt.y - state.cropAnchor.y);
+      state.cropBbox = [x0, y0, w, h];
+      updateCropBoxOverlay();
+      const coordEl = $("crop-coords-label");
+      if (coordEl) {
+        coordEl.textContent = `框选中: x=${Math.round(x0 * 100)}% y=${Math.round(y0 * 100)}% · 宽 ${Math.round(w * 100)}% × 高 ${Math.round(h * 100)}%`;
+      }
+    });
+
+    const finishDrag = (e) => {
+      if (!state.cropDragging) return;
+      state.cropDragging = false;
+      state.cropAnchor = null;
+      try {
+        overlay.releasePointerCapture(e.pointerId);
+      } catch (_) {}
+      if (state.cropBbox && (state.cropBbox[2] < 0.015 || state.cropBbox[3] < 0.015)) {
+        state.cropBbox = null;
+      }
+      updateCropBoxOverlay();
+      renderCropDock();
+    };
+    overlay.addEventListener("pointerup", finishDrag);
+    overlay.addEventListener("pointercancel", finishDrag);
   }
 
   async function saveDirtyItemIfNeeded(itemId) {
@@ -606,7 +866,49 @@
     }
   }
 
-  // Event wiring
+  async function openServiceLogModal(svcName) {
+    state.logModalService = svcName;
+    $("log-modal-title").textContent = `服务日志 · ${svcName}`;
+    $("log-modal-body").textContent = "加载中...";
+    $("log-modal").classList.remove("hidden");
+    try {
+      const resp = await api("GET", `/api/services/${encodeURIComponent(svcName)}/logs?lines=120`);
+      $("log-modal-body").textContent = resp.log || "（暂无日志输出，服务尚未启动过）";
+      $("log-modal-body").scrollTop = $("log-modal-body").scrollHeight;
+    } catch (err) {
+      $("log-modal-body").textContent = `读取日志失败: ${err.message}`;
+    }
+  }
+
+  async function runCropVlmOcr(mode) {
+    if (!state.cropBbox || !state.selectedImageId || !state.selectedTarget) return;
+    const { kind, id } = state.selectedTarget;
+    const attachAlso = Boolean($("chk-crop-attach-also").checked);
+    state.cropBusy = true;
+    renderCropDock();
+    try {
+      if (kind === "question") await saveDirtyItemIfNeeded(id);
+      if (kind === "context" && state.dirtyContexts.has(id)) await saveDirtyContext(id);
+      const resp = await api("POST", "/api/crops/ocr", {
+        source_image_id: state.selectedImageId,
+        bbox: state.cropBbox,
+        target_kind: kind,
+        target_id: id,
+        mode,
+        attach_crop: attachAlso,
+      });
+      state.cropBbox = null;
+      applyState(resp.state);
+      showToast(`VLM 精识完成，已${mode === "append" ? "追加" : "写入"} ${id}${attachAlso ? " 并保留附图" : ""}`);
+    } catch (err) {
+      showToast(`VLM 精识失败: ${err.message}`, { durationMs: 5000 });
+    } finally {
+      state.cropBusy = false;
+      renderCropDock();
+      updateCropBoxOverlay();
+    }
+  }
+
   function wireEvents() {
     $("btn-pick-files").addEventListener("click", () => $("file-input").click());
     $("file-input").addEventListener("change", (e) => {
@@ -633,7 +935,6 @@
       }
     });
 
-    // Global clipboard paste for images (when not typing text in an input/textarea, or when image is pasted).
     window.addEventListener("paste", (e) => {
       const items = (e.clipboardData && e.clipboardData.items) || [];
       const imgs = [];
@@ -675,11 +976,42 @@
       }
     });
 
+    $("vision-mode-select").addEventListener("change", async (e) => {
+      try {
+        const resp = await api("POST", "/api/solver/vision-mode", { mode: e.target.value });
+        applyState(resp.state);
+        showToast(`看图求解策略已设为 ${e.target.options[e.target.selectedIndex].text}`);
+      } catch (err) {
+        showToast(err.message);
+        renderTopbar();
+      }
+    });
+
+    $("service-pills").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-open-log]");
+      if (btn) openServiceLogModal(btn.dataset.openLog);
+    });
+
+    $("btn-log-close").addEventListener("click", () => $("log-modal").classList.add("hidden"));
+    $("btn-log-refresh").addEventListener("click", () => {
+      if (state.logModalService) openServiceLogModal(state.logModalService);
+    });
+    $("log-modal").addEventListener("click", (e) => {
+      if (e.target === $("log-modal")) $("log-modal").classList.add("hidden");
+    });
+
+    $("btn-crop-preview-close").addEventListener("click", () =>
+      $("crop-preview-modal").classList.add("hidden")
+    );
+    $("crop-preview-modal").addEventListener("click", (e) => {
+      if (e.target === $("crop-preview-modal")) $("crop-preview-modal").classList.add("hidden");
+    });
+
     $("btn-switch-solver").addEventListener("click", async () => {
       try {
         const resp = await api("POST", "/api/phase/switch-solver");
         applyState(resp.state);
-        showToast("正在启动/预热纯文本推理后端...");
+        showToast("正在启动/预热推理后端...");
       } catch (err) {
         showToast(err.message);
       }
@@ -744,9 +1076,12 @@
       if (!btn) return;
       const qid = btn.dataset.jump;
       state.selectedItemId = qid;
+      state.selectedTarget = { kind: "question", id: qid };
       state.inspectorTab = "answer";
       renderAll();
-      const card = document.querySelector(`[data-entry-kind="question"][data-entry-id="${CSS.escape(qid)}"]`);
+      const card = document.querySelector(
+        `[data-entry-kind="question"][data-entry-id="${CSS.escape(qid)}"]`
+      );
       if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
     });
 
@@ -767,6 +1102,7 @@
       const card = e.target.closest("[data-img-id]");
       if (card) {
         state.selectedImageId = card.dataset.imgId;
+        state.cropBbox = null;
         state.inspectorTab = "image";
         renderInspector();
       }
@@ -804,7 +1140,7 @@
       }
     });
 
-    // Stream list delegation (edits, clicks, Ctrl+Enter shortcut)
+    // Stream list delegation
     const streamList = $("stream-list");
     streamList.addEventListener("input", (e) => {
       const t = e.target;
@@ -826,6 +1162,21 @@
     });
 
     streamList.addEventListener("change", async (e) => {
+      const globChk = e.target.closest("[data-ctx-global]");
+      if (globChk) {
+        const cid = globChk.dataset.ctxGlobal;
+        try {
+          const resp = await api("PATCH", `/api/contexts/${encodeURIComponent(cid)}`, {
+            is_global: Boolean(globChk.checked),
+          });
+          applyState(resp.state);
+          showToast(globChk.checked ? `${cid} 已设为全卷通用约定` : `${cid} 已取消全卷通用`);
+        } catch (err) {
+          showToast(err.message);
+        }
+        return;
+      }
+
       const sel = e.target.closest("[data-item-ctx]");
       if (!sel) return;
       const qid = sel.dataset.itemCtx;
@@ -896,11 +1247,52 @@
     });
 
     streamList.addEventListener("click", async (e) => {
+      // Crop thumbnail delete or preview
+      const delCrop = e.target.closest("[data-del-crop]");
+      if (delCrop) {
+        e.stopPropagation();
+        const [kind, tid, cid] = delCrop.dataset.delCrop.split(":");
+        try {
+          const resp = await api(
+            "DELETE",
+            `/api/crops/${encodeURIComponent(kind)}/${encodeURIComponent(tid)}/${encodeURIComponent(cid)}`
+          );
+          applyState(resp.state);
+          showToast("已移除附图");
+        } catch (err) {
+          showToast(err.message);
+        }
+        return;
+      }
+
+      const prevCrop = e.target.closest("[data-preview-crop]");
+      if (prevCrop) {
+        e.stopPropagation();
+        const cid = prevCrop.dataset.previewCrop;
+        $("crop-preview-title").textContent = `附图预览 · ${cid}`;
+        $("crop-preview-img").src = `/api/crops/${encodeURIComponent(cid)}`;
+        $("crop-preview-modal").classList.remove("hidden");
+        return;
+      }
+
       const btn = e.target.closest("button");
       if (btn) {
         try {
+          if (btn.dataset.cropFor) {
+            const [kind, tid, imgId] = btn.dataset.cropFor.split(":");
+            state.selectedTarget = { kind, id: tid };
+            if (kind === "question") state.selectedItemId = tid;
+            if (imgId) state.selectedImageId = imgId;
+            state.cropBbox = null;
+            state.cropMode = true;
+            state.inspectorTab = "image";
+            renderAll();
+            showToast(`请在右侧原图拖拽框选区域，将附加到 ${tid}`);
+            return;
+          }
           if (btn.dataset.viewImg) {
             state.selectedImageId = btn.dataset.viewImg;
+            state.cropBbox = null;
             state.inspectorTab = "image";
             renderInspector();
             return;
@@ -910,9 +1302,11 @@
             return;
           }
           if (btn.dataset.rerunCtx) {
-            const resp = await api("POST", `/api/contexts/${encodeURIComponent(btn.dataset.rerunCtx)}/rerun-stale`, {
-              only_stale: true,
-            });
+            const resp = await api(
+              "POST",
+              `/api/contexts/${encodeURIComponent(btn.dataset.rerunCtx)}/rerun-stale`,
+              { only_stale: true }
+            );
             applyState(resp.state);
             showToast(`已将 ${resp.requeued.length} 道过期题重新入队`);
             return;
@@ -956,6 +1350,7 @@
           }
           if (btn.dataset.inspectItem) {
             state.selectedItemId = btn.dataset.inspectItem;
+            state.selectedTarget = { kind: "question", id: btn.dataset.inspectItem };
             state.inspectorTab = "answer";
             renderAll();
             return;
@@ -1003,14 +1398,23 @@
         return;
       }
 
+      const ctxCard = e.target.closest("[data-select-target]");
+      if (ctxCard) {
+        const [kind, id] = ctxCard.dataset.selectTarget.split(":");
+        state.selectedTarget = { kind, id };
+        renderCropDock();
+        return;
+      }
+
       const card = e.target.closest("[data-select-item]");
       if (card) {
         state.selectedItemId = card.dataset.selectItem;
+        state.selectedTarget = { kind: "question", id: card.dataset.selectItem };
         renderInspector();
       }
     });
 
-    // Right inspector tabs & image controls
+    // Right inspector tabs & image/cropper controls
     $("tab-answer").addEventListener("click", () => {
       state.inspectorTab = "answer";
       renderInspector();
@@ -1026,6 +1430,7 @@
       const idx = state.data.images.findIndex((im) => im.id === state.selectedImageId);
       if (idx > 0) {
         state.selectedImageId = state.data.images[idx - 1].id;
+        state.cropBbox = null;
         renderImageViewer();
       }
     });
@@ -1033,6 +1438,7 @@
       const idx = state.data.images.findIndex((im) => im.id === state.selectedImageId);
       if (idx >= 0 && idx < state.data.images.length - 1) {
         state.selectedImageId = state.data.images[idx + 1].id;
+        state.cropBbox = null;
         renderImageViewer();
       }
     });
@@ -1043,6 +1449,65 @@
         renderImageViewer();
       });
     });
+
+    $("btn-crop-mode").addEventListener("click", () => {
+      state.cropMode = !state.cropMode;
+      if (!state.cropMode) state.cropBbox = null;
+      renderImageViewer();
+    });
+
+    $("crop-target-select").addEventListener("change", (e) => {
+      const val = e.target.value;
+      if (val && val.includes(":")) {
+        const [kind, id] = val.split(":");
+        state.selectedTarget = { kind, id };
+      }
+      renderCropDock();
+    });
+
+    $("btn-crop-clear").addEventListener("click", () => {
+      state.cropBbox = null;
+      updateCropBoxOverlay();
+      renderCropDock();
+    });
+
+    $("btn-crop-attach").addEventListener("click", async () => {
+      if (!state.cropBbox || !state.selectedImageId || !state.selectedTarget) return;
+      const { kind, id } = state.selectedTarget;
+      try {
+        const resp = await api("POST", "/api/crops", {
+          source_image_id: state.selectedImageId,
+          bbox: state.cropBbox,
+          target_kind: kind,
+          target_id: id,
+        });
+        state.cropBbox = null;
+        applyState(resp.state);
+        showToast(`已将裁图附加到 ${id}（解题时将自动附带此图）`);
+      } catch (err) {
+        showToast(`附加裁图失败: ${err.message}`);
+      }
+    });
+
+    $("btn-crop-new-ctx").addEventListener("click", async () => {
+      if (!state.cropBbox || !state.selectedImageId) return;
+      try {
+        const resp = await api("POST", "/api/crops/new-context", {
+          source_image_id: state.selectedImageId,
+          bbox: state.cropBbox,
+          after: state.selectedTarget || undefined,
+        });
+        state.cropBbox = null;
+        state.selectedTarget = { kind: "context", id: resp.context.id };
+        applyState(resp.state);
+        showToast(`已新建图示共享材料 ${resp.context.id}`);
+      } catch (err) {
+        showToast(`新建失败: ${err.message}`);
+      }
+    });
+
+    $("btn-crop-vlm-replace").addEventListener("click", () => runCropVlmOcr("replace"));
+    $("btn-crop-vlm-append").addEventListener("click", () => runCropVlmOcr("append"));
   }
 
   function connectSSE() {
@@ -1059,7 +1524,10 @@
       } else if (msg.event === "solve_delta" && state.data) {
         if (state.data.solving_item_id === msg.item_id) {
           state.data.live_stream_text = (state.data.live_stream_text || "") + (msg.text || "");
-          if (state.inspectorTab === "answer" && (state.selectedItemId === msg.item_id || state.autoFollow)) {
+          if (
+            state.inspectorTab === "answer" &&
+            (state.selectedItemId === msg.item_id || state.autoFollow)
+          ) {
             const bodyEl = $("live-answer-body");
             if (bodyEl) {
               bodyEl.textContent = state.data.live_stream_text;

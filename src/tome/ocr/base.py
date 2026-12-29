@@ -23,6 +23,8 @@ class DraftBlock:
     scope_count: int | None = None
     uses_context: ContextUseHint = "auto"
     breaks_context: bool = False
+    is_global: bool = False
+    has_figure: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -34,6 +36,8 @@ class DraftBlock:
             "scope_count": self.scope_count,
             "uses_context": self.uses_context,
             "breaks_context": self.breaks_context,
+            "is_global": self.is_global,
+            "has_figure": self.has_figure,
         }
 
     @classmethod
@@ -71,6 +75,8 @@ class DraftBlock:
             scope_count=scope_count,
             uses_context=raw_use,  # type: ignore[arg-type]
             breaks_context=bool(data.get("breaks_context", False)),
+            is_global=bool(data.get("is_global", False)),
+            has_figure=bool(data.get("has_figure", False)),
         )
 
 

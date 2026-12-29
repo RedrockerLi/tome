@@ -6,7 +6,7 @@ from .exporter import (
     export_answers_text,
     export_benchmark_jsonl,
 )
-from .models import ContextBlock, ExamImage, QuestionItem, QuestionResultRecord, StreamEntry
+from .models import ContextBlock, ExamImage, ImageCrop, QuestionItem, QuestionResultRecord, StreamEntry
 from .session import ExamSession
 from .store import ExamStore, create_session_dir
 
@@ -15,6 +15,7 @@ __all__ = [
     "ExamImage",
     "ExamSession",
     "ExamStore",
+    "ImageCrop",
     "QuestionItem",
     "QuestionResultRecord",
     "StreamEntry",

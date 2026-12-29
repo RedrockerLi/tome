@@ -23,7 +23,7 @@
 
 ### `tome init`
 ```text
-tome init [--skip-model] [--mirror URL] [--no-sha256] [--force]
+tome init [--skip-model] [--skip-ocr] [--mirror URL] [--pip-index URL] [--no-sha256] [--force]
 ```
 
 ### `tome kb-init`

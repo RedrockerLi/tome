@@ -1,4 +1,4 @@
-"""Lightweight offline CPU OCR backend powered by rapidocr-onnxruntime."""
+"""Lightweight offline CPU OCR backend powered by RapidOCR (rapidocr v3 or rapidocr-onnxruntime)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,43 @@ from typing import Any, Callable, Sequence
 from .base import OcrError, PageDraft
 from .preprocess import prepare_image
 from .splitter import split_page_text
+
+
+def normalize_rapidocr_output(raw_out: Any) -> list[tuple[Any, str, float]]:
+    """Normalize outputs from both `rapidocr` v3 (RapidOCROutput) and legacy `rapidocr_onnxruntime`."""
+    if raw_out is None:
+        return []
+
+    # rapidocr v3 returns a RapidOCROutput object with .boxes, .txts, .scores
+    if hasattr(raw_out, "boxes") and hasattr(raw_out, "txts"):
+        boxes = getattr(raw_out, "boxes", None)
+        txts = getattr(raw_out, "txts", None)
+        scores = getattr(raw_out, "scores", None)
+        if boxes is None or txts is None:
+            return []
+        box_list = boxes.tolist() if hasattr(boxes, "tolist") else list(boxes)
+        txt_list = list(txts)
+        score_list = (
+            scores.tolist()
+            if hasattr(scores, "tolist")
+            else (list(scores) if scores is not None else [1.0] * len(txt_list))
+        )
+        out: list[tuple[Any, str, float]] = []
+        for idx, (box, txt) in enumerate(zip(box_list, txt_list)):
+            sc = float(score_list[idx]) if idx < len(score_list) else 1.0
+            out.append((box, str(txt or ""), sc))
+        return out
+
+    # Legacy rapidocr_onnxruntime returns (records, elapse)
+    records = raw_out[0] if isinstance(raw_out, tuple) and len(raw_out) >= 1 else raw_out
+    if not records:
+        return []
+    out = []
+    for rec in records:
+        if isinstance(rec, (list, tuple)) and len(rec) >= 2:
+            sc = float(rec[2]) if len(rec) >= 3 and rec[2] is not None else 1.0
+            out.append((rec[0], str(rec[1] or ""), sc))
+    return out
 
 
 def reconstruct_lines_from_boxes(records: Sequence[Any]) -> str:
@@ -77,7 +114,7 @@ def reconstruct_lines_from_boxes(records: Sequence[Any]) -> str:
 
 
 class RapidOcrBackend:
-    """Offline CPU OCR backend using rapidocr-onnxruntime + generic rule splitter."""
+    """Offline CPU OCR backend using RapidOCR (ONNX Runtime) + generic rule splitter."""
 
     name = "cpu"
     service_name = ""
@@ -102,24 +139,39 @@ class RapidOcrBackend:
             self._engine = self._engine_factory()
             return self._engine
         try:
-            from rapidocr_onnxruntime import RapidOCR
-        except ImportError as exc:
-            raise OcrError(
-                "未安装 CPU OCR 依赖 rapidocr-onnxruntime。"
-                "请安装: pip install rapidocr-onnxruntime（或 pip install -e '.[cpu-ocr]'）。"
-            ) from exc
-        self._engine = RapidOCR()
-        return self._engine
+            from rapidocr import RapidOCR
+            # Exam photos are already EXIF-transposed upright by prepare_image().
+            # Disabling the 180-degree line angle classifier prevents false flips on
+            # short ASCII code lines (e.g. `for (...)`, `#pragma unroll`).
+            try:
+                self._engine = RapidOCR(params={"Global.use_cls": False})
+            except TypeError:
+                self._engine = RapidOCR()
+            return self._engine
+        except ImportError:
+            try:
+                from rapidocr_onnxruntime import RapidOCR  # type: ignore[no-redef]
+            except ImportError as exc:
+                raise OcrError(
+                    "未安装 CPU OCR 依赖 rapidocr。"
+                    "请运行 `tome init --skip-model` 或 `pip install rapidocr`。"
+                ) from exc
+            try:
+                self._engine = RapidOCR(use_cls=False)
+            except TypeError:
+                self._engine = RapidOCR()
+            return self._engine
 
     def recognize(self, image_path: Path, *, image_id: str) -> PageDraft:
         prepared = prepare_image(image_path, max_side=self.max_image_side, prefer_jpeg=False)
         engine = self._get_engine()
         try:
-            result, _ = engine(prepared.data)
+            raw_out = engine(prepared.data)
         except Exception as exc:
             raise OcrError(f"RapidOCR 识别失败: {exc}") from exc
 
-        text = reconstruct_lines_from_boxes(result or [])
+        records = normalize_rapidocr_output(raw_out)
+        text = reconstruct_lines_from_boxes(records)
         return split_page_text(
             text,
             image_id=image_id,

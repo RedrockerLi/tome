@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import copy
 import time
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any, Callable, Sequence
 
 from tome.config import DEFAULT_TOOLS, KBProfile, normalize_tool_mode
 from tome.kb.retriever import HybridRetriever
@@ -27,6 +28,7 @@ from .prompts import (
     build_budget_wrapup_prompt,
     build_interrupted_assistant_draft,
     build_system_prompt,
+    build_user_message_content,
     build_user_prompt,
 )
 
@@ -132,6 +134,7 @@ class TomeSolver:
         self,
         question_text: str,
         *,
+        images: Sequence[Path | str] | None = None,
         stream: bool = True,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         time_budget_sec: float | None = None,
@@ -141,6 +144,7 @@ class TomeSolver:
         soft_deadline = self._resolve_soft_deadline(t0, time_budget_sec, wrapup_reserve_sec)
         emit = on_event or (lambda _: None)
 
+        image_paths = [Path(p) for p in (images or []) if p and Path(p).is_file()]
         parsed_q = parse_question(question_text)
         prefetch_context = ""
         prefetch_sources: list[dict[str, Any]] = []
@@ -158,14 +162,22 @@ class TomeSolver:
         openai_tools = registry.openai_tools()
         enabled_names = registry.names()
 
+        user_prompt_text = build_user_prompt(parsed_q, prefetch_context)
+        user_content = build_user_message_content(user_prompt_text, image_paths)
+
         messages: list[dict[str, Any]] = [
             {
                 "role": "system",
-                "content": build_system_prompt(self.profile, parsed_q, enabled_names),
+                "content": build_system_prompt(
+                    self.profile,
+                    parsed_q,
+                    enabled_names,
+                    has_images=bool(image_paths),
+                ),
             },
             {
                 "role": "user",
-                "content": build_user_prompt(parsed_q, prefetch_context),
+                "content": user_content,
             },
         ]
 
@@ -302,9 +314,17 @@ class TomeSolver:
                     else:
                         wrap_msg = build_budget_wrapup_prompt(parsed_q, has_draft=False)
                         if messages and messages[-1].get("role") == "user":
+                            prev_content = messages[-1]["content"]
+                            if isinstance(prev_content, list):
+                                new_content: Any = [
+                                    *prev_content,
+                                    {"type": "text", "text": f"\n\n{wrap_msg}"},
+                                ]
+                            else:
+                                new_content = f"{prev_content}\n\n{wrap_msg}"
                             messages[-1] = {
                                 "role": "user",
-                                "content": f"{messages[-1]['content']}\n\n{wrap_msg}",
+                                "content": new_content,
                             }
                         else:
                             messages.append({"role": "user", "content": wrap_msg})

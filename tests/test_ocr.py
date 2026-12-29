@@ -8,10 +8,11 @@ from pathlib import Path
 import httpx
 from PIL import Image
 
-from tome.config import VlmOcrConfig
+from tome.config import GlobalConfig, VlmOcrConfig
 from tome.ocr import (
     RapidOcrBackend,
     VlmOcrBackend,
+    ensure_cpu_ocr_installed,
     extract_context_scope,
     has_section_break,
     parse_vlm_structured_response,
@@ -222,6 +223,24 @@ def test_rapidocr_line_reconstruction_and_backend(tmp_path: Path) -> None:
     assert draft.blocks[0].kind == "question"
     assert draft.blocks[0].warnings == []
 
+    # Also verify rapidocr v3 object output + zero-space option labels (e.g. "A.2112").
+    class _V3Out:
+        boxes = [
+            [[10, 10], [200, 10], [200, 30], [10, 30]],
+            [[10, 42], [120, 42], [120, 62], [10, 62]],
+            [[10, 70], [120, 70], [120, 90], [10, 90]],
+            [[10, 98], [120, 98], [120, 118], [10, 118]],
+            [[10, 126], [120, 126], [120, 146], [10, 146]],
+        ]
+        txts = ("两个共享数组合计占用多少字节？", "A.2112", "B.2048", "C.2240", "D.1024")
+        scores = (0.99, 0.99, 0.99, 0.99, 0.99)
+
+    v3_backend = RapidOcrBackend(engine_factory=lambda: (lambda _img: _V3Out()))
+    v3_draft = v3_backend.recognize(img, image_id="img_002")
+    assert len(v3_draft.blocks) == 1
+    assert v3_draft.blocks[0].kind == "question"
+    assert v3_draft.blocks[0].warnings == []
+
 
 def test_context_scope_and_section_break_detection() -> None:
     assert extract_context_scope("根据下列代码回答第 9–13 题：") == ((9, 13), None)
@@ -266,3 +285,119 @@ def test_vlm_parses_question_range_and_uses_context() -> None:
     assert draft.blocks[0].scope_range == (9, 13)
     assert draft.blocks[1].uses_context == "current"
     assert draft.blocks[2].uses_context == "none"
+
+
+def test_ensure_cpu_ocr_installed_invokes_pip_when_forced(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+    cfg = GlobalConfig(
+        root=tmp_path,
+        config_path=tmp_path / "config.yaml",
+        default_llm="openai-default",
+        llm_profiles={},
+        embedding={},
+        kb_root=tmp_path / "kb",
+        runs_dir=tmp_path / "runs",
+        ocr={"cpu": {"engine": "rapidocr", "package": "rapidocr"}},
+    )
+    installed = ensure_cpu_ocr_installed(
+        cfg,
+        force=True,
+        pip_index="https://pypi.tuna.tsinghua.edu.cn/simple",
+        warmup=False,
+        progress_cb=lambda _m: None,
+        runner=lambda cmd, check=True: calls.append(list(cmd)),
+    )
+    assert installed is True
+    assert len(calls) == 1
+    assert "--force-reinstall" in calls[0]
+    assert "rapidocr" in calls[0]
+
+
+
+def test_rule_splitter_strips_headers_footers_splits_material_headings_and_cross_page_fragments() -> None:
+    page1 = """\
+《GPU架构与编程》考试模拟试卷  不定项选择题（共50题，满分100分）
+
+考生须知：
+1. 默认 Warp 大小为 32 线程，float 占 4 字节。
+2. 全卷包含单选与多选。
+
+3. 下列分支语句会导致发散的是（ ）。
+A. if (blockIdx.x % 2 == 0)
+B. if (threadIdx.x < 32)
+C. if ((threadIdx.x / 32) % 2 == 0)
+D. if (threadIdx.x % 2 == 0)
+【参考材料一】控制流图（CFG）
+某核函数经基本块划分后得到如下有向控制流图（CFG），图中所有有向边均已标出。
+
+第1页/共16页
+"""
+    d1 = split_page_text(page1, image_id="img_001")
+    assert len(d1.blocks) == 3
+    assert d1.blocks[0].kind == "context"
+    assert d1.blocks[0].is_global is True
+    assert d1.blocks[1].kind == "question"
+    assert d1.blocks[1].label == "3"
+    assert "【参考材料一】" not in d1.blocks[1].text
+    assert d1.blocks[2].kind == "context"
+    assert d1.blocks[2].label.startswith("【参考材料一】")
+    assert d1.blocks[2].has_figure is True
+    assert "第1页" not in d1.blocks[2].text
+
+    page_cont = """\
+《GPU架构与编程》考试模拟试卷  不定项选择题（共50题，满分100分）
+
+C. 第三个跨页选项
+D. 第四个跨页选项
+11. 下一道完整题？
+A. 1
+B. 2
+C. 3
+D. 4
+30. 页尾跨页残缺题干，请问占用率分别为（ ）？
+A. 4 个块、50.0%
+
+第6页/共16页
+"""
+    d2 = split_page_text(page_cont, image_id="img_006")
+    assert len(d2.blocks) == 3
+    assert d2.blocks[0].kind == "question"
+    assert d2.blocks[0].text.startswith("C. 第三个跨页选项")
+    assert d2.blocks[1].kind == "question"
+    assert d2.blocks[1].label == "11"
+    assert d2.blocks[2].kind == "question"
+    assert d2.blocks[2].label == "30"
+    assert "A. 4 个块" in d2.blocks[2].text
+
+
+def test_vlm_backend_recognize_crop_streams_sse_and_disables_thinking(tmp_path: Path) -> None:
+    img = _make_png(tmp_path / "crop.png", size=(300, 150), mode="RGB")
+    captured: dict = {}
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(req.content.decode("utf-8"))
+        sse_lines = [
+            'data: {"choices":[{"delta":{"content":"$A = \\\\begin{pmatrix}1 & 2\\\\end{pmatrix}$"}}]}\n\n',
+            'data: {"choices":[{"delta":{"content":"\\nA. 1\\nB. 2"}}]}\n\n',
+            "data: [DONE]\n\n",
+        ]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content="".join(sse_lines).encode("utf-8"),
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    backend = VlmOcrBackend(
+        VlmOcrConfig(base_url="http://localhost:8800/v1", model="qwen4-35b-a3b", api_key="k"),
+        http_client=client,
+    )
+    try:
+        out = backend.recognize_crop(img, hint="矩阵题")
+    finally:
+        client.close()
+
+    assert captured["body"]["stream"] is True
+    assert captured["body"]["chat_template_kwargs"]["enable_thinking"] is False
+    assert "\\begin{pmatrix}" in out
+    assert "A. 1" in out

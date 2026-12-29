@@ -8,7 +8,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from tome.agent import TomeSolver
 from tome.config import (
@@ -33,7 +33,8 @@ from tome.ocr import (
     extract_numeric_label,
     validate_question_block,
 )
-from tome.ocr.splitter import extract_question_label
+from tome.ocr.splitter import _line_option_letters, extract_question_label
+from tome.question import parse_question
 from tome.services import ServiceError, ServiceManager, ServiceStatus
 
 from .exporter import (
@@ -42,7 +43,14 @@ from .exporter import (
     export_answers_text,
     export_benchmark_jsonl,
 )
-from .models import ContextBlock, ExamImage, QuestionItem, QuestionResultRecord, StreamEntry
+from .models import (
+    ContextBlock,
+    ExamImage,
+    ImageCrop,
+    QuestionItem,
+    QuestionResultRecord,
+    StreamEntry,
+)
 from .store import ExamStore, create_session_dir
 
 _UNSET: Any = object()
@@ -62,6 +70,39 @@ def _merge_unique(dst: list[str], extra: list[str]) -> list[str]:
             out.append(item)
             seen.add(item)
     return out
+
+
+def _merge_unique_crops(dst: list[ImageCrop], extra: list[ImageCrop]) -> list[ImageCrop]:
+    out = list(dst)
+    seen = {c.id for c in out}
+    for c in extra:
+        if c.id not in seen:
+            out.append(c)
+            seen.add(c.id)
+    return out
+
+
+def _leading_option_letter(text: str) -> str:
+    for ln in (text or "").splitlines():
+        if ln.strip():
+            letters = _line_option_letters(ln)
+            return letters[0] if letters else ""
+    return ""
+
+
+def _trailing_option_letters(text: str) -> str:
+    parsed = parse_question(text)
+    if parsed.is_choice and parsed.labels:
+        return parsed.labels
+    # Check for a trailing single option A. at the bottom of a partial question.
+    for ln in reversed((text or "").splitlines()):
+        s = ln.strip()
+        if not s:
+            continue
+        letters = _line_option_letters(s)
+        if letters == ["A"]:
+            return "A"
+    return ""
 
 
 class ExamSession:
@@ -94,6 +135,7 @@ class ExamSession:
         self.service_manager = service_manager
 
         self._lock = threading.RLock()
+        self._inference_lock = threading.Lock()
         self._ocr_cv = threading.Condition(self._lock)
         self._solver_cv = threading.Condition(self._lock)
         self._stop_event = threading.Event()
@@ -104,9 +146,16 @@ class ExamSession:
         self._ocr_backend_name: str = ocr_backend_name
         self._ocr_backend: OCRBackend | None = None
         self._ocr_backend_kind: str = ""
+        self._vlm_crop_backend: OCRBackend | None = None
         self._solver: Any = None
         self._solver_close: Callable[[], None] | None = None
         self._solver_ready: bool = False
+        self._solver_vision_mode: str = (
+            exam_cfg.solver_vision_mode
+            if exam_cfg.solver_vision_mode in ("auto", "always", "off")
+            else "auto"
+        )
+        self._active_solver_service: str = ""
 
         self._images: dict[str, ExamImage] = {}
         self._image_order: list[str] = []
@@ -116,6 +165,7 @@ class ExamSession:
         self._active_context_id: str | None = None
 
         self._next_image_num = 1
+        self._next_crop_num = 1
         self._next_context_num = 1
         self._next_item_num = 1
         self._next_queue_seq = 1
@@ -262,15 +312,17 @@ class ExamSession:
 
     def _serialize_state_locked(self) -> dict[str, Any]:
         return {
-            "version": 1,
+            "version": 2,
             "kb_name": self.kb_profile.name,
             "kb_domain": self.kb_profile.domain,
             "llm_profile": self.llm_profile_name,
             "llm_model": self.llm_model,
             "ocr_backend": self._ocr_backend_name,
+            "solver_vision_mode": self._solver_vision_mode,
             "active_context_id": self._active_context_id,
             "counters": {
                 "image": self._next_image_num,
+                "crop": self._next_crop_num,
                 "context": self._next_context_num,
                 "item": self._next_item_num,
                 "queue_seq": self._next_queue_seq,
@@ -294,9 +346,12 @@ class ExamSession:
         with self._lock:
             if data.get("ocr_backend") in ("vlm", "cpu"):
                 self._ocr_backend_name = str(data["ocr_backend"])
+            if data.get("solver_vision_mode") in ("auto", "always", "off"):
+                self._solver_vision_mode = str(data["solver_vision_mode"])
             self._active_context_id = data.get("active_context_id") or None
             counters = data.get("counters") or {}
             self._next_image_num = max(1, int(counters.get("image", 1)))
+            self._next_crop_num = max(1, int(counters.get("crop", 1)))
             self._next_context_num = max(1, int(counters.get("context", 1)))
             self._next_item_num = max(1, int(counters.get("item", 1)))
             self._next_queue_seq = max(1, int(counters.get("queue_seq", 1)))
@@ -373,6 +428,9 @@ class ExamSession:
                 "phase_message": self._phase_message,
                 "phase_error": self._phase_error,
                 "solver_ready": self._solver_ready,
+                "active_solver_service": self._active_solver_service,
+                "solver_vision_mode": self._solver_vision_mode,
+                "has_vision_service": bool(self._resolve_vision_service_name()),
                 "ocr_backend": self._ocr_backend_name,
                 "auto_switch_after_ocr": self.exam_cfg.auto_switch_after_ocr,
                 "active_context_id": self._active_context_id,
@@ -406,6 +464,29 @@ class ExamSession:
             self._persist_locked()
         self._emit_snapshot()
         return self.snapshot()
+
+    def set_solver_vision_mode(self, mode: str) -> dict[str, Any]:
+        val = str(mode or "").strip().lower()
+        if val not in ("auto", "always", "off"):
+            raise ValueError(f"不支持的视觉求解模式: {mode!r}（可选 auto / always / off）")
+        with self._lock:
+            self._solver_vision_mode = val
+            self._persist_locked()
+            self._solver_cv.notify_all()
+        self._emit_snapshot()
+        return self.snapshot()
+
+    def get_service_log_tail(self, name: str, *, lines: int = 80) -> str:
+        if not self.service_manager.has_service(name):
+            raise KeyError(f"未配置服务: {name}")
+        log_path = self.store.logs_dir / f"service_{name}.log"
+        if not log_path.is_file():
+            return ""
+        try:
+            all_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return ""
+        return "\n".join(all_lines[-max(1, int(lines)) :])
 
     def add_images(self, files: list[tuple[str, bytes]]) -> list[dict[str, Any]]:
         if not files:
@@ -583,6 +664,7 @@ class ExamSession:
         *,
         content: str = "",
         title: str = "",
+        is_global: bool = False,
         after_entry: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
@@ -593,10 +675,12 @@ class ExamSession:
                 title=(title or "").strip() or f"共享材料 {cid}",
                 content=content or "",
                 version=1,
+                is_global=bool(is_global),
             )
             self._contexts[cid] = ctx
             self._insert_stream_entry_locked(StreamEntry("context", cid), after_entry)
-            self._active_context_id = cid
+            if not ctx.is_global:
+                self._active_context_id = cid
             self._persist_locked()
             out = ctx.to_dict()
         self._emit_snapshot()
@@ -608,6 +692,7 @@ class ExamSession:
         *,
         content: str | None = None,
         title: str | None = None,
+        is_global: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             ctx = self._contexts.get(context_id)
@@ -618,6 +703,11 @@ class ExamSession:
             if content is not None and content != ctx.content:
                 ctx.content = content
                 ctx.version += 1
+            if is_global is not None and bool(is_global) != ctx.is_global:
+                ctx.is_global = bool(is_global)
+                ctx.version += 1
+                if ctx.is_global and self._active_context_id == context_id:
+                    self._active_context_id = None
             self._persist_locked()
             out = ctx.to_dict()
         self._emit_snapshot()
@@ -813,6 +903,280 @@ class ExamSession:
             self._persist_locked()
         self._emit_snapshot()
 
+    # ------------------------------------------------------------------
+    # Region cropping & on-demand VLM crop OCR
+    # ------------------------------------------------------------------
+
+    def _create_crop_object_locked(
+        self,
+        source_image_id: str,
+        bbox: Sequence[float],
+        *,
+        label: str = "",
+    ) -> ImageCrop:
+        img = self._images.get(source_image_id)
+        if img is None:
+            raise KeyError(f"原图不存在: {source_image_id}")
+        img_path = self.store.resolve_image_path(img.stored_path)
+        crop_id = f"crop_{self._next_crop_num:03d}"
+        self._next_crop_num += 1
+        stored_path, norm_bbox, w, h = self.store.save_crop_from_image(crop_id, img_path, bbox)
+        return ImageCrop(
+            id=crop_id,
+            source_image_id=source_image_id,
+            stored_path=stored_path,
+            bbox=norm_bbox,
+            label=(label or "").strip(),
+            width=w,
+            height=h,
+        )
+
+    def get_crop_path(self, crop_id: str) -> Path:
+        with self._lock:
+            for ctx in self._contexts.values():
+                for c in ctx.crops:
+                    if c.id == crop_id:
+                        return self.store.resolve_image_path(c.stored_path)
+            for it in self._items.values():
+                for c in it.crops:
+                    if c.id == crop_id:
+                        return self.store.resolve_image_path(c.stored_path)
+        # Fallback: direct file in crops_dir if recently created for transient VLM crop OCR.
+        cand = (self.store.crops_dir / f"{crop_id}.jpg").resolve()
+        if self.store.crops_dir in cand.parents and cand.is_file():
+            return cand
+        raise KeyError(f"裁图不存在: {crop_id}")
+
+    def attach_crop(
+        self,
+        source_image_id: str,
+        bbox: Sequence[float],
+        *,
+        target_kind: str,
+        target_id: str,
+        label: str = "",
+    ) -> dict[str, Any]:
+        """Crop a region from an uploaded exam photo and attach it to a ContextBlock or QuestionItem."""
+        kind = str(target_kind or "").strip().lower()
+        with self._lock:
+            if kind == "context":
+                ctx = self._contexts.get(target_id)
+                if ctx is None:
+                    raise KeyError(f"共享材料不存在: {target_id}")
+                crop = self._create_crop_object_locked(source_image_id, bbox, label=label)
+                ctx.crops.append(crop)
+                ctx.source_image_ids = _merge_unique(ctx.source_image_ids, [source_image_id])
+                ctx.version += 1
+            elif kind == "question":
+                it = self._items.get(target_id)
+                if it is None:
+                    raise KeyError(f"题目不存在: {target_id}")
+                if it.status == "solving":
+                    raise RuntimeError("题目正在求解中，暂不可修改附图。")
+                crop = self._create_crop_object_locked(source_image_id, bbox, label=label)
+                it.crops.append(crop)
+                it.source_image_ids = _merge_unique(it.source_image_ids, [source_image_id])
+            else:
+                raise ValueError(f"未知目标类型: {target_kind!r}")
+            self._persist_locked()
+            self._solver_cv.notify_all()
+            out = crop.to_dict()
+        self._emit_snapshot()
+        return out
+
+    def delete_crop(self, target_kind: str, target_id: str, crop_id: str) -> None:
+        kind = str(target_kind or "").strip().lower()
+        removed_path = ""
+        with self._lock:
+            if kind == "context":
+                ctx = self._contexts.get(target_id)
+                if ctx is None:
+                    raise KeyError(f"共享材料不存在: {target_id}")
+                kept: list[ImageCrop] = []
+                for c in ctx.crops:
+                    if c.id == crop_id:
+                        removed_path = c.stored_path
+                    else:
+                        kept.append(c)
+                if not removed_path:
+                    raise KeyError(f"附图不存在: {crop_id}")
+                ctx.crops = kept
+                ctx.version += 1
+            elif kind == "question":
+                it = self._items.get(target_id)
+                if it is None:
+                    raise KeyError(f"题目不存在: {target_id}")
+                if it.status == "solving":
+                    raise RuntimeError("题目正在求解中，暂不可移除附图。")
+                kept = []
+                for c in it.crops:
+                    if c.id == crop_id:
+                        removed_path = c.stored_path
+                    else:
+                        kept.append(c)
+                if not removed_path:
+                    raise KeyError(f"附图不存在: {crop_id}")
+                it.crops = kept
+            else:
+                raise ValueError(f"未知目标类型: {target_kind!r}")
+
+            still_used = any(
+                c.stored_path == removed_path
+                for container in (*self._contexts.values(), *self._items.values())
+                for c in container.crops
+            )
+            if not still_used:
+                self.store.delete_image_file(removed_path)
+            self._persist_locked()
+        self._emit_snapshot()
+
+    def create_context_from_crop(
+        self,
+        source_image_id: str,
+        bbox: Sequence[float],
+        *,
+        title: str = "",
+        content: str = "",
+        after_entry: tuple[str, str] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            crop = self._create_crop_object_locked(source_image_id, bbox, label=title)
+            cid = f"C{self._next_context_num}"
+            self._next_context_num += 1
+            ctx = ContextBlock(
+                id=cid,
+                title=(title or "").strip() or f"图示材料 {cid}",
+                content=content or "",
+                version=1,
+                source_image_ids=[source_image_id],
+                has_figure=True,
+                crops=[crop],
+            )
+            self._contexts[cid] = ctx
+            self._insert_stream_entry_locked(StreamEntry("context", cid), after_entry)
+            self._active_context_id = cid
+            self._persist_locked()
+            out = {"context": ctx.to_dict(), "crop": crop.to_dict()}
+        self._emit_snapshot()
+        return out
+
+    def _ensure_vlm_crop_backend_locked(self) -> OCRBackend:
+        if self._ocr_backend is not None and self._ocr_backend_kind == "vlm":
+            return self._ocr_backend
+        if self._vlm_crop_backend is None:
+            self._vlm_crop_backend = self._ocr_factory("vlm")
+        return self._vlm_crop_backend
+
+    def ocr_crop_region(
+        self,
+        source_image_id: str,
+        bbox: Sequence[float],
+        *,
+        target_kind: str = "",
+        target_id: str = "",
+        mode: str = "replace",
+        attach_crop: bool = True,
+        label: str = "",
+        after_entry: tuple[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Crop a region and run focused local VLM transcription, optionally attaching the crop."""
+        mode_norm = str(mode or "replace").strip().lower()
+        if mode_norm not in ("replace", "append", "new_context", "text_only"):
+            mode_norm = "replace"
+        kind = str(target_kind or "").strip().lower()
+
+        with self._lock:
+            if mode_norm in ("replace", "append"):
+                if kind == "context" and target_id not in self._contexts:
+                    raise KeyError(f"共享材料不存在: {target_id}")
+                if kind == "question":
+                    it = self._items.get(target_id)
+                    if it is None:
+                        raise KeyError(f"题目不存在: {target_id}")
+                    if it.status == "solving":
+                        raise RuntimeError("题目正在求解中，暂不可覆盖内容。")
+            crop = self._create_crop_object_locked(source_image_id, bbox, label=label)
+            crop_path = self.store.resolve_image_path(crop.stored_path)
+            vlm_backend = self._ensure_vlm_crop_backend_locked()
+            vision_svc = self._resolve_vision_service_name() or vlm_backend.service_name
+
+        # Serialize with single-slot GPU solving so we never collide on llama-server -np 1.
+        with self._inference_lock:
+            if vision_svc and self.service_manager.has_service(vision_svc):
+                self.service_manager.switch_to(vision_svc)
+                with self._lock:
+                    self._active_solver_service = vision_svc
+                    if self._phase == "solving":
+                        self._phase_message = f"正在使用 {vision_svc} 逐题推理..."
+
+            recognize_crop_fn = getattr(vlm_backend, "recognize_crop", None)
+            if callable(recognize_crop_fn):
+                transcribed = str(recognize_crop_fn(crop_path, hint=label) or "").strip()
+            else:
+                draft = vlm_backend.recognize(crop_path, image_id=crop.id)
+                transcribed = draft.raw_text.strip()
+
+        applied: dict[str, Any] = {
+            "text": transcribed,
+            "crop": crop.to_dict(),
+            "attached": False,
+        }
+        with self._lock:
+            if mode_norm == "new_context":
+                cid = f"C{self._next_context_num}"
+                self._next_context_num += 1
+                ctx = ContextBlock(
+                    id=cid,
+                    title=(label or "").strip() or f"共享材料 {cid}",
+                    content=transcribed,
+                    version=1,
+                    source_image_ids=[source_image_id],
+                    has_figure=bool(attach_crop),
+                    crops=[crop] if attach_crop else [],
+                )
+                self._contexts[cid] = ctx
+                self._insert_stream_entry_locked(StreamEntry("context", cid), after_entry)
+                self._active_context_id = cid
+                applied["attached"] = bool(attach_crop)
+                applied["target"] = {"kind": "context", "id": cid}
+            elif mode_norm in ("replace", "append") and kind == "context" and target_id in self._contexts:
+                ctx = self._contexts[target_id]
+                new_content = (
+                    transcribed
+                    if mode_norm == "replace"
+                    else "\n\n".join(x for x in (ctx.content.rstrip(), transcribed) if x)
+                )
+                if new_content != ctx.content or attach_crop:
+                    ctx.content = new_content
+                    if attach_crop:
+                        ctx.crops.append(crop)
+                    ctx.source_image_ids = _merge_unique(ctx.source_image_ids, [source_image_id])
+                    ctx.version += 1
+                applied["attached"] = bool(attach_crop)
+                applied["target"] = {"kind": "context", "id": target_id}
+            elif mode_norm in ("replace", "append") and kind == "question" and target_id in self._items:
+                it = self._items[target_id]
+                if it.status != "solving":
+                    it.text = (
+                        transcribed
+                        if mode_norm == "replace"
+                        else "\n\n".join(x for x in (it.text.rstrip(), transcribed) if x)
+                    )
+                    it.parse_warnings = validate_question_block(it.text) if it.text.strip() else []
+                    if not it.label:
+                        it.label = extract_question_label(it.text)
+                    if attach_crop:
+                        it.crops.append(crop)
+                    it.source_image_ids = _merge_unique(it.source_image_ids, [source_image_id])
+                    applied["attached"] = bool(attach_crop)
+                    applied["target"] = {"kind": "question", "id": target_id}
+
+            if not applied["attached"]:
+                self.store.delete_image_file(crop.stored_path)
+            self._persist_locked()
+        self._emit_snapshot()
+        return applied
+
     def merge_with_previous(self, kind: str, target_id: str) -> dict[str, Any]:
         """Merge a card upward into the immediately preceding entry in the continuous stream."""
         with self._lock:
@@ -829,6 +1193,8 @@ class ExamSession:
                     raise RuntimeError("正在求解中的题目无法合并。")
                 q_prev.text = "\n".join(x for x in (q_prev.text.rstrip(), q_cur.text.lstrip()) if x)
                 q_prev.source_image_ids = _merge_unique(q_prev.source_image_ids, q_cur.source_image_ids)
+                q_prev.crops = _merge_unique_crops(q_prev.crops, q_cur.crops)
+                q_prev.has_figure = q_prev.has_figure or q_cur.has_figure
                 q_prev.parse_warnings = validate_question_block(q_prev.text)
                 del self._items[q_cur.id]
                 del self._stream_order[idx]
@@ -842,6 +1208,8 @@ class ExamSession:
                 )
                 c_prev.version += 1
                 c_prev.source_image_ids = _merge_unique(c_prev.source_image_ids, c_cur.source_image_ids)
+                c_prev.crops = _merge_unique_crops(c_prev.crops, c_cur.crops)
+                c_prev.has_figure = c_prev.has_figure or c_cur.has_figure
                 for it in self._items.values():
                     if it.context_id == c_cur.id:
                         it.context_id = c_prev.id
@@ -861,6 +1229,8 @@ class ExamSession:
                 )
                 c_prev.version += 1
                 c_prev.source_image_ids = _merge_unique(c_prev.source_image_ids, q_cur.source_image_ids)
+                c_prev.crops = _merge_unique_crops(c_prev.crops, q_cur.crops)
+                c_prev.has_figure = c_prev.has_figure or q_cur.has_figure
                 del self._items[q_cur.id]
                 del self._stream_order[idx]
                 merged_ref = {"kind": "context", "id": c_prev.id}
@@ -874,6 +1244,8 @@ class ExamSession:
                     x for x in (q_prev.text.rstrip(), c_cur.content.lstrip()) if x
                 )
                 q_prev.source_image_ids = _merge_unique(q_prev.source_image_ids, c_cur.source_image_ids)
+                q_prev.crops = _merge_unique_crops(q_prev.crops, c_cur.crops)
+                q_prev.has_figure = q_prev.has_figure or c_cur.has_figure
                 q_prev.parse_warnings = validate_question_block(q_prev.text)
                 for it in self._items.values():
                     if it.context_id == c_cur.id:
@@ -906,6 +1278,8 @@ class ExamSession:
                     content=q.text,
                     version=1,
                     source_image_ids=list(q.source_image_ids),
+                    has_figure=q.has_figure,
+                    crops=list(q.crops),
                 )
                 del self._items[target_id]
                 self._contexts[cid] = ctx
@@ -924,6 +1298,8 @@ class ExamSession:
                     source_image_ids=list(ctx.source_image_ids),
                     status="draft",
                     parse_warnings=validate_question_block(ctx.content) if ctx.content.strip() else [],
+                    has_figure=ctx.has_figure,
+                    crops=list(ctx.crops),
                 )
                 del self._contexts[target_id]
                 for it in self._items.values():
@@ -1225,11 +1601,13 @@ class ExamSession:
         return None
 
     def _ingest_page_draft_locked(self, draft: PageDraft) -> None:
-        for blk in draft.blocks:
+        for blk_idx, blk in enumerate(draft.blocks):
             if blk.kind == "context":
                 cid = f"C{self._next_context_num}"
                 self._next_context_num += 1
-                title = blk.label.strip() if blk.label.strip() else f"共享材料 {cid}"
+                title = blk.label.strip() if blk.label.strip() else (
+                    "考生须知" if blk.is_global else f"共享材料 {cid}"
+                )
                 s_range = list(blk.scope_range) if blk.scope_range is not None else None
                 s_cnt = blk.scope_count
                 if s_range is None or s_cnt is None:
@@ -1246,11 +1624,38 @@ class ExamSession:
                     source_image_ids=[draft.image_id],
                     scope_range=s_range,
                     scope_count=s_cnt,
+                    is_global=bool(blk.is_global),
+                    has_figure=bool(blk.has_figure),
                 )
                 self._contexts[cid] = ctx
                 self._stream_order.append(StreamEntry("context", cid))
-                self._active_context_id = cid
+                if not ctx.is_global:
+                    self._active_context_id = cid
             else:
+                # Auto-stitch exact alphabetical cross-page option continuations (e.g. page N ends with A/B,
+                # page N+1 starts with C/D) into the trailing draft question card.
+                if blk_idx == 0 and not blk.label.strip() and self._stream_order:
+                    lead_opt = _leading_option_letter(blk.text)
+                    last_entry = self._stream_order[-1]
+                    if lead_opt and lead_opt != "A" and last_entry.kind == "question":
+                        prev_q = self._items.get(last_entry.id)
+                        if prev_q is not None and prev_q.status == "draft":
+                            prev_opts = _trailing_option_letters(prev_q.text)
+                            expected_next = (
+                                "ABCDEFGH"[len(prev_opts)]
+                                if prev_opts and len(prev_opts) < 8
+                                else ""
+                            )
+                            if expected_next and lead_opt == expected_next:
+                                prev_q.text = "\n".join(
+                                    x for x in (prev_q.text.rstrip(), blk.text.lstrip()) if x
+                                )
+                                prev_q.source_image_ids = _merge_unique(
+                                    prev_q.source_image_ids, [draft.image_id]
+                                )
+                                prev_q.parse_warnings = validate_question_block(prev_q.text)
+                                continue
+
                 qid = f"Q{self._next_item_num}"
                 self._next_item_num += 1
                 label = blk.label.strip() or extract_question_label(blk.text)
@@ -1268,6 +1673,7 @@ class ExamSession:
                     source_image_ids=[draft.image_id],
                     status="draft",
                     parse_warnings=list(blk.warnings),
+                    has_figure=bool(blk.has_figure),
                 )
                 self._items[qid] = item
                 self._stream_order.append(StreamEntry("question", qid))
@@ -1310,19 +1716,52 @@ class ExamSession:
             return ctx.id, "vlm"
         return ctx.id, "auto"
 
+    def _resolve_vision_service_name(self) -> str:
+        cand = self.exam_cfg.solver_vlm_service
+        if cand and self.service_manager.has_service(cand):
+            return cand
+        with self._lock:
+            if self._ocr_backend is not None and self._ocr_backend.service_name:
+                if self.service_manager.has_service(self._ocr_backend.service_name):
+                    return self._ocr_backend.service_name
+        return ""
+
+    def _session_has_any_crops_locked(self) -> bool:
+        return any(ctx.crops for ctx in self._contexts.values()) or any(
+            it.crops for it in self._items.values()
+        )
+
+    def _desired_solver_service_locked(self, *, needs_vision: bool) -> str:
+        text_svc = self.exam_cfg.solver_service
+        vision_svc = self._resolve_vision_service_name()
+        mode = self._solver_vision_mode
+        if mode == "always":
+            return vision_svc or text_svc
+        if mode == "off":
+            return text_svc
+        # auto mode
+        if needs_vision and vision_svc:
+            return vision_svc
+        # Avoid needless restarts if vision service is already warm & active.
+        if self._active_solver_service and self._active_solver_service == vision_svc:
+            return vision_svc
+        return text_svc or vision_svc
+
     def _run_transition_to_solver(self) -> None:
-        """Stop GPU OCR service, start pure-text solver service, and warm up TomeSolver."""
+        """Stop conflicting GPU OCR service, start text or vision solver service, and warm up TomeSolver."""
         try:
-            solver_svc = self.exam_cfg.solver_service
-            # Explicitly stop any managed OCR VLM service even if solver_service is empty/external.
             with self._lock:
+                initial_needs_vision = self._session_has_any_crops_locked()
+                target_svc = self._desired_solver_service_locked(needs_vision=initial_needs_vision)
                 ocr_svc = self._ocr_backend.service_name if self._ocr_backend is not None else ""
                 ocr_excl = self._ocr_backend.exclusive_gpu if self._ocr_backend is not None else False
-            if ocr_svc and ocr_excl and ocr_svc != solver_svc and self.service_manager.has_service(ocr_svc):
+            if ocr_svc and ocr_excl and ocr_svc != target_svc and self.service_manager.has_service(ocr_svc):
                 self.service_manager.stop_service(ocr_svc)
 
-            if solver_svc and self.service_manager.has_service(solver_svc):
-                self.service_manager.switch_to(solver_svc)
+            if target_svc and self.service_manager.has_service(target_svc):
+                self.service_manager.switch_to(target_svc)
+                with self._lock:
+                    self._active_solver_service = target_svc
 
             # Warm up KB + Embedding + LLM client once so first confirmed question starts immediately.
             with self._lock:
@@ -1338,7 +1777,12 @@ class ExamSession:
                 self._solver_ready = True
                 if self._phase == "switching_to_solver":
                     self._phase = "solving"
-                    self._phase_message = "推理后端与知识库已就绪，自动逐题消费已确认队列。"
+                    svc_label = (
+                        f"（当前服务: {self._active_solver_service}）"
+                        if self._active_solver_service
+                        else ""
+                    )
+                    self._phase_message = f"推理后端与知识库已就绪{svc_label}，自动逐题消费已确认队列。"
                     self._phase_error = ""
                 self._persist_locked()
                 self._solver_cv.notify_all()
@@ -1358,8 +1802,17 @@ class ExamSession:
         ]
         if not queued:
             return None
-        # Highest priority first, then FIFO by queue_seq.
-        queued.sort(key=lambda it: (-it.priority, it.queue_seq))
+        vision_svc = self._resolve_vision_service_name()
+        vision_active = bool(vision_svc and self._active_solver_service == vision_svc)
+        # Highest explicit user priority first; when vision service is already running,
+        # batch vision items ahead of text items to minimize future swaps, otherwise pure FIFO.
+        queued.sort(
+            key=lambda it: (
+                -it.priority,
+                0 if (vision_active and it.needs_vision(self._contexts)) else 1,
+                it.queue_seq,
+            )
+        )
         return queued[0].id
 
     def _solver_worker_loop(self) -> None:
@@ -1387,7 +1840,21 @@ class ExamSession:
                     if (ctx_id_snapshot and ctx_id_snapshot in self._contexts)
                     else None
                 )
-                composed_prompt = compose_question_prompt(item, self._contexts)
+                eff_crops = item.effective_crops(self._contexts)
+                crop_ids_snapshot = [c.id for c in eff_crops]
+                crop_paths: list[Path] = []
+                for c in eff_crops:
+                    try:
+                        p = self.store.resolve_image_path(c.stored_path)
+                        if p.is_file():
+                            crop_paths.append(p)
+                    except Exception:
+                        pass
+                item_needs_vision = bool(crop_paths)
+                vision_mode = self._solver_vision_mode
+                target_svc = self._desired_solver_service_locked(needs_vision=item_needs_vision)
+                current_svc = self._active_solver_service
+                composed_prompt = compose_question_prompt(item, self._contexts, self._stream_order)
                 solver = self._solver
                 stream_enabled = getattr(self, "_stream_solve", True)
                 self._persist_locked()
@@ -1423,16 +1890,39 @@ class ExamSession:
                     self._broadcast({"event": "solve_stage", "item_id": next_qid, **ev})
 
             try:
-                res = solver.solve(
-                    composed_prompt,
-                    stream=stream_enabled,
-                    on_event=_on_event,
-                )
+                with self._inference_lock:
+                    if target_svc and target_svc != current_svc and self.service_manager.has_service(target_svc):
+                        with self._lock:
+                            self._phase_message = (
+                                f"题面含附图，正在自动切换至多模态服务 {target_svc}..."
+                                if item_needs_vision
+                                else f"正在切换至推理服务 {target_svc}..."
+                            )
+                        self._emit_snapshot()
+                        self.service_manager.switch_to(target_svc)
+                        with self._lock:
+                            self._active_solver_service = target_svc
+                            self._phase_message = f"正在使用 {target_svc} 逐题推理..."
+                        self._emit_snapshot()
+
+                    send_images = crop_paths if (item_needs_vision and vision_mode != "off") else []
+                    solve_kwargs: dict[str, Any] = {
+                        "stream": stream_enabled,
+                        "on_event": _on_event,
+                    }
+                    if send_images:
+                        solve_kwargs["images"] = send_images
+                    res = solver.solve(composed_prompt, **solve_kwargs)
+
+                warn_text = res.warning
+                if item_needs_vision and vision_mode == "off":
+                    note = "当前视觉求解模式为关闭（off），本题附图未发送给模型"
+                    warn_text = f"{warn_text}；{note}" if warn_text else note
                 record = QuestionResultRecord(
                     pick=res.pick,
                     answer=res.answer,
                     reasoning=res.reasoning,
-                    warning=res.warning,
+                    warning=warn_text,
                     error=res.error,
                     elapsed_sec=res.elapsed_sec,
                     tool_rounds=res.tool_rounds,
@@ -1441,6 +1931,7 @@ class ExamSession:
                     usage=res.usage.to_dict(),
                     wrapup_reason=res.wrapup_reason,
                     calculator_exposed=res.calculator_exposed,
+                    used_vision=bool(send_images),
                 )
                 status_after = "done"
             except Exception as exc:
@@ -1455,6 +1946,7 @@ class ExamSession:
                     if status_after == "done":
                         cur_item.solved_context_id = ctx_id_snapshot
                         cur_item.solved_context_version = ctx_ver_snapshot
+                        cur_item.solved_crop_ids = crop_ids_snapshot
                 self._solving_item_id = None
                 self._live_stream_text = ""
                 self._live_tool_calls = []
@@ -1466,6 +1958,8 @@ class ExamSession:
                         "status": status_after,
                         "context_id": ctx_id_snapshot,
                         "context_version": ctx_ver_snapshot,
+                        "crop_ids": crop_ids_snapshot,
+                        "used_vision": record.used_vision,
                         "result": record.to_dict(),
                     }
                 )
@@ -1482,12 +1976,14 @@ class ExamSession:
         self._ocr_thread.join(timeout=3.0)
         self._solver_thread.join(timeout=3.0)
         with self._lock:
-            if self._ocr_backend is not None:
-                try:
-                    self._ocr_backend.close()
-                except Exception:
-                    pass
-                self._ocr_backend = None
+            for b in (self._ocr_backend, self._vlm_crop_backend):
+                if b is not None:
+                    try:
+                        b.close()
+                    except Exception:
+                        pass
+            self._ocr_backend = None
+            self._vlm_crop_backend = None
             if self._solver_close is not None:
                 try:
                     self._solver_close()

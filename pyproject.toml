@@ -23,7 +23,8 @@ exam = [
     "python-multipart>=0.0.9",
 ]
 cpu-ocr = [
-    "rapidocr-onnxruntime>=1.4",
+    "rapidocr>=3.0",
+    "onnxruntime>=1.18",
 ]
 
 [dependency-groups]

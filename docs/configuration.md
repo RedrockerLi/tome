@@ -167,13 +167,15 @@ runtime:
 | `services.<name>.startup_timeout_sec` | float | `180` | 启动等待健康就绪的超时秒数 |
 | `services.<name>.shutdown_timeout_sec` | float | `20` | 停止服务等待退出的超时秒数 |
 | `services.<name>.exclusive_gpu` | bool | `true` | 为 `true` 时，切换启动前自动停止其他由 `tome` 托管的独占 GPU 服务 |
-| `ocr.default_backend` | string | `"vlm"` | 默认 OCR 后端：`vlm` 或 `cpu` |
+| `ocr.default_backend` | string | `"cpu"` | 默认 OCR 后端：`cpu`（RapidOCR 极速建流）或 `vlm`（整页视觉模型） |
 | `ocr.max_image_side` | int | `2048` | OCR 预处理图片长边缩放上限（像素） |
-| `ocr.vlm.*` | object | — | VLM 接口参数（`base_url`、`model`、`api_key_env`、`service`、`timeout_sec`、`temperature`、`max_tokens`、`extra_body`） |
-| `ocr.cpu.engine` | string | `"rapidocr"` | CPU OCR 实现引擎（`rapidocr-onnxruntime`） |
+| `ocr.vlm.*` | object | — | VLM 接口参数（`base_url`、`model`、`api_key_env`、`service`、`timeout_sec`（默认 `240`）、`temperature`、`max_tokens`、`extra_body`），同时用于整页 VLM OCR 与框选局部精识 |
+| `ocr.cpu.engine` / `ocr.cpu.package` | string | `"rapidocr"` | CPU OCR 实现引擎与 `tome init` 安装包名（支持 `rapidocr` v3 与 `rapidocr_onnxruntime`） |
 | `exam.host` / `exam.port` | string / int | `"127.0.0.1"` / `8765` | 本机 Web 工作台监听地址与端口 |
-| `exam.solver_service` | string | `"solver_llm"` | 切入推理阶段时自动托管启动的服务名（对应 `services.<name>`） |
-| `exam.auto_switch_after_ocr` | bool | `true` | 批量 OCR 清空后是否自动停 OCR 并预热纯文本推理后端 |
+| `exam.solver_service` | string | `"solver_llm"` | 纯文本推理服务名（对应 `services.<name>`） |
+| `exam.solver_vlm_service` | string | `"solver_vlm"` | 多模态推理服务名（含 `--mmproj`，供附图求解与局部 VLM 精识使用） |
+| `exam.solver_vision_mode` | string | `"auto"` | 看图求解调度策略：`auto`（无图用纯文本，有附图或局部精识自动切至多模态）、`always`（全程多模态）、`off`（仅纯文本） |
+| `exam.auto_switch_after_ocr` | bool | `true` | 批量 OCR 清空后是否自动切换并预热推理后端 |
 | `exam.concurrency` | int | `1` | 考场队列求解并发度 |
 
 ---
