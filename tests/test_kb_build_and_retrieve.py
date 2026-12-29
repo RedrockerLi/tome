@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from tests.helpers import write_minimal_config
 from tome.config import init_kb, load_global_config, load_kb_profile, set_yaml_value
 from tome.embeddings.base import EmbeddingBackend, l2_normalize
 from tome.kb.builder import build_kb
@@ -39,25 +40,7 @@ class HashEmbeddingBackend(EmbeddingBackend):
 
 
 def test_build_incremental_and_hybrid_retrieval(tmp_path: Path) -> None:
-    (tmp_path / "config.yaml").write_text(
-        "models:\n"
-        "  solver_text: mock\n"
-        "  vision: ''\n"
-        "  embedding: emb\n"
-        "  profiles:\n"
-        "    mock:\n"
-        "      kind: chat\n"
-        "      base_url: https://example.com/v1\n"
-        "      model: mock\n"
-        "    emb:\n"
-        "      kind: embedding\n"
-        "      base_url: http://127.0.0.1:3034/v1\n"
-        "      model: mock:v1\n"
-        "runtime:\n"
-        "  kb_root: kb\n"
-        "  runs_dir: runs\n",
-        encoding="utf-8",
-    )
+    write_minimal_config(tmp_path, solver_text="mock")
     gcfg = load_global_config(root=tmp_path)
     profile = init_kb("net_exam", domain="Computer Networks", global_cfg=gcfg)
     set_yaml_value(profile.profile_path, "collections.slides.chunker", "record")

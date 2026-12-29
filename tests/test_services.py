@@ -165,9 +165,11 @@ def test_status_snapshot_does_not_block_during_service_startup(tmp_path: Path) -
     script = tmp_path / "slow_svc.py"
     script.write_text(
         f"import pathlib, signal, sys, time\n"
-        f"time.sleep(0.45)\n"
-        f"pathlib.Path({str(flag)!r}).write_text('ok')\n"
-        f"signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+        f"p = pathlib.Path({str(flag)!r})\n"
+        f"def _stop(*_): p.unlink(missing_ok=True); sys.exit(0)\n"
+        f"signal.signal(signal.SIGTERM, _stop)\n"
+        f"time.sleep(0.25)\n"
+        f"p.write_text('ok')\n"
         f"while True: time.sleep(0.05)\n",
         encoding="utf-8",
     )

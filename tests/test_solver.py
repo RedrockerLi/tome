@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from tests.helpers import write_minimal_config
 from tome.agent.solver import TomeSolver
 from tome.config import LLMProfileConfig, init_kb, load_global_config, load_kb_profile, set_yaml_value
 from tome.kb.builder import build_kb
@@ -52,25 +53,7 @@ class FakeLLM:
 
 
 def _setup_kb(tmp_path: Path, *, calc_enabled: bool = True, max_rounds: int = 4):
-    (tmp_path / "config.yaml").write_text(
-        "models:\n"
-        "  solver_text: fake\n"
-        "  vision: ''\n"
-        "  embedding: emb\n"
-        "  profiles:\n"
-        "    fake:\n"
-        "      kind: chat\n"
-        "      base_url: https://example.com/v1\n"
-        "      model: fake\n"
-        "    emb:\n"
-        "      kind: embedding\n"
-        "      base_url: http://127.0.0.1:3034/v1\n"
-        "      model: mock:v1\n"
-        "runtime:\n"
-        "  kb_root: kb\n"
-        "  runs_dir: runs\n",
-        encoding="utf-8",
-    )
+    write_minimal_config(tmp_path, solver_text="fake")
     gcfg = load_global_config(root=tmp_path)
     profile = init_kb("math_exam", domain="Discrete Math", global_cfg=gcfg)
     set_yaml_value(profile.profile_path, "tools.calculator.enabled", calc_enabled)

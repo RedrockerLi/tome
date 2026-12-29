@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.helpers import write_minimal_config
 from tome.cli import main as cli_main
 from tome.config import (
     get_yaml_value,
@@ -30,28 +31,23 @@ def test_parse_typed_value() -> None:
 
 
 def test_init_and_load_kb_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg_path = tmp_path / "config.yaml"
-    cfg_path.write_text(
-        "models:\n"
-        "  solver_text: demo\n"
-        "  vision: ''\n"
-        "  embedding: emb\n"
-        "  profiles:\n"
-        "    demo:\n"
-        "      kind: chat\n"
-        "      base_url: https://example.com/v1\n"
-        "      model: demo-model\n"
-        "      api_key_env: DEMO_KEY\n"
-        "      service: solver_llm\n"
-        "    emb:\n"
-        "      kind: embedding\n"
-        "      base_url: http://127.0.0.1:3034/v1\n"
-        "      model: qwen3-embedding-0.6b\n"
-        "      service: embedding_local\n"
-        "runtime:\n"
-        "  kb_root: kb\n"
-        "  runs_dir: runs\n",
-        encoding="utf-8",
+    write_minimal_config(
+        tmp_path,
+        profiles={
+            "demo": {
+                "kind": "chat",
+                "base_url": "https://example.com/v1",
+                "model": "demo-model",
+                "api_key_env": "DEMO_KEY",
+                "service": "solver_llm",
+            },
+            "emb": {
+                "kind": "embedding",
+                "base_url": "http://127.0.0.1:3034/v1",
+                "model": "qwen3-embedding-0.6b",
+                "service": "embedding_local",
+            },
+        },
     )
     monkeypatch.setenv("DEMO_KEY", "sk-secret-value")
     gcfg = load_global_config(root=tmp_path)
@@ -93,28 +89,16 @@ def test_init_and_load_kb_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 
 def test_cli_config_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    (tmp_path / "config.yaml").write_text(
-        "models:\n"
-        "  solver_text: a\n"
-        "  vision: a\n"
-        "  embedding: e1\n"
-        "  profiles:\n"
-        "    a:\n"
-        "      kind: chat\n"
-        "      base_url: https://a.example/v1\n"
-        "      model: model-a\n"
-        "    b:\n"
-        "      kind: chat\n"
-        "      base_url: https://b.example/v1\n"
-        "      model: model-b\n"
-        "    e1:\n"
-        "      kind: embedding\n"
-        "      base_url: http://127.0.0.1:3034/v1\n"
-        "      model: emb-1\n"
-        "runtime:\n"
-        "  kb_root: kb\n"
-        "  runs_dir: runs\n",
-        encoding="utf-8",
+    write_minimal_config(
+        tmp_path,
+        solver_text="a",
+        vision="a",
+        embedding="e1",
+        profiles={
+            "a": {"kind": "chat", "base_url": "https://a.example/v1", "model": "model-a"},
+            "b": {"kind": "chat", "base_url": "https://b.example/v1", "model": "model-b"},
+            "e1": {"kind": "embedding", "base_url": "http://127.0.0.1:3034/v1", "model": "emb-1"},
+        },
     )
     monkeypatch.chdir(tmp_path)
     assert cli_main(["kb-init", "bio_exam", "--domain", "Cell Biology"]) == 0

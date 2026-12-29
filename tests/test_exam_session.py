@@ -2,34 +2,20 @@
 
 from __future__ import annotations
 
-import io
-import time
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
-
+from tests.helpers import FakeServiceManager, make_kb_profile, make_png_bytes, wait_until
 from tome.benchmark.schema import load_benchmark
-from tome.config import ExamConfig, KBProfile
+from tome.config import ExamConfig
 from tome.exam import ExamSession, ExamStore
 from tome.models import ChatUsage, SolveResult
 from tome.ocr import DraftBlock, PageDraft
-from tome.services import ServiceManager, ServiceSpec, ServiceStatus
 
-
-def _png_bytes() -> bytes:
-    buf = io.BytesIO()
-    Image.new("RGB", (120, 80), (255, 255, 255)).save(buf, format="PNG")
-    return buf.getvalue()
-
-
-def _wait_until(predicate, timeout: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.02)
-    raise AssertionError("Condition timed out")
+_png_bytes = make_png_bytes
+_wait_until = wait_until
+_FakeServiceManager = FakeServiceManager
+_make_kb_profile = make_kb_profile
 
 
 class _FakeOcrBackend:
@@ -57,37 +43,6 @@ class _FakeOcrBackend:
         pass
 
 
-class _FakeServiceManager(ServiceManager):
-    def __init__(self) -> None:
-        super().__init__(
-            {
-                "ocr_vlm": ServiceSpec(name="ocr_vlm", exclusive_gpu=True),
-                "solver_llm": ServiceSpec(name="solver_llm", exclusive_gpu=True),
-            }
-        )
-        self.actions: list[tuple[str, str]] = []
-        self._running: set[str] = set()
-
-    def switch_to(self, target_name: str) -> ServiceStatus:
-        for active in list(self._running):
-            if active != target_name:
-                self.stop_service(active)
-        if target_name not in self._running:
-            self.actions.append(("start", target_name))
-            self._running.add(target_name)
-        return ServiceStatus(name=target_name, state="running", healthy=True, managed=True)
-
-    def stop_service(self, name: str) -> ServiceStatus:
-        if name in self._running:
-            self._running.remove(name)
-            self.actions.append(("stop", name))
-        return ServiceStatus(name=name, state="stopped", healthy=False, managed=False)
-
-    def stop_all_managed(self) -> None:
-        for name in list(self._running):
-            self.stop_service(name)
-
-
 class _FakeSolver:
     def __init__(self) -> None:
         self.prompts: list[str] = []
@@ -104,17 +59,6 @@ class _FakeSolver:
             elapsed_sec=0.12,
             usage=ChatUsage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
         )
-
-
-def _make_kb_profile(tmp_path: Path) -> KBProfile:
-    kb_dir = tmp_path / "kb" / "demo"
-    kb_dir.mkdir(parents=True, exist_ok=True)
-    return KBProfile(
-        name="demo",
-        domain="Demo Course",
-        kb_dir=kb_dir,
-        profile_path=kb_dir / "profile.yaml",
-    )
 
 
 def test_full_exam_pipeline_auto_switch_clean_context_stale_and_resume(tmp_path: Path) -> None:
@@ -477,22 +421,9 @@ class _CropAwareFakeOcr(_FakeOcrBackend):
         return f"VLM_CROP_TEXT({image_path.name})"
 
 
-class _DualSolverServiceManager(_FakeServiceManager):
-    def __init__(self) -> None:
-        ServiceManager.__init__(
-            self,
-            {
-                "solver_vlm": ServiceSpec(name="solver_vlm", exclusive_gpu=True),
-                "solver_llm": ServiceSpec(name="solver_llm", exclusive_gpu=True),
-            },
-        )
-        self.actions = []
-        self._running = set()
-
-
 def test_global_context_cross_page_stitching_crops_and_vision_service_switch(tmp_path: Path) -> None:
     store = ExamStore(tmp_path / "run_vision")
-    svc = _DualSolverServiceManager()
+    svc = FakeServiceManager()
     ocr = _CropAwareFakeOcr(
         {
             "p1": [

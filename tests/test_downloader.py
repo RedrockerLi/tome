@@ -8,6 +8,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from tests.helpers import write_minimal_config
 from tome.cli import main as cli_main
 from tome.config import load_global_config
 from tome.embeddings.downloader import download_embedding_model
@@ -15,36 +16,19 @@ from tome.embeddings.downloader import download_embedding_model
 
 def _write_cfg(root: Path, payload: bytes, *, sha256: str | None = None, mirrors: list[str] | None = None) -> None:
     digest = sha256 if sha256 is not None else hashlib.sha256(payload).hexdigest()
-    m_list = mirrors or ["https://m1.example", "https://m2.example"]
-    mirrors_yaml = "\n".join(f"      - {m}" for m in m_list)
-    (root / "config.yaml").write_text(
-        "models:\n"
-        "  solver_text: demo\n"
-        "  vision: ''\n"
-        "  embedding: emb\n"
-        "  profiles:\n"
-        "    demo:\n"
-        "      kind: chat\n"
-        "      base_url: https://api.example/v1\n"
-        "      model: demo\n"
-        "    emb:\n"
-        "      kind: embedding\n"
-        "      base_url: http://127.0.0.1:3034/v1\n"
-        "      model: test-emb\n"
-        "downloads:\n"
-        "  embedding:\n"
-        "    model_path: models/embeddings/test.gguf\n"
-        "    repo: org/test-repo\n"
-        "    filename: test.gguf\n"
-        "    revision: main\n"
-        f"    size_bytes: {len(payload)}\n"
-        f'    sha256: "{digest}"\n'
-        "    mirrors:\n"
-        f"{mirrors_yaml}\n"
-        "runtime:\n"
-        "  kb_root: kb\n"
-        "  runs_dir: runs\n",
-        encoding="utf-8",
+    write_minimal_config(
+        root,
+        downloads={
+            "embedding": {
+                "model_path": "models/embeddings/test.gguf",
+                "repo": "org/test-repo",
+                "filename": "test.gguf",
+                "revision": "main",
+                "size_bytes": len(payload),
+                "sha256": digest,
+                "mirrors": mirrors or ["https://m1.example", "https://m2.example"],
+            }
+        },
     )
 
 
