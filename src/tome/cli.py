@@ -14,7 +14,10 @@ import yaml
 from tome.agent import TomeSolver
 from tome.benchmark import run_benchmark
 from tome.config import (
+    DEFAULT_CONFIG_EXAMPLE_PATH,
+    DEFAULT_CONFIG_PATH,
     MODEL_ROLES,
+    find_project_root,
     get_yaml_value,
     init_kb,
     load_global_config,
@@ -41,7 +44,19 @@ def _split_csv(raw: str | None) -> list[str] | None:
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
-    gcfg = load_global_config()
+    project_root = find_project_root()
+    cfg_path = project_root / DEFAULT_CONFIG_PATH
+    cfg_example = project_root / DEFAULT_CONFIG_EXAMPLE_PATH
+    if not cfg_path.exists() and cfg_example.is_file():
+        shutil.copy2(cfg_example, cfg_path)
+        print(
+            f"[init] Created {cfg_path} from {DEFAULT_CONFIG_EXAMPLE_PATH} "
+            "(customize models/services for your machine)."
+        )
+    elif cfg_path.exists():
+        print(f"[init] Existing {DEFAULT_CONFIG_PATH} preserved: {cfg_path}")
+
+    gcfg = load_global_config(root=project_root)
     gcfg.kb_root.mkdir(parents=True, exist_ok=True)
     gcfg.runs_dir.mkdir(parents=True, exist_ok=True)
     (gcfg.root / "models" / "embeddings").mkdir(parents=True, exist_ok=True)

@@ -106,18 +106,25 @@ def test_download_sha256_mismatch_removes_part(tmp_path: Path) -> None:
     assert not dest.exists()
 
 
-def test_cli_init_creates_env_without_overwriting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _write_cfg(tmp_path, b"abc")
+def test_cli_init_creates_config_and_env_without_overwriting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "config.example.yaml").write_text(
+        "models:\n  profiles: {}\nruntime:\n  kb_root: kb\n  runs_dir: runs\n",
+        encoding="utf-8",
+    )
     (tmp_path / ".env.example").write_text("OPENAI_API_KEY=\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
 
-    assert cli_main(["init", "--skip-model"]) == 0
+    assert cli_main(["init", "--skip-model", "--skip-ocr"]) == 0
+    cfg_file = tmp_path / "config.yaml"
     env_file = tmp_path / ".env"
+    assert cfg_file.is_file()
     assert env_file.is_file()
     assert (tmp_path / "models" / "embeddings").is_dir()
     assert (tmp_path / "kb").is_dir()
     assert (tmp_path / "runs").is_dir()
 
+    cfg_file.write_text("models:\n  solver_text: custom\n  profiles: {}\n", encoding="utf-8")
     env_file.write_text("OPENAI_API_KEY=keep-me\n", encoding="utf-8")
-    assert cli_main(["init", "--skip-model"]) == 0
+    assert cli_main(["init", "--skip-model", "--skip-ocr"]) == 0
+    assert "solver_text: custom" in cfg_file.read_text(encoding="utf-8")
     assert env_file.read_text(encoding="utf-8") == "OPENAI_API_KEY=keep-me\n"

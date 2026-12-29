@@ -115,3 +115,18 @@ def test_cli_config_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ca
     assert load_global_config(root=tmp_path).role_profile_name("solver_text") == "b"
     assert cli_main(["config", "use-model", "vision", "b"]) == 0
     assert load_global_config(root=tmp_path).role_profile_name("vision") == "b"
+
+
+def test_missing_config_raises_and_example_config_is_valid(tmp_path: Path) -> None:
+    (tmp_path / "config.example.yaml").write_text("models:\n  profiles: {}\n", encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match=r"cp config\.example\.yaml config\.yaml"):
+        load_global_config(root=tmp_path)
+
+    repo_root = Path(__file__).resolve().parents[1]
+    example_path = repo_root / "config.example.yaml"
+    assert example_path.is_file()
+    gcfg = load_global_config(root=repo_root, config_file=example_path)
+    assert resolve_llm_profile(gcfg, role="solver_text").name == "local-text"
+    assert resolve_llm_profile(gcfg, role="vision").name == "local-vision"
+    assert resolve_embedding_profile(gcfg).name == "qwen3-embedding"
+    assert {"solver_llm", "solver_vlm", "embedding_local"} <= set(gcfg.services)

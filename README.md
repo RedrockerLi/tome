@@ -40,6 +40,7 @@ tome init
 ```
 
 `tome init` 执行以下操作：
+- 若 `config.yaml` 不存在，从 `config.example.yaml` 复制生成 `config.yaml`（已有 `config.yaml` 保持不变）；
 - 创建 `kb/`、`runs/`、`models/embeddings/` 目录；
 - 若 `.env` 不存在，从 `.env.example` 复制生成 `.env`（已有 `.env` 保持不变）；
 - 检查 `llama-server` 是否可用，并按 `config.yaml` 中 `downloads.embedding` 的镜像源自动下载并校验 `Qwen3-Embedding-0.6B-Q8_0.gguf`（支持 HTTP 206 断点续传与 SHA256 校验；本地已有合法文件则直接跳过）；
@@ -54,6 +55,8 @@ tome init
 - `--force`：强制重新下载/重新安装。
 
 ### 3. 配置模型与本地服务
+
+仓库仅提供通用模板 `config.example.yaml`，本机真实配置 `config.yaml` 已加入 `.gitignore`。可通过 `tome init` 自动生成或手动执行 `cp config.example.yaml config.yaml`，再按本机模型路径与端口修改。
 
 `config.yaml` 使用统一的两层结构：
 - `models`：定义纯文本解题（`solver_text`）、多模态（`vision`）和向量检索（`embedding`）三个角色及其 Profile（`base_url`、`model`、`api_key_env`、可选绑定本地服务 `service`）；
@@ -254,3 +257,7 @@ python3 -m pytest -v
 - [解题引擎与工具系统](docs/solver-and-tools.md)：单块题面解析、不定项校验、`TomeSolver` 循环、`search_knowledge` 与安全计算器扩展
 - [Benchmark 评测与数据格式](docs/benchmark.md)：JSONL Schema、并发/重试/续跑参数、错误分类与报告产物
 - [CLI 与开发参考](docs/cli-reference.md)：全部子命令速查、典型流程与源码模块索引
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。

@@ -1,0 +1,128 @@
+# Copy this file to config.yaml (or run `tome init`) and adjust model endpoints,
+# local service commands, and hardware flags for your machine.
+# config.yaml is gitignored so machine-specific settings stay local.
+
+models:
+  solver_text: local-text
+  vision: local-vision
+  embedding: qwen3-embedding
+  profiles:
+    local-text:
+      kind: chat
+      base_url: http://127.0.0.1:3033/v1
+      model: local-model
+      api_key_env: ""
+      service: solver_llm
+      timeout_sec: 120.0
+      max_retries: 5
+      temperature: 0.0
+      max_tokens: 32768
+      extra_body: {}
+
+    local-vision:
+      kind: chat
+      base_url: http://127.0.0.1:3033/v1
+      model: local-model
+      api_key_env: ""
+      service: solver_vlm
+      timeout_sec: 240.0
+      max_retries: 5
+      temperature: 0.0
+      max_tokens: 32768
+      extra_body: {}
+
+    # Example remote OpenAI-compatible API profile (set OPENAI_API_KEY in .env)
+    openai-compat:
+      kind: chat
+      base_url: https://api.openai.com/v1
+      model: gpt-4o-mini
+      api_key_env: OPENAI_API_KEY
+      service: ""
+      timeout_sec: 120.0
+      max_retries: 5
+      temperature: 0.0
+      max_tokens: 16384
+      extra_body: {}
+
+    qwen3-embedding:
+      kind: embedding
+      base_url: http://127.0.0.1:3034/v1
+      model: qwen3-embedding-0.6b
+      api_key_env: ""
+      service: embedding_local
+      timeout_sec: 180.0
+      max_retries: 3
+      batch_size: 8
+      max_batch_chars: 4500
+
+services:
+  solver_vlm:
+    start_command: >-
+      llama-server
+      -m /path/to/your/model.gguf
+      --mmproj /path/to/your/mmproj.gguf
+      --alias local-model
+      -c 65536 -np 1
+      --host 127.0.0.1 --port 3033
+    stop_command: ""
+    health_url: http://127.0.0.1:3033/health
+    startup_timeout_sec: 180.0
+    shutdown_timeout_sec: 20.0
+    exclusive_gpu: true
+
+  solver_llm:
+    start_command: >-
+      llama-server
+      -m /path/to/your/model.gguf
+      --no-mmproj
+      --alias local-model
+      -c 65536 -np 1
+      --host 127.0.0.1 --port 3033
+    stop_command: ""
+    health_url: http://127.0.0.1:3033/health
+    startup_timeout_sec: 180.0
+    shutdown_timeout_sec: 20.0
+    exclusive_gpu: true
+
+  embedding_local:
+    start_command: >-
+      llama-server
+      -m models/embeddings/Qwen3-Embedding-0.6B-Q8_0.gguf
+      --alias qwen3-embedding-0.6b
+      --embedding --pooling last --no-webui
+      -c 8192 -b 8192 -ub 8192 -np 1 -ngl 0
+      --host 127.0.0.1 --port 3034
+    stop_command: ""
+    health_url: http://127.0.0.1:3034/health
+    startup_timeout_sec: 90.0
+    shutdown_timeout_sec: 15.0
+    exclusive_gpu: false
+
+runtime:
+  kb_root: kb
+  runs_dir: runs
+
+ocr:
+  default_backend: cpu
+  max_image_side: 2048
+  cpu:
+    engine: rapidocr
+    package: rapidocr
+
+exam:
+  host: 127.0.0.1
+  port: 8765
+  auto_switch_after_ocr: true
+  concurrency: 1
+
+downloads:
+  embedding:
+    model_path: models/embeddings/Qwen3-Embedding-0.6B-Q8_0.gguf
+    repo: Qwen/Qwen3-Embedding-0.6B-GGUF
+    filename: Qwen3-Embedding-0.6B-Q8_0.gguf
+    revision: main
+    size_bytes: 639150592
+    sha256: 06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439
+    mirrors:
+      - https://hf-mirror.com
+      - https://huggingface.co

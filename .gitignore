@@ -11,10 +11,11 @@ build/
 .coverage
 htmlcov/
 
-# Secrets & Local Env
+# Secrets & Local Config
 .env
 .env.*
 !.env.example
+/config.yaml
 
 # Project Data, Models & Run Outputs
 /kb/

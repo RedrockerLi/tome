@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 from tome.services.manager import ServiceSpec
 
 DEFAULT_CONFIG_PATH = "config.yaml"
+DEFAULT_CONFIG_EXAMPLE_PATH = "config.example.yaml"
 DEFAULT_KB_ROOT = "kb"
 DEFAULT_RUNS_DIR = "runs"
 
@@ -238,7 +239,11 @@ class KBProfile:
 def find_project_root(start: Path | None = None) -> Path:
     base = (start or Path.cwd()).resolve()
     for candidate in (base, *base.parents):
-        if (candidate / "pyproject.toml").is_file() or (candidate / DEFAULT_CONFIG_PATH).is_file():
+        if (
+            (candidate / "pyproject.toml").is_file()
+            or (candidate / DEFAULT_CONFIG_PATH).is_file()
+            or (candidate / DEFAULT_CONFIG_EXAMPLE_PATH).is_file()
+        ):
             return candidate
     return base
 
@@ -372,6 +377,19 @@ def load_global_config(root: Path | None = None, config_file: Path | None = None
         load_dotenv(env_file, override=False)
 
     cfg_path = (config_file or (project_root / DEFAULT_CONFIG_PATH)).resolve()
+    if not cfg_path.is_file():
+        example_path = project_root / DEFAULT_CONFIG_EXAMPLE_PATH
+        if config_file is None and example_path.is_file():
+            raise FileNotFoundError(
+                f"Config file not found: {cfg_path}\n"
+                f"Create it from the example template first:\n"
+                f"  cp {DEFAULT_CONFIG_EXAMPLE_PATH} {DEFAULT_CONFIG_PATH}\n"
+                f"Or run `tome init` to initialize the workspace."
+            )
+        raise FileNotFoundError(
+            f"Config file not found: {cfg_path}. "
+            f"Copy {DEFAULT_CONFIG_EXAMPLE_PATH} to {DEFAULT_CONFIG_PATH} or pass a valid config file."
+        )
     raw = _read_yaml(cfg_path)
 
     runtime = raw.get("runtime") if isinstance(raw.get("runtime"), dict) else {}

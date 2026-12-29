@@ -6,6 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "tome"
 version = "0.1.0"
 description = "Domain-agnostic LLM + RAG problem-solving harness with hybrid retrieval, tool calling, and benchmarking."
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",

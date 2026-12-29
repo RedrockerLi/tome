@@ -4,8 +4,8 @@
 
 | 文件 | 作用范围 | 是否入库 |
 | --- | --- | --- |
-| `.env` | 敏感凭据（API Key） | 否（已忽略） |
-| `config.yaml` | 全局配置：统一模型 Profile 与角色绑定、本地服务命令、OCR/工作台偏好、默认下载清单 | 是 |
+| `.env` | 敏感凭据（API Key） | 否（已忽略，仓库仅提供 `.env.example`） |
+| `config.yaml` | 全局配置：统一模型 Profile 与角色绑定、本地服务命令、OCR/工作台偏好、默认下载清单 | 否（已忽略，仓库仅提供 `config.example.yaml`） |
 | `kb/<name>/profile.yaml` | 单学科知识库配置：集合与切分器、工具开关与门控词、检索参数、提示词、同义词 | 否（`/kb/` 已整体忽略） |
 
 ---
@@ -26,6 +26,8 @@ EMBEDDING_API_KEY=sk-your-embedding-key
 ---
 
 ## 2. 全局配置：`config.yaml`
+
+仓库仅版本化模板文件 `config.example.yaml`，本机真实配置 `config.yaml` 已加入 `.gitignore`。首次使用前运行 `tome init` 或执行 `cp config.example.yaml config.yaml` 生成本地配置；若缺少 `config.yaml`，加载全局配置时会直接报错并提示复制模板。
 
 ### 完整示例
 
