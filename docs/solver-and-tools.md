@@ -126,13 +126,13 @@ registry.register(
 
 ```bash
 # 直接传入题目文本
-tome solve --kb operating_systems "关于虚拟内存分页机制，下列正确的是？\nA. 按需分页\nB. 无需页表"
+tome solve --kb gpu_exam "关于 CUDA 共享内存 Bank Conflict，下列正确的是？\nA. 同址广播不产生冲突\nB. 任意步长均无冲突"
 
 # 从文件读取完整题目，默认流式输出并指定模型 profile
-tome solve --kb operating_systems --file question.txt --llm openai-default
+tome solve --kb gpu_exam --file question.txt --llm openai-default
 
 # 关闭流式输出
-tome solve --kb operating_systems --file question.txt --llm openai-default --no-stream
+tome solve --kb gpu_exam --file question.txt --llm openai-default --no-stream
 ```
 
 标准输出打印最终答案；标准错误打印工具调用轨迹、`status`、`pick`、`tool_rounds`、`tool_calls`、`tokens`、`elapsed` 与引用来源列表。

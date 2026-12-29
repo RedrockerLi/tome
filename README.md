@@ -75,7 +75,7 @@ tome config set embedding.openai_api.model text-embedding-3-small
 ### 1. 初始化新学科知识库
 
 ```bash
-tome kb-init operating_systems --domain "操作系统"
+tome kb-init gpu_exam --domain "GPU 架构与编程"
 ```
 
 将源文档放入 `kb/<name>/sources/`（支持 `.md`、`.txt`、`.pdf`、`.epub`、`.jsonl`）。一级子目录名即 Collection 名；根目录文件默认归入 `general`。
@@ -106,13 +106,13 @@ tome kb-init operating_systems --domain "操作系统"
 
 ```bash
 # 增量构建（按内容哈希复用未变更向量，仅嵌入新增或修改的切片）
-tome build --kb operating_systems
+tome build --kb gpu_exam
 
 # 强制全量重建
-tome build --kb operating_systems --full
+tome build --kb gpu_exam --full
 
 # 临时指定 Embedding 后端
-tome build --kb operating_systems --embedding-backend openai_api
+tome build --kb gpu_exam --embedding-backend openai_api
 ```
 
 产物位于 `kb/<name>/index/`：`kb.sqlite3`（正文与 FTS5 索引）、`vectors.npz`（L2 归一化 `float16` 矩阵）、`manifest.json`。
@@ -120,9 +120,9 @@ tome build --kb operating_systems --embedding-backend openai_api
 ### 4. 检索验证
 
 ```bash
-tome search --kb operating_systems "虚拟内存 多级页表 缺页中断" --top-k 5
-tome search --kb operating_systems "银行家算法 安全序列 死锁避免" --collection methods --top-k 3
-tome search --kb operating_systems "关键词" --lexical-only --json
+tome search --kb gpu_exam "共享内存 Bank Conflict 填充" --top-k 5
+tome search --kb gpu_exam "理论占用率 Occupancy 寄存器受限" --collection methods --top-k 3
+tome search --kb gpu_exam "关键词" --lexical-only --json
 ```
 
 ## 单题求解与工具配置
@@ -133,10 +133,10 @@ tome search --kb operating_systems "关键词" --lexical-only --json
 
 ```bash
 # 直接传题目文本
-tome solve --kb operating_systems "关于虚拟内存分页机制的说法，下列正确的是？\nA. ...\nB. ..."
+tome solve --kb gpu_exam "关于 CUDA 共享内存 Bank Conflict 的说法，下列正确的是？\nA. ...\nB. ..."
 
 # 从文件读取题目并指定 LLM profile（默认启用流式输出，可传 --no-stream 关闭）
-tome solve --kb operating_systems --file question.txt --llm openai-default
+tome solve --kb gpu_exam --file question.txt --llm openai-default
 ```
 
 ### 命令行修改配置
@@ -144,11 +144,11 @@ tome solve --kb operating_systems --file question.txt --llm openai-default
 ```bash
 # 查看全局或指定知识库配置
 tome config show
-tome config show --kb operating_systems
+tome config show --kb gpu_exam
 tome config show --key tools
 
 # 修改任意点分配置键（自动推断 bool / int / float / JSON / str）
-tome config set retrieval.prefetch_top_k 10 --kb operating_systems
+tome config set retrieval.prefetch_top_k 10 --kb gpu_exam
 tome config set llm_profiles.openai-default.model gpt-4o-mini
 
 # 开关工具（修改全局 config.yaml，例如开启/关闭安全数学计算器）
@@ -208,22 +208,22 @@ tome exam --kb gpu_exam --resume runs/exam_gpu_exam_20261229_150000
 
 ```bash
 # 仅校验题库、索引与配置（不调用 LLM）
-tome bench --kb operating_systems --dataset kb/operating_systems/benchmarks/os_bench.jsonl --dry-run
+tome bench --kb gpu_exam --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl --dry-run
 
 # 并发运行（支持按 suite / tag / limit 过滤与可重试错误自动重试）
-tome bench --kb operating_systems \
-  --dataset kb/operating_systems/benchmarks/os_bench.jsonl \
+tome bench --kb gpu_exam \
+  --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl \
   --llm openai-default \
   --suites midterm,final \
-  --tags 内存管理 \
+  --tags 共享内存 \
   --limit 50 \
   --concurrency 4 \
   --max-retries 2
 
 # 断点续跑
-tome bench --kb operating_systems \
-  --dataset kb/operating_systems/benchmarks/os_bench.jsonl \
-  --resume runs/operating_systems_20261227_210000
+tome bench --kb gpu_exam \
+  --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl \
+  --resume runs/gpu_exam_20261227_210000
 ```
 
 每次运行结果写入 `runs/<kb>_<timestamp>/`：

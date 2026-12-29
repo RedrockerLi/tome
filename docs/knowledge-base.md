@@ -7,7 +7,7 @@
 ## 1. 目录结构与动态 Collection
 
 ```text
-kb/operating_systems/
+kb/gpu_exam/
 ├── profile.yaml         # 集合配置、检索权重、工具开关与同义词
 ├── sources/
 │   ├── slides/          # Collection: slides
@@ -40,17 +40,16 @@ kb/operating_systems/
 支持 `## <id> | <标题>` 格式：
 
 ```markdown
-# 操作系统计算方法卡
+# GPU 架构与编程计算方法卡
 
-## banker | 银行家算法安全性检查
+## occupancy | SM 理论占用率计算
 
-设可用向量为 Work = Available，按顺序寻找 Need_i <= Work 的未完成进程。
-找到后回收其 Allocation_i 到 Work 并标记 Finish_i = true；全部完成则存在安全序列。
+分别按线程上限、块数上限、寄存器总量与共享内存总量求单 SM 可驻留最大块数，取四者最小值作为实际驻留块数；
+理论占用率 = (驻留块数 × 每块 Warp 数) / SM 最大 Warp 数。
 
-## eat | 有效访问时间 EAT
+## bank_conflict | 32-Bank 步长冲突路数
 
-设 TLB 命中率为 h、TLB 访问时间为 t、内存访问时间为 m（单级页表）。
-EAT = h(t + m) + (1 - h)(t + 2m)。
+32-bit 模式下线程 t 访问 `sdata[t * s]` 落入 Bank `(t * s) mod 32`，冲突路数等于 `gcd(s, 32)`。
 ```
 
 若单张卡片超过 `max_section_chars`，自动按滑窗再切分为 `(1/N)`、`(2/N)` 子片，共享同一 `doc_id`。
@@ -62,7 +61,7 @@ EAT = h(t + m) + (1 - h)(t + 2m)。
 适用于已结构化的切片数据。每行一条 JSON 对象：
 
 ```json
-{"id": "os-ch3-12", "doc_id": "os_slides_ch3", "seq": 12, "title": "多级页表", "body": "二级页表将页表自身再次分页，减少连续内存占用。", "source": "第3章课件 P12", "meta": {"chapter": 3}}
+{"id": "gpu-ch5-12", "doc_id": "gpu_slides_ch5", "seq": 12, "title": "共享内存 Bank 填充", "body": "将 tile[32][32] 扩展为 tile[32][33] 可使列访问步长为 33，因 gcd(33, 32) = 1 而消除 32-way Bank Conflict。", "source": "第5章课件 P12", "meta": {"chapter": 5}}
 ```
 
 | 字段 | 必填 | 说明 |
@@ -80,13 +79,13 @@ EAT = h(t + m) + (1 - h)(t + 2m)。
 
 ```bash
 # 增量构建（默认）：按内容哈希复用已有向量，仅嵌入新增或变更块
-tome build --kb operating_systems
+tome build --kb gpu_exam
 
 # 强制全量重建
-tome build --kb operating_systems --full
+tome build --kb gpu_exam --full
 
 # 临时覆盖 Embedding 后端
-tome build --kb operating_systems --embedding-backend openai_api
+tome build --kb gpu_exam --embedding-backend openai_api
 ```
 
 **增量机制**：
@@ -130,11 +129,11 @@ score(d) = (lexical_weight * col_weight) / (rrf_k + rank_lex)
 
 ```bash
 # 全库混合检索
-tome search --kb operating_systems "虚拟内存 多级页表 缺页中断" --top-k 5
+tome search --kb gpu_exam "共享内存 Bank Conflict 填充" --top-k 5
 
 # 限定单个集合检索
-tome search --kb operating_systems "银行家算法 安全序列" --collection methods --top-k 3
+tome search --kb gpu_exam "理论占用率 Occupancy 寄存器受限" --collection methods --top-k 3
 
 # 纯词法检索（不启动 Embedding 模型）+ JSON 输出
-tome search --kb operating_systems "信号量 PV 操作" --lexical-only --json
+tome search --kb gpu_exam "控制流发散 SIMT 栈" --lexical-only --json
 ```

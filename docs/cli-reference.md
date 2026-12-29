@@ -73,18 +73,18 @@ tome config use-llm <profile_name>
 tome init
 
 # 新建知识库并放入文档
-tome kb-init operating_systems --domain "操作系统"
-# 将课件、笔记、教材、公式卡放入 kb/operating_systems/sources/<collection>/
+tome kb-init gpu_exam --domain "GPU 架构与编程"
+# 将课件、笔记、教材、公式卡放入 kb/gpu_exam/sources/<collection>/
 
 # 建库与检索验证
-tome build --kb operating_systems --full
-tome search --kb operating_systems "虚拟内存 多级页表" --top-k 5
+tome build --kb gpu_exam --full
+tome search --kb gpu_exam "共享内存 Bank Conflict" --top-k 5
 
 # 配置 LLM 并跑评测冒烟
 tome config set llm_profiles.openai-default.model qwen4-35b-a3b
 tome config set llm_profiles.openai-default.max_tokens 16384
-tome bench --kb operating_systems --dataset kb/operating_systems/benchmarks/os_bench.jsonl --dry-run
-tome bench --kb operating_systems --dataset kb/operating_systems/benchmarks/os_bench.jsonl --limit 5 --concurrency 2
+tome bench --kb gpu_exam --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl --dry-run
+tome bench --kb gpu_exam --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl --limit 5 --concurrency 2
 ```
 
 ---

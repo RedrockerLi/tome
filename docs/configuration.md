@@ -182,42 +182,38 @@ runtime:
 
 ## 3. 知识库配置：`kb/<name>/profile.yaml`
 
-执行 `tome kb-init operating_systems --domain "操作系统"` 后自动生成模板文件，并创建 `sources/`、`index/`、`benchmarks/` 目录。
+执行 `tome kb-init gpu_exam --domain "GPU 架构与编程"` 后自动生成模板文件，并创建 `sources/`、`index/`、`benchmarks/` 目录。
 
 ### 完整示例
 
 ```yaml
-name: operating_systems
-domain: 操作系统（进程管理 / 内存管理 / 文件系统 / I/O 与死锁）
+name: gpu_exam
+domain: GPU 架构与编程（CUDA / Triton / OpenCL / CANN / 具身智能）
 query_instruction: "Instruct: Given an exam question, retrieve the most relevant lecture slides, notes, textbooks, and method cards.\nQuery: "
 
 collections:
   slides:
-    chunker: page
-    chunk_size: 1400
-    overlap: 120
+    chunker: record
     neighbor_window: 1
     weight: 1.05
-    description: 课程课件逐页内容
+    description: 课程课件逐页内容（含页码顺序）
   notes:
     chunker: record
     neighbor_window: 0
     weight: 1.08
-    description: 复习笔记与考点总结
+    description: 课程复习笔记与考点总结
   textbooks:
-    chunker: sliding
-    chunk_size: 900
-    overlap: 120
+    chunker: record
     neighbor_window: 1
     weight: 0.95
-    description: 参考教材正文
+    description: 参考教材与官方文档（CUDA / PMPP / V100 / CANN 等）
   methods:
     chunker: section
     heading_level: 2
     max_section_chars: 3000
     neighbor_window: 0
     weight: 1.15
-    description: 公式卡与算法推演步骤卡
+    description: 专项计算公式卡、代码推理方法卡与高频易错辨析卡
 
 retrieval:
   prefetch_enabled: true
@@ -237,10 +233,10 @@ agent:
   open_system_prompt: ""
 
 synonyms:
-  - [virtual memory, 虚拟内存, 虚存]
-  - [page fault, 缺页, 缺页中断]
-  - [deadlock, 死锁]
-  - [semaphore, 信号量]
+  - [warp, warps, 线程束]
+  - [occupancy, 占用率, 驻留率]
+  - [sharedmemory, 共享内存, 共享存储器]
+  - [bankconflict, bank冲突, 存储体冲突]
 ```
 
 ### 字段说明
@@ -304,12 +300,12 @@ synonyms:
 # 查看配置
 tome config show
 tome config show --key llm_profiles
-tome config show --kb operating_systems
+tome config show --kb gpu_exam
 tome config show --key tools
 
 # 设置点分键（不传 --kb 修改 config.yaml，传 --kb 修改对应 profile.yaml）
 tome config set llm_profiles.openai-default.max_tokens 16384
-tome config set retrieval.prefetch_top_k 10 --kb operating_systems
+tome config set retrieval.prefetch_top_k 10 --kb gpu_exam
 tome config set tools.calculator.enabled true
 
 # 开关工具（修改全局 config.yaml 中的 tools.<tool_name>.enabled）

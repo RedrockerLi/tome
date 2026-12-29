@@ -27,19 +27,19 @@
 最小选择题：
 
 ```json
-{"id": "os-01", "question": "下列关于缺页中断的说法正确的是？", "options": ["由硬件和操作系统协同处理", "属于正常返回不重新执行指令", "必然导致进程终止", "只有单级页表会产生缺页"], "answer": "A"}
+{"id": "gpu-01", "question": "下列关于 CUDA 共享内存 Bank Conflict 的说法正确的是？", "options": ["同周期内同一 Warp 访问同一 Bank 的同一 32 位字地址会触发广播且不产生冲突", "任意步长访问均无冲突", "共享内存无法由线程块内线程共享", "填充 2 列 tile[32][34] 可完全消除列访问冲突"], "answer": "A"}
 ```
 
 多选/不定项 + 完整字段：
 
 ```json
-{"id": "os-02", "suite": "midterm", "kind": "choice", "points": 2.0, "tags": ["内存管理", "分页"], "question": "某系统采用 32 位虚拟地址、4 KiB 页面、每页表项 4 B。\n\n关于二级页表说法正确的有？", "options": ["页内偏移占 12 位", "一级页表与二级页表各占 10 位", "单个二级页表大小恰好为 4 KiB", "所有进程必须始终驻留全部二级页表"], "answer": "ABC", "meta": {"source": "2024期中"}}
+{"id": "gpu-02", "suite": "midterm", "kind": "choice", "points": 2.0, "tags": ["共享内存", "异步传输"], "question": "关于 CUDA 异步拷贝 cudaMemcpyAsync 与页锁定内存，说法正确的有？", "options": ["使用 cudaHostAlloc 分配页锁定内存配合非默认流可实现异步 DMA", "使用 malloc 分配的可分页内存通常退化为同步阻塞", "核函数启动相对主机端是异步的", "cudaMemcpyAsync 返回后主机无需同步即可读取最终结果"], "answer": "ABC", "meta": {"source": "2026模拟卷"}}
 ```
 
 开放题（暂不自动判分，报告中标记 `needs_manual_grade`）：
 
 ```json
-{"id": "os-open-01", "suite": "essay", "kind": "open", "points": 5.0, "tags": ["死锁"], "question": "简述银行家算法与死锁检测算法的区别。", "answer": "银行家算法在分配前进行安全性预判以避免进入不安全状态；死锁检测允许分配并定期检查资源分配图是否存在环或可简化序列。"}
+{"id": "gpu-open-01", "suite": "essay", "kind": "open", "points": 5.0, "tags": ["SIMT"], "question": "简述传统栈式 SIMT 架构与 Volta 独立线程调度（ITS）在自旋锁场景下的行为差异。", "answer": "传统栈式 SIMT 受 LIFO 约束，若自旋线程位于栈顶且获锁线程压在栈下会永久死锁；Volta ITS 为每线程维护独立 PC 与状态，可时间交错调度至获锁线程完成解锁。"}
 ```
 
 ---
@@ -48,24 +48,24 @@
 
 ```bash
 # 1. 干跑校验（校验数据集、索引、工具开关与 API Key 是否存在，不调用 LLM）
-tome bench --kb operating_systems --dataset kb/operating_systems/benchmarks/os_bench.jsonl --dry-run
+tome bench --kb gpu_exam --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl --dry-run
 
 # 2. 小样本冒烟
-tome bench --kb operating_systems --dataset kb/operating_systems/benchmarks/os_bench.jsonl --limit 5 --concurrency 2
+tome bench --kb gpu_exam --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl --limit 5 --concurrency 2
 
 # 3. 按分组/标签并发评测
-tome bench --kb operating_systems \
-  --dataset kb/operating_systems/benchmarks/os_bench.jsonl \
+tome bench --kb gpu_exam \
+  --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl \
   --llm openai-default \
   --suites midterm,final \
-  --tags 内存管理,分页 \
+  --tags 共享内存,全局内存 \
   --concurrency 4 \
   --max-retries 2
 
 # 4. 断点续跑（跳过已完成题目，自动重跑 retryable_error 并覆盖旧错误行）
-tome bench --kb operating_systems \
-  --dataset kb/operating_systems/benchmarks/os_bench.jsonl \
-  --resume runs/operating_systems_20261227_210000
+tome bench --kb gpu_exam \
+  --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl \
+  --resume runs/gpu_exam_20261227_210000
 ```
 
 | 参数 | 说明 | 默认值 |
