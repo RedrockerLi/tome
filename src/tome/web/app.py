@@ -1,0 +1,386 @@
+"""Thin FastAPI + SSE web adapter for the streaming exam pipeline."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import queue
+import threading
+import webbrowser
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Body, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from tome.exam import ExamSession
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def _handle_session_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, KeyError):
+        return HTTPException(status_code=404, detail=str(exc.args[0] if exc.args else exc))
+    if isinstance(exc, ValueError):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, RuntimeError):
+        return HTTPException(status_code=409, detail=str(exc))
+    return HTTPException(status_code=500, detail=str(exc))
+
+
+def create_exam_app(session: ExamSession, *, close_on_shutdown: bool = False) -> FastAPI:
+    """Create a thin FastAPI application wrapping an ExamSession."""
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            if close_on_shutdown:
+                session.close()
+
+    app = FastAPI(title="tome exam", lifespan=_lifespan)
+    if _STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+
+    @app.get("/")
+    async def index() -> FileResponse:
+        return FileResponse(_STATIC_DIR / "index.html")
+
+    @app.get("/api/state")
+    async def get_state(probe: bool = Query(default=False)) -> dict[str, Any]:
+        return session.snapshot(probe_services=probe)
+
+    @app.get("/api/events")
+    async def stream_events() -> StreamingResponse:
+        sub_q = session.subscribe()
+
+        async def _gen():
+            try:
+                init_payload = {"event": "snapshot", "state": session.snapshot(probe_services=False)}
+                yield f"data: {json.dumps(init_payload, ensure_ascii=False)}\n\n"
+                idle_ticks = 0
+                while True:
+                    try:
+                        ev = sub_q.get_nowait()
+                        idle_ticks = 0
+                        yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    except queue.Empty:
+                        idle_ticks += 1
+                        if idle_ticks >= 200:  # ~10s heartbeat
+                            idle_ticks = 0
+                            yield ": keepalive\n\n"
+                        await asyncio.sleep(0.05)
+            finally:
+                session.unsubscribe(sub_q)
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.get("/api/images/{image_id}")
+    async def get_image(image_id: str) -> FileResponse:
+        try:
+            path = session.get_image_path(image_id)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="图片文件不存在")
+        return FileResponse(path)
+
+    @app.post("/api/images")
+    async def upload_images(files: list[UploadFile] = File(...)) -> dict[str, Any]:
+        loaded: list[tuple[str, bytes]] = []
+        for uf in files:
+            data = await uf.read()
+            if data:
+                loaded.append((uf.filename or "page.png", data))
+        if not loaded:
+            raise HTTPException(status_code=400, detail="未接收到有效图片文件")
+        added = session.add_images(loaded)
+        return {"added": added, "state": session.snapshot()}
+
+    @app.put("/api/images/order")
+    async def reorder_images(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        ordered_ids = payload.get("ordered_ids")
+        if not isinstance(ordered_ids, list):
+            raise HTTPException(status_code=400, detail="ordered_ids 必须为数组")
+        images = session.reorder_images([str(x) for x in ordered_ids])
+        return {"images": images, "state": session.snapshot()}
+
+    @app.delete("/api/images/{image_id}")
+    async def delete_image(image_id: str) -> dict[str, Any]:
+        try:
+            session.remove_image(image_id)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"ok": True, "state": session.snapshot()}
+
+    @app.post("/api/ocr/backend")
+    async def set_ocr_backend(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            state = session.set_ocr_backend(str(payload.get("backend") or ""))
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"state": state}
+
+    @app.post("/api/ocr/start")
+    async def start_ocr(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        raw_ids = (payload or {}).get("image_ids")
+        image_ids = [str(x) for x in raw_ids] if isinstance(raw_ids, list) else None
+        try:
+            state = session.start_ocr_batch(image_ids=image_ids)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"state": state}
+
+    @app.post("/api/phase/switch-solver")
+    async def switch_solver() -> dict[str, Any]:
+        try:
+            state = session.trigger_switch_to_solver()
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"state": state}
+
+    @app.post("/api/phase/switch-ocr")
+    async def switch_ocr() -> dict[str, Any]:
+        try:
+            state = session.trigger_switch_to_ocr()
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"state": state}
+
+    @app.post("/api/contexts")
+    async def create_context(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        body = payload or {}
+        after = body.get("after")
+        after_entry = (
+            (str(after["kind"]), str(after["id"]))
+            if isinstance(after, dict) and after.get("kind") and after.get("id")
+            else None
+        )
+        ctx = session.create_context(
+            content=str(body.get("content") or ""),
+            title=str(body.get("title") or ""),
+            after_entry=after_entry,
+        )
+        return {"context": ctx, "state": session.snapshot()}
+
+    @app.patch("/api/contexts/{context_id}")
+    async def update_context(context_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            ctx = session.update_context(
+                context_id,
+                content=str(payload["content"]) if "content" in payload else None,
+                title=str(payload["title"]) if "title" in payload else None,
+            )
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"context": ctx, "state": session.snapshot()}
+
+    @app.delete("/api/contexts/{context_id}")
+    async def delete_context(context_id: str) -> dict[str, Any]:
+        try:
+            session.delete_context(context_id)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"ok": True, "state": session.snapshot()}
+
+    @app.post("/api/contexts/{context_id}/rerun-stale")
+    async def rerun_context_stale(
+        context_id: str,
+        payload: dict[str, Any] | None = Body(default=None),
+    ) -> dict[str, Any]:
+        only_stale = bool((payload or {}).get("only_stale", True))
+        try:
+            requeued = session.rerun_context_items(context_id, only_stale=only_stale)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"requeued": requeued, "state": session.snapshot()}
+
+    @app.post("/api/items")
+    async def create_item(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        body = payload or {}
+        after = body.get("after")
+        after_entry = (
+            (str(after["kind"]), str(after["id"]))
+            if isinstance(after, dict) and after.get("kind") and after.get("id")
+            else None
+        )
+        try:
+            item = session.create_item(
+                text=str(body.get("text") or ""),
+                context_id=str(body["context_id"]) if body.get("context_id") else None,
+                label=str(body.get("label") or ""),
+                after_entry=after_entry,
+            )
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"item": item, "state": session.snapshot()}
+
+    @app.patch("/api/items/{item_id}")
+    async def update_item(item_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {}
+        if "text" in payload:
+            kwargs["text"] = str(payload["text"])
+        if "label" in payload:
+            kwargs["label"] = str(payload["label"])
+        if "context_id" in payload:
+            raw_cid = payload["context_id"]
+            kwargs["context_id"] = str(raw_cid) if raw_cid else None
+        try:
+            item = session.update_item(item_id, **kwargs)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"item": item, "state": session.snapshot()}
+
+    @app.delete("/api/items/{item_id}")
+    async def delete_item(item_id: str) -> dict[str, Any]:
+        try:
+            session.delete_item(item_id)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"ok": True, "state": session.snapshot()}
+
+    @app.post("/api/entries/merge-up")
+    async def merge_entry_up(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            merged = session.merge_with_previous(
+                str(payload.get("kind") or ""),
+                str(payload.get("id") or ""),
+            )
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"merged": merged, "state": session.snapshot()}
+
+    @app.post("/api/entries/convert")
+    async def convert_entry(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            converted = session.convert_entry_kind(
+                str(payload.get("kind") or ""),
+                str(payload.get("id") or ""),
+            )
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"converted": converted, "state": session.snapshot()}
+
+    @app.post("/api/items/{item_id}/split")
+    async def split_item(item_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            offset = int(payload.get("offset", -1))
+            created = session.split_item(item_id, offset)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"created": created, "state": session.snapshot()}
+
+    @app.post("/api/items/{item_id}/confirm")
+    async def confirm_item(item_id: str) -> dict[str, Any]:
+        try:
+            item = session.confirm_item(item_id)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"item": item, "state": session.snapshot()}
+
+    @app.post("/api/items/confirm-batch")
+    async def confirm_batch(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        raw_ids = (payload or {}).get("item_ids")
+        item_ids = [str(x) for x in raw_ids] if isinstance(raw_ids, list) else None
+        confirmed = session.confirm_batch(item_ids)
+        return {"confirmed": confirmed, "state": session.snapshot()}
+
+    @app.post("/api/items/{item_id}/rerun")
+    async def rerun_item(item_id: str) -> dict[str, Any]:
+        try:
+            item = session.rerun_item(item_id)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"item": item, "state": session.snapshot()}
+
+    @app.post("/api/items/{item_id}/prioritize")
+    async def prioritize_item(item_id: str) -> dict[str, Any]:
+        try:
+            item = session.prioritize_item(item_id)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"item": item, "state": session.snapshot()}
+
+    @app.post("/api/items/bind-batch")
+    async def bind_batch(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        raw_ids = payload.get("item_ids")
+        if not isinstance(raw_ids, list):
+            raise HTTPException(status_code=400, detail="item_ids 必须为数组")
+        raw_cid = payload.get("context_id")
+        try:
+            updated = session.bind_items_batch(
+                [str(x) for x in raw_ids],
+                str(raw_cid) if raw_cid else None,
+            )
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
+        return {"updated": updated, "state": session.snapshot()}
+
+    @app.get("/api/export/answers")
+    async def export_answers(format: str = Query(default="md")) -> PlainTextResponse:
+        fmt = "txt" if format.strip().lower() == "txt" else "md"
+        content = session.export_answers(fmt=fmt)
+        ext = "txt" if fmt == "txt" else "md"
+        media = "text/plain; charset=utf-8" if fmt == "txt" else "text/markdown; charset=utf-8"
+        return PlainTextResponse(
+            content,
+            media_type=media,
+            headers={"Content-Disposition": f'attachment; filename="answers.{ext}"'},
+        )
+
+    @app.get("/api/export/benchmark")
+    async def export_benchmark() -> PlainTextResponse:
+        content = session.export_benchmark()
+        return PlainTextResponse(
+            content,
+            media_type="application/x-ndjson; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="exam_benchmark.jsonl"'},
+        )
+
+    return app
+
+
+def run_exam_server(
+    session: ExamSession,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    open_browser: bool = True,
+) -> None:
+    """Start local uvicorn server for the exam workbench and clean up session on exit."""
+    try:
+        import uvicorn
+    except ImportError as exc:
+        raise RuntimeError(
+            "缺少 uvicorn 依赖，请安装: pip install -e '.[exam]'"
+        ) from exc
+
+    app = create_exam_app(session, close_on_shutdown=True)
+    url = f"http://{host}:{port}"
+    print(f"[exam] Session directory: {session.store.root}")
+    print(f"[exam] Workbench URL: {url}")
+
+    if open_browser:
+        def _open() -> None:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+
+        threading.Timer(0.8, _open).start()
+
+    try:
+        uvicorn.run(app, host=host, port=port, log_level="warning")
+    finally:
+        session.close()

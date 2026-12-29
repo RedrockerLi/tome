@@ -1,0 +1,206 @@
+"""Strongly-typed state models for the exam pipeline."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+StreamEntryKind = Literal["context", "question"]
+
+
+@dataclass
+class ExamImage:
+    id: str
+    filename: str
+    stored_path: str
+    order: int
+    status: str = "uploaded"  # uploaded | queued_ocr | ocr_running | done | error
+    error: str = ""
+    warnings: list[str] = field(default_factory=list)
+    backend: str = ""
+    parser: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "filename": self.filename,
+            "stored_path": self.stored_path,
+            "order": self.order,
+            "status": self.status,
+            "error": self.error,
+            "warnings": list(self.warnings),
+            "backend": self.backend,
+            "parser": self.parser,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ExamImage:
+        return cls(
+            id=str(data["id"]),
+            filename=str(data.get("filename") or ""),
+            stored_path=str(data.get("stored_path") or ""),
+            order=int(data.get("order", 0)),
+            status=str(data.get("status") or "uploaded"),
+            error=str(data.get("error") or ""),
+            warnings=[str(w) for w in (data.get("warnings") or []) if str(w).strip()],
+            backend=str(data.get("backend") or ""),
+            parser=str(data.get("parser") or ""),
+        )
+
+
+@dataclass
+class ContextBlock:
+    id: str
+    title: str
+    content: str
+    version: int = 1
+    source_image_ids: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "content": self.content,
+            "version": self.version,
+            "source_image_ids": list(self.source_image_ids),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ContextBlock:
+        return cls(
+            id=str(data["id"]),
+            title=str(data.get("title") or data["id"]),
+            content=str(data.get("content") or ""),
+            version=max(1, int(data.get("version", 1))),
+            source_image_ids=[str(x) for x in (data.get("source_image_ids") or [])],
+        )
+
+
+@dataclass
+class QuestionResultRecord:
+    pick: str = ""
+    answer: str = ""
+    reasoning: str = ""
+    warning: str = ""
+    error: str = ""
+    elapsed_sec: float = 0.0
+    tool_rounds: int = 0
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    sources: list[dict[str, Any]] = field(default_factory=list)
+    usage: dict[str, int] = field(default_factory=dict)
+    wrapup_reason: str = ""
+    calculator_exposed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pick": self.pick,
+            "answer": self.answer,
+            "reasoning": self.reasoning,
+            "warning": self.warning,
+            "error": self.error,
+            "elapsed_sec": self.elapsed_sec,
+            "tool_rounds": self.tool_rounds,
+            "tool_calls": list(self.tool_calls),
+            "sources": list(self.sources),
+            "usage": dict(self.usage),
+            "wrapup_reason": self.wrapup_reason,
+            "calculator_exposed": self.calculator_exposed,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> QuestionResultRecord | None:
+        if not isinstance(data, dict):
+            return None
+        return cls(
+            pick=str(data.get("pick") or ""),
+            answer=str(data.get("answer") or ""),
+            reasoning=str(data.get("reasoning") or ""),
+            warning=str(data.get("warning") or ""),
+            error=str(data.get("error") or ""),
+            elapsed_sec=float(data.get("elapsed_sec", 0.0)),
+            tool_rounds=int(data.get("tool_rounds", 0)),
+            tool_calls=list(data.get("tool_calls") or []),
+            sources=list(data.get("sources") or []),
+            usage={str(k): int(v) for k, v in (data.get("usage") or {}).items()},
+            wrapup_reason=str(data.get("wrapup_reason") or ""),
+            calculator_exposed=bool(data.get("calculator_exposed", False)),
+        )
+
+
+@dataclass
+class QuestionItem:
+    id: str
+    text: str
+    label: str = ""
+    context_id: str | None = None
+    solved_context_id: str | None = None
+    solved_context_version: int | None = None
+    source_image_ids: list[str] = field(default_factory=list)
+    status: str = "draft"  # draft | queued | solving | done | error
+    priority: int = 0
+    queue_seq: int = 0
+    parse_warnings: list[str] = field(default_factory=list)
+    result: QuestionResultRecord | None = None
+
+    def is_stale(self, contexts: dict[str, ContextBlock]) -> bool:
+        if self.status != "done":
+            return False
+        if self.solved_context_id != self.context_id:
+            return True
+        if self.context_id is not None:
+            ctx = contexts.get(self.context_id)
+            if ctx is None or self.solved_context_version != ctx.version:
+                return True
+        return False
+
+    def to_dict(self, contexts: dict[str, ContextBlock] | None = None) -> dict[str, Any]:
+        stale = self.is_stale(contexts) if contexts is not None else False
+        return {
+            "id": self.id,
+            "label": self.label,
+            "text": self.text,
+            "context_id": self.context_id,
+            "solved_context_id": self.solved_context_id,
+            "solved_context_version": self.solved_context_version,
+            "stale": stale,
+            "source_image_ids": list(self.source_image_ids),
+            "status": self.status,
+            "priority": self.priority,
+            "queue_seq": self.queue_seq,
+            "parse_warnings": list(self.parse_warnings),
+            "result": self.result.to_dict() if self.result is not None else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> QuestionItem:
+        raw_ctx = data.get("context_id")
+        raw_solved_ctx = data.get("solved_context_id")
+        raw_solved_ver = data.get("solved_context_version")
+        return cls(
+            id=str(data["id"]),
+            text=str(data.get("text") or ""),
+            label=str(data.get("label") or ""),
+            context_id=str(raw_ctx) if raw_ctx else None,
+            solved_context_id=str(raw_solved_ctx) if raw_solved_ctx else None,
+            solved_context_version=int(raw_solved_ver) if raw_solved_ver is not None else None,
+            source_image_ids=[str(x) for x in (data.get("source_image_ids") or [])],
+            status=str(data.get("status") or "draft"),
+            priority=int(data.get("priority", 0)),
+            queue_seq=int(data.get("queue_seq", 0)),
+            parse_warnings=[str(w) for w in (data.get("parse_warnings") or []) if str(w).strip()],
+            result=QuestionResultRecord.from_dict(data.get("result")),
+        )
+
+
+@dataclass
+class StreamEntry:
+    kind: StreamEntryKind
+    id: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"kind": self.kind, "id": self.id}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> StreamEntry:
+        kind = "context" if str(data.get("kind")) == "context" else "question"
+        return cls(kind=kind, id=str(data["id"]))

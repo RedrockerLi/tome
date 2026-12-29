@@ -1,0 +1,57 @@
+"""Pluggable OCR module supporting Vision LLMs and lightweight CPU RapidOCR."""
+
+from __future__ import annotations
+
+from tome.config import GlobalConfig, KBProfile, resolve_ocr_config, resolve_service_specs
+
+from .base import BlockKind, DraftBlock, OCRBackend, OcrError, PageDraft
+from .cpu_rapidocr import RapidOcrBackend, reconstruct_lines_from_boxes
+from .preprocess import PreparedImage, prepare_image
+from .splitter import apply_ocr_replacements, split_page_text, validate_question_block
+from .vlm import VlmOcrBackend, parse_vlm_structured_response
+
+
+def create_ocr_backend(
+    global_cfg: GlobalConfig,
+    kb_profile: KBProfile | None = None,
+    *,
+    backend_override: str | None = None,
+) -> OCRBackend:
+    """Instantiate the configured OCR backend ('vlm' or 'cpu')."""
+    ocr_cfg = resolve_ocr_config(global_cfg, backend_override=backend_override)
+    replacements = kb_profile.ocr_replacements if kb_profile is not None else []
+    if ocr_cfg.backend == "cpu":
+        return RapidOcrBackend(
+            max_image_side=max(ocr_cfg.max_image_side, 2048),
+            replacements=replacements,
+        )
+    if ocr_cfg.backend == "vlm":
+        specs = resolve_service_specs(global_cfg)
+        svc_spec = specs.get(ocr_cfg.vlm.service) if ocr_cfg.vlm.service else None
+        exclusive_gpu = svc_spec.exclusive_gpu if svc_spec is not None else True
+        return VlmOcrBackend(
+            ocr_cfg.vlm,
+            max_image_side=ocr_cfg.max_image_side,
+            replacements=replacements,
+            exclusive_gpu=exclusive_gpu,
+        )
+    raise OcrError(f"不支持的 OCR 后端: {ocr_cfg.backend!r}")
+
+
+__all__ = [
+    "BlockKind",
+    "DraftBlock",
+    "OCRBackend",
+    "OcrError",
+    "PageDraft",
+    "PreparedImage",
+    "RapidOcrBackend",
+    "VlmOcrBackend",
+    "apply_ocr_replacements",
+    "create_ocr_backend",
+    "parse_vlm_structured_response",
+    "prepare_image",
+    "reconstruct_lines_from_boxes",
+    "split_page_text",
+    "validate_question_block",
+]

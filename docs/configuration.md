@@ -153,7 +153,28 @@ runtime:
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `kb_root` | string | `kb` | 知识库根目录 |
-| `runs_dir` | string | `runs` | Benchmark 运行产物根目录 |
+| `runs_dir` | string | `runs` | Benchmark 与考场会话运行产物根目录 |
+
+#### `services`、`ocr` 与 `exam`（考场工作台配置）
+
+`services.<name>` 定义由 `tome exam` 按需托管的本地进程，与 `llm_profiles.<name>.base_url`（例如本地网关）解耦：
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `services.<name>.start_command` | string \| string[] | `""` | 启动命令（兼容 `systemd-run --user --scope ... -- llama-server ...`） |
+| `services.<name>.stop_command` | string \| string[] | `""` | 可选自定义停止命令；留空则向托管进程组发送 `SIGTERM`/`SIGKILL` |
+| `services.<name>.health_url` | string | `""` | 直连健康检查地址（如 `http://127.0.0.1:3033/health`）；已在线的外部服务自动复用且退出时不关闭 |
+| `services.<name>.startup_timeout_sec` | float | `180` | 启动等待健康就绪的超时秒数 |
+| `services.<name>.shutdown_timeout_sec` | float | `20` | 停止服务等待退出的超时秒数 |
+| `services.<name>.exclusive_gpu` | bool | `true` | 为 `true` 时，切换启动前自动停止其他由 `tome` 托管的独占 GPU 服务 |
+| `ocr.default_backend` | string | `"vlm"` | 默认 OCR 后端：`vlm` 或 `cpu` |
+| `ocr.max_image_side` | int | `2048` | OCR 预处理图片长边缩放上限（像素） |
+| `ocr.vlm.*` | object | — | VLM 接口参数（`base_url`、`model`、`api_key_env`、`service`、`timeout_sec`、`temperature`、`max_tokens`、`extra_body`） |
+| `ocr.cpu.engine` | string | `"rapidocr"` | CPU OCR 实现引擎（`rapidocr-onnxruntime`） |
+| `exam.host` / `exam.port` | string / int | `"127.0.0.1"` / `8765` | 本机 Web 工作台监听地址与端口 |
+| `exam.solver_service` | string | `"solver_llm"` | 切入推理阶段时自动托管启动的服务名（对应 `services.<name>`） |
+| `exam.auto_switch_after_ocr` | bool | `true` | 批量 OCR 清空后是否自动停 OCR 并预热纯文本推理后端 |
+| `exam.concurrency` | int | `1` | 考场队列求解并发度 |
 
 ---
 
@@ -269,6 +290,7 @@ synonyms:
 | `agent.choice_system_prompt` | string | `""` | 自定义选择题系统提示词（留空使用内置模板） |
 | `agent.open_system_prompt` | string | `""` | 自定义非选择题系统提示词（留空使用内置模板） |
 | `synonyms` | list | `[]` | 可选同义词组列表，支持字符串数组或空格分隔字符串，仅用于查询扩展 |
+| `ocr_replacements` | list | `[]` | 可选学科 OCR 笔误替换表（每项为 `{from: "...", to: "..."}` 或二元列表），仅作用于该知识库的考场 OCR 输出 |
 
 ---
 

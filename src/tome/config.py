@@ -13,6 +13,8 @@ from typing import Any
 import yaml
 from dotenv import load_dotenv
 
+from tome.services.manager import ServiceSpec
+
 DEFAULT_CONFIG_PATH = "config.yaml"
 DEFAULT_KB_ROOT = "kb"
 DEFAULT_RUNS_DIR = "runs"
@@ -67,6 +69,62 @@ DEFAULT_AGENT: dict[str, Any] = {
     "open_system_prompt": "",
 }
 
+DEFAULT_OCR: dict[str, Any] = {
+    "default_backend": "vlm",
+    "max_image_side": 2048,
+    "vlm": {
+        "base_url": "http://localhost:8800/v1",
+        "model": "",
+        "api_key_env": "OPENAI_API_KEY",
+        "service": "ocr_vlm",
+        "timeout_sec": 120.0,
+        "temperature": 0.0,
+        "max_tokens": 8192,
+        "extra_body": {},
+    },
+    "cpu": {
+        "engine": "rapidocr",
+    },
+}
+
+DEFAULT_EXAM: dict[str, Any] = {
+    "host": "127.0.0.1",
+    "port": 8765,
+    "solver_service": "solver_llm",
+    "auto_switch_after_ocr": True,
+    "concurrency": 1,
+}
+
+
+@dataclass
+class VlmOcrConfig:
+    base_url: str
+    model: str
+    api_key_env: str = "OPENAI_API_KEY"
+    api_key: str = field(default="", repr=False)
+    service: str = ""
+    timeout_sec: float = 120.0
+    temperature: float = 0.0
+    max_tokens: int = 8192
+    extra_body: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class OcrConfig:
+    backend: str
+    max_image_side: int
+    vlm: VlmOcrConfig
+    cpu_engine: str = "rapidocr"
+
+
+@dataclass
+class ExamConfig:
+    host: str = "127.0.0.1"
+    port: int = 8765
+    solver_service: str = ""
+    auto_switch_after_ocr: bool = True
+    concurrency: int = 1
+
 
 @dataclass
 class LLMProfileConfig:
@@ -94,6 +152,9 @@ class GlobalConfig:
     kb_root: Path
     runs_dir: Path
     tools: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_TOOLS))
+    services: dict[str, dict[str, Any]] = field(default_factory=dict)
+    ocr: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_OCR))
+    exam: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_EXAM))
     raw: dict[str, Any] = field(default_factory=dict)
 
     def tool_mode(self, tool_name: str) -> str:
@@ -130,6 +191,7 @@ class KBProfile:
     retrieval: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_RETRIEVAL))
     agent: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_AGENT))
     synonyms: list[list[str]] = field(default_factory=list)
+    ocr_replacements: list[tuple[str, str]] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -267,6 +329,9 @@ def load_global_config(root: Path | None = None, config_file: Path | None = None
     embedding.setdefault("backend", "llama_cpp")
 
     tools = _deep_merge(DEFAULT_TOOLS, raw.get("tools") or {})
+    services = copy.deepcopy(raw.get("services") if isinstance(raw.get("services"), dict) else {})
+    ocr = _deep_merge(DEFAULT_OCR, raw.get("ocr") if isinstance(raw.get("ocr"), dict) else {})
+    exam = _deep_merge(DEFAULT_EXAM, raw.get("exam") if isinstance(raw.get("exam"), dict) else {})
 
     return GlobalConfig(
         root=project_root,
@@ -277,7 +342,110 @@ def load_global_config(root: Path | None = None, config_file: Path | None = None
         kb_root=kb_root,
         runs_dir=runs_dir,
         tools=tools,
+        services=services,
+        ocr=ocr,
+        exam=exam,
         raw=raw,
+    )
+
+
+def _resolve_api_key(api_key_env: str) -> str:
+    key_env = str(api_key_env or "OPENAI_API_KEY").strip()
+    api_key = os.environ.get(key_env, "").strip()
+    if not api_key and key_env != "OPENAI_API_KEY":
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    return api_key
+
+
+def resolve_service_specs(global_cfg: GlobalConfig) -> dict[str, ServiceSpec]:
+    specs: dict[str, ServiceSpec] = {}
+    for raw_name, raw_entry in (global_cfg.services or {}).items():
+        if not isinstance(raw_entry, dict):
+            continue
+        name = str(raw_name).strip()
+        if not name:
+            continue
+        start_cmd = raw_entry.get("start_command", "")
+        if isinstance(start_cmd, list):
+            start_cmd = [str(x) for x in start_cmd]
+        else:
+            start_cmd = str(start_cmd or "").strip()
+        stop_cmd = raw_entry.get("stop_command", "")
+        if isinstance(stop_cmd, list):
+            stop_cmd = [str(x) for x in stop_cmd]
+        else:
+            stop_cmd = str(stop_cmd or "").strip()
+        env_raw = raw_entry.get("env")
+        env = (
+            {str(k): str(v) for k, v in env_raw.items()}
+            if isinstance(env_raw, dict)
+            else {}
+        )
+        specs[name] = ServiceSpec(
+            name=name,
+            start_command=start_cmd,
+            stop_command=stop_cmd,
+            health_url=str(raw_entry.get("health_url") or "").strip(),
+            startup_timeout_sec=max(1.0, float(raw_entry.get("startup_timeout_sec", 180.0))),
+            shutdown_timeout_sec=max(1.0, float(raw_entry.get("shutdown_timeout_sec", 20.0))),
+            exclusive_gpu=bool(raw_entry.get("exclusive_gpu", True)),
+            cwd=str(raw_entry.get("cwd") or "").strip(),
+            env=env,
+        )
+    return specs
+
+
+def resolve_ocr_config(
+    global_cfg: GlobalConfig,
+    *,
+    backend_override: str | None = None,
+) -> OcrConfig:
+    raw_ocr = global_cfg.ocr if isinstance(global_cfg.ocr, dict) else {}
+    backend = str(backend_override or raw_ocr.get("default_backend") or "vlm").strip().lower()
+    if backend not in ("vlm", "cpu"):
+        raise ValueError(f"Unsupported OCR backend: {backend!r}. Expected 'vlm' or 'cpu'.")
+    max_side = max(512, int(raw_ocr.get("max_image_side", 2048)))
+
+    raw_vlm = raw_ocr.get("vlm") if isinstance(raw_ocr.get("vlm"), dict) else {}
+    default_llm_entry = global_cfg.llm_profiles.get(global_cfg.default_llm) or {}
+    base_url = str(
+        raw_vlm.get("base_url")
+        or default_llm_entry.get("base_url")
+        or "http://localhost:8800/v1"
+    ).rstrip("/")
+    model = str(raw_vlm.get("model") or default_llm_entry.get("model") or "").strip()
+    api_key_env = str(raw_vlm.get("api_key_env") or "OPENAI_API_KEY").strip()
+    extra = raw_vlm.get("extra_body")
+    vlm_cfg = VlmOcrConfig(
+        base_url=base_url,
+        model=model,
+        api_key_env=api_key_env,
+        api_key=_resolve_api_key(api_key_env),
+        service=str(raw_vlm.get("service") or "").strip(),
+        timeout_sec=max(5.0, float(raw_vlm.get("timeout_sec", 120.0))),
+        temperature=float(raw_vlm.get("temperature", 0.0)),
+        max_tokens=max(256, int(raw_vlm.get("max_tokens", 8192))),
+        extra_body=copy.deepcopy(extra) if isinstance(extra, dict) else {},
+    )
+
+    raw_cpu = raw_ocr.get("cpu") if isinstance(raw_ocr.get("cpu"), dict) else {}
+    cpu_engine = str(raw_cpu.get("engine") or "rapidocr").strip().lower()
+    return OcrConfig(
+        backend=backend,
+        max_image_side=max_side,
+        vlm=vlm_cfg,
+        cpu_engine=cpu_engine,
+    )
+
+
+def resolve_exam_config(global_cfg: GlobalConfig) -> ExamConfig:
+    raw_exam = global_cfg.exam if isinstance(global_cfg.exam, dict) else {}
+    return ExamConfig(
+        host=str(raw_exam.get("host") or "127.0.0.1").strip() or "127.0.0.1",
+        port=int(raw_exam.get("port", 8765)),
+        solver_service=str(raw_exam.get("solver_service") or "").strip(),
+        auto_switch_after_ocr=bool(raw_exam.get("auto_switch_after_ocr", True)),
+        concurrency=max(1, int(raw_exam.get("concurrency", 1))),
     )
 
 
@@ -358,6 +526,20 @@ def load_kb_profile(kb_name: str, root: Path | None = None, global_cfg: GlobalCo
                 if len(cleaned) >= 2:
                     synonyms.append(cleaned)
 
+    ocr_replacements: list[tuple[str, str]] = []
+    if isinstance(raw.get("ocr_replacements"), list):
+        for entry in raw["ocr_replacements"]:
+            if isinstance(entry, dict):
+                src = str(entry.get("from", ""))
+                dst = str(entry.get("to", ""))
+                if src:
+                    ocr_replacements.append((src, dst))
+            elif isinstance(entry, (list, tuple)) and len(entry) == 2:
+                src = str(entry[0])
+                dst = str(entry[1])
+                if src:
+                    ocr_replacements.append((src, dst))
+
     return KBProfile(
         name=str(raw.get("name") or name),
         domain=str(raw.get("domain") or name),
@@ -368,6 +550,7 @@ def load_kb_profile(kb_name: str, root: Path | None = None, global_cfg: GlobalCo
         retrieval=retrieval,
         agent=agent,
         synonyms=synonyms,
+        ocr_replacements=ocr_replacements,
         raw=raw,
     )
 

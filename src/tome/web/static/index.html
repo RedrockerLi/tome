@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>tome exam · 考场流水线工作台</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <strong class="brand">tome exam</strong>
+      <span id="kb-badge" class="badge badge-neutral">KB</span>
+      <span id="phase-pill" class="phase-pill phase-idle">待命</span>
+      <span id="phase-msg" class="phase-msg"></span>
+    </div>
+    <div class="topbar-right">
+      <div id="service-pills" class="service-pills"></div>
+      <label class="inline-control" title="选择 OCR 引擎">
+        <span>OCR:</span>
+        <select id="ocr-backend-select">
+          <option value="vlm">本地 VLM</option>
+          <option value="cpu">CPU RapidOCR</option>
+        </select>
+      </label>
+      <button id="btn-switch-solver" class="btn btn-primary btn-sm" title="切换并预热纯文本推理后端">启动推理</button>
+      <button id="btn-switch-ocr" class="btn btn-secondary btn-sm hidden" title="暂停推理并切回 OCR 补扫">切回 OCR 补扫</button>
+      <div class="export-group">
+        <a class="btn btn-ghost btn-sm" href="/api/export/answers?format=txt" target="_blank">答案 .txt</a>
+        <a class="btn btn-ghost btn-sm" href="/api/export/answers?format=md" target="_blank">详解 .md</a>
+        <a class="btn btn-ghost btn-sm" href="/api/export/benchmark" target="_blank">JSONL</a>
+      </div>
+    </div>
+  </header>
+
+  <div id="error-banner" class="error-banner hidden"></div>
+
+  <section id="answer-strip-wrap" class="answer-strip-wrap hidden">
+    <div class="answer-strip-label">答题卡</div>
+    <div id="answer-strip" class="answer-strip"></div>
+  </section>
+
+  <section id="upload-section" class="upload-section">
+    <div class="upload-header">
+      <div class="upload-header-left">
+        <button id="btn-toggle-upload" class="btn btn-ghost btn-xs">收起上传区</button>
+        <span id="upload-summary" class="muted">尚未上传试卷照片（支持多选、拖拽或 Ctrl+V 粘贴）</span>
+      </div>
+      <div class="upload-header-right">
+        <input id="file-input" type="file" accept="image/*" multiple class="hidden" />
+        <button id="btn-pick-files" class="btn btn-secondary btn-sm">选择试卷照片</button>
+        <button id="btn-start-ocr" class="btn btn-primary btn-sm" disabled>开始批量 OCR</button>
+      </div>
+    </div>
+    <div id="upload-body" class="upload-body">
+      <div id="drop-zone" class="drop-zone">
+        将多张试卷照片拖到此处，点击“选择试卷照片”，或直接按 <code>Ctrl+V</code> 粘贴截图；传完后可拖动缩略图微调页序，再点“开始批量 OCR”
+      </div>
+      <div id="thumb-strip" class="thumb-strip"></div>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <section class="stream-pane">
+      <div class="stream-toolbar">
+        <div class="toolbar-left">
+          <button id="btn-add-context" class="btn btn-secondary btn-sm">+ 共享材料</button>
+          <button id="btn-add-item" class="btn btn-secondary btn-sm">+ 独立题目</button>
+          <button id="btn-confirm-all" class="btn btn-success btn-sm">全部草稿确认送答</button>
+        </div>
+        <div class="toolbar-right">
+          <div class="filter-tabs" id="filter-tabs">
+            <button class="filter-tab active" data-filter="all">全部</button>
+            <button class="filter-tab" data-filter="draft">待核对</button>
+            <button class="filter-tab" data-filter="queued">排队/求解</button>
+            <button class="filter-tab" data-filter="done">已完成</button>
+            <button class="filter-tab" data-filter="stale">材料已变更</button>
+          </div>
+        </div>
+      </div>
+      <div id="stream-list" class="stream-list">
+        <div class="empty-state">上传试卷照片并点击「开始批量 OCR」后，识别出的共享材料与题目会按连续流逐页出现；你也可以手动添加材料或题目。</div>
+      </div>
+    </section>
+
+    <aside class="inspector-pane">
+      <div class="inspector-tabs">
+        <button id="tab-answer" class="inspector-tab active">答案与实时推理</button>
+        <button id="tab-image" class="inspector-tab">原图对照</button>
+        <label class="follow-toggle">
+          <input id="chk-auto-follow" type="checkbox" checked />
+          <span>跟随当前求解</span>
+        </label>
+      </div>
+
+      <div id="panel-answer" class="inspector-panel">
+        <div id="answer-detail" class="answer-detail empty-state">选择左侧任意题目查看答案，或等待后台推理自动流式展示。</div>
+      </div>
+
+      <div id="panel-image" class="inspector-panel hidden">
+        <div class="image-toolbar">
+          <div class="image-nav">
+            <button id="btn-img-prev" class="btn btn-secondary btn-xs">上一页</button>
+            <span id="img-viewer-title" class="muted">未选择图片</span>
+            <button id="btn-img-next" class="btn btn-secondary btn-xs">下一页</button>
+          </div>
+          <div class="image-zoom">
+            <button class="btn btn-ghost btn-xs zoom-btn active" data-zoom="fit">适应</button>
+            <button class="btn btn-ghost btn-xs zoom-btn" data-zoom="100">100%</button>
+            <button class="btn btn-ghost btn-xs zoom-btn" data-zoom="150">150%</button>
+            <button class="btn btn-ghost btn-xs zoom-btn" data-zoom="200">200%</button>
+          </div>
+        </div>
+        <div id="image-viewer-body" class="image-viewer-body">
+          <div class="empty-state">点击任意卡片上的「原图」角标或缩略图即可在此放大对照。</div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -23,6 +23,12 @@
 # 常规安装（自动安装 pyproject.toml 中的核心依赖）
 pip install -e .
 
+# 安装含考场 Web 工作台的可选依赖
+pip install -e ".[exam]"
+
+# 如需使用离线 CPU RapidOCR
+pip install -e ".[exam,cpu-ocr]"
+
 # 复用已装齐依赖的环境，不下载额外包
 python3 -m pip install --no-build-isolation --no-deps -e .
 ```
@@ -149,6 +155,25 @@ tome config toggle-tool calculator off
 # 切换默认 LLM profile
 tome config use-llm openai-default
 ```
+
+## 考场流水线工作台（`tome exam`）
+
+面向多页试卷拍照的场景，提供本机 Web 工作台（`http://127.0.0.1:8765`），将「批量传图排序 → 流式 OCR 与预拆分 → 连续题流人工核对（共享材料绑定/解绑）→ OCR 结束自动切换并预热纯文本推理后端 → 逐题干净推理」串成重叠流水线：
+
+```bash
+# 启动考场工作台（默认使用 config.yaml 中的 ocr.default_backend 与 exam 配置）
+tome exam --kb gpu_exam
+
+# 指定 OCR 引擎或从历史会话目录断点续跑
+tome exam --kb gpu_exam --ocr cpu --port 8765
+tome exam --kb gpu_exam --resume runs/exam_gpu_exam_20261229_150000
+```
+
+核心特性：
+- **双 OCR 后端可拔插**：支持本地视觉模型（OpenAI 兼容接口 + 结构化 JSON 输出，失败自动回退规则拆分）与轻量离线 CPU `rapidocr-onnxruntime`。
+- **服务托管与网关解耦**：模型推理请求始终走 `llm_profiles.<name>.base_url`（如本地网关 `http://localhost:8800/v1`）；`services` 配置段独立管理底层进程启停、健康检查（如 `http://127.0.0.1:3033/health`）与独占 GPU 切换。全部图片 OCR 完成后自动停止带视觉模块的 OCR 服务并预热纯文本推理后端。
+- **连续题流与共享材料单源同步**：核对区不按页割裂，支持跨页向上合并、拆分、转换材料/题目类型、绑定或解绑共享材料；修改共享材料后未开算题目自动同步，已算完题目标黄提示并可一键重算本组过期题。
+- **逐题干净上下文与落盘导出**：每题独立拼装「共享材料 + 题干选项」调用 `TomeSolver.solve()`，全程落盘至 `runs/exam_<kb>_<timestamp>/`，支持 `--resume` 恢复及导出答案表（`.txt`/`.md`）与标准 `benchmark.jsonl`。
 
 ## Benchmark 规范与批量评测
 

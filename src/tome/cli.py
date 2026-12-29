@@ -19,6 +19,7 @@ from tome.config import (
     load_global_config,
     load_kb_profile,
     parse_typed_value,
+    resolve_exam_config,
     resolve_llm_profile,
     set_yaml_value,
 )
@@ -297,6 +298,39 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         store.close()
 
 
+def _cmd_exam(args: argparse.Namespace) -> int:
+    gcfg = load_global_config()
+    profile = load_kb_profile(args.kb, global_cfg=gcfg)
+    if args.time_budget is not None:
+        profile.agent["time_budget_sec"] = args.time_budget
+    if args.wrapup_reserve is not None:
+        profile.agent["wrapup_reserve_sec"] = args.wrapup_reserve
+
+    exam_cfg = resolve_exam_config(gcfg)
+    host = args.host or exam_cfg.host
+    port = int(args.port if args.port is not None else exam_cfg.port)
+
+    from tome.exam import ExamSession
+    from tome.web import run_exam_server
+
+    session = ExamSession.from_config(
+        global_cfg=gcfg,
+        kb_profile=profile,
+        llm_profile_name=args.llm,
+        ocr_backend_override=args.ocr,
+        embedding_backend_override=args.embedding_backend,
+        resume_dir=Path(args.resume) if args.resume else None,
+        stream_solve=bool(args.stream),
+    )
+    run_exam_server(
+        session,
+        host=host,
+        port=port,
+        open_browser=not bool(args.no_browser),
+    )
+    return 0
+
+
 def _cmd_config(args: argparse.Namespace) -> int:
     gcfg = load_global_config()
     action = args.config_action
@@ -446,6 +480,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override agent.wrapup_reserve_sec reserved from time budget before wrap-up.",
     )
     p_bench.set_defaults(func=_cmd_bench)
+
+    p_exam = sub.add_parser("exam", help="Launch local streaming exam workbench (OCR -> Review -> Solve).")
+    p_exam.add_argument("--kb", required=True, help="Knowledge base name.")
+    p_exam.add_argument("--llm", default=None, help="LLM profile name from config.yaml.")
+    p_exam.add_argument("--ocr", choices=["vlm", "cpu"], default=None, help="Initial OCR backend (vlm or cpu).")
+    p_exam.add_argument("--embedding-backend", choices=["llama_cpp", "openai_api"], default=None)
+    p_exam.add_argument("--host", default=None, help="Bind host (default from config.yaml, 127.0.0.1).")
+    p_exam.add_argument("--port", type=int, default=None, help="Bind port (default from config.yaml, 8765).")
+    p_exam.add_argument("--resume", default=None, help="Resume an existing runs/exam_<...> session directory.")
+    p_exam.add_argument("--no-browser", action="store_true", help="Do not auto-open browser on startup.")
+    p_exam.add_argument(
+        "--stream",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use SSE streaming for LLM responses (enabled by default; pass --no-stream to disable).",
+    )
+    p_exam.add_argument(
+        "--time-budget",
+        type=float,
+        default=None,
+        help="Override agent.time_budget_sec for Phase-1 soft budget (0 disables).",
+    )
+    p_exam.add_argument(
+        "--wrapup-reserve",
+        type=float,
+        default=None,
+        help="Override agent.wrapup_reserve_sec reserved from time budget before wrap-up.",
+    )
+    p_exam.set_defaults(func=_cmd_exam)
 
     p_cfg = sub.add_parser("config", help="Inspect or modify YAML configuration.")
     cfg_sub = p_cfg.add_subparsers(dest="config_action", required=True)

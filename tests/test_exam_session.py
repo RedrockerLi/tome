@@ -1,0 +1,310 @@
+"""End-to-end state machine tests for ExamSession (pipeline, switching, stale sync, resume, export)."""
+
+from __future__ import annotations
+
+import io
+import time
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+from tome.benchmark.schema import load_benchmark
+from tome.config import ExamConfig, KBProfile
+from tome.exam import ExamSession, ExamStore
+from tome.models import ChatUsage, SolveResult
+from tome.ocr import DraftBlock, PageDraft
+from tome.services import ServiceManager, ServiceSpec, ServiceStatus
+
+
+def _png_bytes() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (120, 80), (255, 255, 255)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _wait_until(predicate, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("Condition timed out")
+
+
+class _FakeOcrBackend:
+    def __init__(self, drafts_by_filename: dict[str, list[DraftBlock]], service_name: str = "ocr_vlm") -> None:
+        self.name = "vlm" if service_name else "cpu"
+        self.service_name = service_name
+        self.exclusive_gpu = bool(service_name)
+        self._drafts = drafts_by_filename
+        self.calls: list[str] = []
+
+    def recognize(self, image_path: Path, *, image_id: str) -> PageDraft:
+        self.calls.append(image_path.name)
+        for key, blocks in self._drafts.items():
+            if key in image_path.name:
+                return PageDraft(
+                    image_id=image_id,
+                    raw_text="\n\n".join(b.text for b in blocks),
+                    blocks=list(blocks),
+                    backend=self.name,
+                    parser="fake",
+                )
+        return PageDraft(image_id=image_id, raw_text="", blocks=[], backend=self.name, parser="fake")
+
+    def close(self) -> None:
+        pass
+
+
+class _FakeServiceManager(ServiceManager):
+    def __init__(self) -> None:
+        super().__init__(
+            {
+                "ocr_vlm": ServiceSpec(name="ocr_vlm", exclusive_gpu=True),
+                "solver_llm": ServiceSpec(name="solver_llm", exclusive_gpu=True),
+            }
+        )
+        self.actions: list[tuple[str, str]] = []
+        self._running: set[str] = set()
+
+    def switch_to(self, target_name: str) -> ServiceStatus:
+        for active in list(self._running):
+            if active != target_name:
+                self.stop_service(active)
+        if target_name not in self._running:
+            self.actions.append(("start", target_name))
+            self._running.add(target_name)
+        return ServiceStatus(name=target_name, state="running", healthy=True, managed=True)
+
+    def stop_service(self, name: str) -> ServiceStatus:
+        if name in self._running:
+            self._running.remove(name)
+            self.actions.append(("stop", name))
+        return ServiceStatus(name=name, state="stopped", healthy=False, managed=False)
+
+    def stop_all_managed(self) -> None:
+        for name in list(self._running):
+            self.stop_service(name)
+
+
+class _FakeSolver:
+    def __init__(self) -> None:
+        self.prompts: list[str] = []
+
+    def solve(self, question_text: str, *, stream: bool = True, on_event=None) -> SolveResult:
+        self.prompts.append(question_text)
+        if on_event is not None:
+            on_event({"event": "delta", "type": "content", "text": "推导中...\n最终答案 B"})
+        pick = "A" if "UPDATED_CODE" in question_text else "B"
+        return SolveResult(
+            status="done",
+            answer=f"逐项分析完成。\n最终答案 {pick}",
+            pick=pick,
+            elapsed_sec=0.12,
+            usage=ChatUsage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
+        )
+
+
+def _make_kb_profile(tmp_path: Path) -> KBProfile:
+    kb_dir = tmp_path / "kb" / "demo"
+    kb_dir.mkdir(parents=True, exist_ok=True)
+    return KBProfile(
+        name="demo",
+        domain="Demo Course",
+        kb_dir=kb_dir,
+        profile_path=kb_dir / "profile.yaml",
+    )
+
+
+def test_full_exam_pipeline_auto_switch_clean_context_stale_and_resume(tmp_path: Path) -> None:
+    store = ExamStore(tmp_path / "run_1")
+    svc = _FakeServiceManager()
+    ocr = _FakeOcrBackend(
+        {
+            "p1": [
+                DraftBlock(kind="context", label="代码段", text="int m = 599, n = 799;"),
+                DraftBlock(
+                    kind="question",
+                    label="1",
+                    text="1. 线程块数量？\nA. 432\nB. 475\nC. 500\nD. 600",
+                ),
+                DraftBlock(
+                    kind="question",
+                    label="2",
+                    text="2. 总 warp 数？\nA. 100\nB. 15200\nC. 2000\nD. 3000",
+                ),
+            ],
+            "p2": [
+                DraftBlock(
+                    kind="question",
+                    label="3",
+                    text="3. 跨页延续的第3题？\nA. 对\nB. 错\nC. 未知\nD. 都不对",
+                ),
+            ],
+        }
+    )
+    solver = _FakeSolver()
+    solver_warmups = 0
+
+    def _solver_factory():
+        nonlocal solver_warmups
+        solver_warmups += 1
+        return solver, lambda: None
+
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=store,
+        exam_cfg=ExamConfig(solver_service="solver_llm", auto_switch_after_ocr=True),
+        ocr_backend_name="vlm",
+        ocr_factory=lambda _kind: ocr,
+        solver_factory=_solver_factory,
+        service_manager=svc,
+        llm_profile_name="openai-default",
+        llm_model="qwen4-35b-a3b",
+    )
+    try:
+        # 1. Batch upload with natural filename sorting (p10 after p2 after p1).
+        raw = _png_bytes()
+        session.add_images([("p2.png", raw), ("p1.png", raw)])
+        snap = session.snapshot()
+        assert [im["filename"] for im in snap["images"]] == ["p1.png", "p2.png"]
+
+        # 2. Start batch OCR -> OCR finishes all pages -> auto-switches to pure-text solver even with 0 confirmed!
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["phase"] == "solving")
+
+        snap = session.snapshot()
+        assert snap["solver_ready"] is True
+        assert solver_warmups == 1
+        # Verify OCR GPU service was stopped before pure-text solver started.
+        assert svc.actions == [
+            ("start", "ocr_vlm"),
+            ("stop", "ocr_vlm"),
+            ("start", "solver_llm"),
+        ]
+        # Verify continuous stream order and cross-page inheritance of C1 on Q3.
+        assert [(e["kind"], e["id"]) for e in snap["stream_order"]] == [
+            ("context", "C1"),
+            ("question", "Q1"),
+            ("question", "Q2"),
+            ("question", "Q3"),
+        ]
+        assert snap["items"]["Q1"]["context_id"] == "C1"
+        assert snap["items"]["Q2"]["context_id"] == "C1"
+        assert snap["items"]["Q3"]["context_id"] == "C1"
+
+        # 3. Unbind Q3 so it becomes standalone; confirm Q1 and Q3.
+        session.update_item("Q3", context_id=None)
+        session.confirm_item("Q1")
+        session.confirm_item("Q3")
+        _wait_until(
+            lambda: session.snapshot()["items"]["Q1"]["status"] == "done"
+            and session.snapshot()["items"]["Q3"]["status"] == "done"
+        )
+
+        # Verify clean single-block prompt composition & zero cross-question contamination.
+        assert len(solver.prompts) == 2
+        assert "【共享材料】" in solver.prompts[0]
+        assert "int m = 599, n = 799;" in solver.prompts[0]
+        assert "线程块数量" in solver.prompts[0]
+        assert "【共享材料】" not in solver.prompts[1]
+        assert "跨页延续的第3题" in solver.prompts[1]
+        assert "线程块数量" not in solver.prompts[1]
+
+        # 4. Edit shared context C1 -> Q1 (done) turns stale WITHOUT auto-rerunning; Q2 (draft) uses new C1.
+        session.update_context("C1", content="UPDATED_CODE: int m = 600, n = 800;")
+        snap = session.snapshot()
+        assert snap["contexts"]["C1"]["version"] == 2
+        assert snap["items"]["Q1"]["stale"] is True
+        assert snap["items"]["Q1"]["status"] == "done"
+        assert snap["items"]["Q3"]["stale"] is False
+        assert len(solver.prompts) == 2  # No blind auto-rerun!
+
+        # 5. Manually rerun stale items for C1 and confirm Q2 -> both get UPDATED_CODE and pick "A".
+        requeued = session.rerun_context_items("C1", only_stale=True)
+        assert requeued == ["Q1"]
+        session.confirm_item("Q2")
+        _wait_until(
+            lambda: session.snapshot()["items"]["Q1"]["status"] == "done"
+            and session.snapshot()["items"]["Q2"]["status"] == "done"
+            and session.snapshot()["items"]["Q1"]["stale"] is False
+        )
+        snap = session.snapshot()
+        assert snap["items"]["Q1"]["result"]["pick"] == "A"
+        assert snap["items"]["Q2"]["result"]["pick"] == "A"
+
+        # 6. Export answers and valid benchmark JSONL.
+        txt = session.export_answers("txt")
+        md = session.export_answers("md")
+        jsonl = session.export_benchmark()
+        assert "Q1 (1): A" in txt
+        assert "# 考场答题卡" in md
+        bench_file = tmp_path / "exported.jsonl"
+        bench_file.write_text(jsonl, encoding="utf-8")
+        loaded_bench = load_benchmark(bench_file)
+        assert [b.id for b in loaded_bench] == ["Q1", "Q2", "Q3"]
+        assert loaded_bench[0].answer == "A"
+        assert "UPDATED_CODE" in loaded_bench[0].question
+    finally:
+        session.close()
+
+    # 7. Resume persisted session from disk.
+    resumed = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_1"),
+        exam_cfg=ExamConfig(solver_service="solver_llm"),
+        ocr_backend_name="vlm",
+        ocr_factory=lambda _k: ocr,
+        solver_factory=lambda: (solver, lambda: None),
+        service_manager=_FakeServiceManager(),
+        resumed=True,
+    )
+    try:
+        rsnap = resumed.snapshot()
+        assert len(rsnap["images"]) == 2
+        assert rsnap["contexts"]["C1"]["version"] == 2
+        assert rsnap["items"]["Q1"]["result"]["pick"] == "A"
+        assert rsnap["items"]["Q3"]["context_id"] is None
+    finally:
+        resumed.close()
+
+
+def test_stream_merge_split_and_convert(tmp_path: Path) -> None:
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_edit"),
+        exam_cfg=ExamConfig(solver_service="", auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: _FakeOcrBackend({}, service_name=""),
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+    )
+    try:
+        q1 = session.create_item(text="1. Cross-page stem?")
+        q2 = session.create_item(text="A. One\nB. Two\nC. Three\nD. Four")
+        merged = session.merge_with_previous("question", q2["id"])
+        assert merged == {"kind": "question", "id": q1["id"]}
+        snap = session.snapshot()
+        assert q2["id"] not in snap["items"]
+        assert "D. Four" in snap["items"][q1["id"]]["text"]
+        assert snap["items"][q1["id"]]["parse_warnings"] == []
+
+        # Convert question into context and back.
+        conv = session.convert_entry_kind("question", q1["id"])
+        assert conv["kind"] == "context"
+        cid = conv["id"]
+        back = session.convert_entry_kind("context", cid)
+        assert back["kind"] == "question"
+
+        # Split one question into two at offset.
+        target_id = back["id"]
+        full_text = "1. First?\nA. 1\nB. 2\n\n2. Second?\nA. 3\nB. 4"
+        session.update_item(target_id, text=full_text)
+        split_at = full_text.index("2. Second?")
+        created = session.split_item(target_id, split_at)
+        snap = session.snapshot()
+        assert "First?" in snap["items"][target_id]["text"]
+        assert "Second?" in snap["items"][created["id"]]["text"]
+    finally:
+        session.close()

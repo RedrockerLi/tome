@@ -13,6 +13,7 @@
 | `tome build` | 增量构建或全量重建指定知识库的 SQLite FTS5 + 向量索引 |
 | `tome search` | 执行混合检索或纯词法检索，验证召回质量 |
 | `tome solve` | 对单块题目执行预检索 + Tool Calling 求解 |
+| `tome exam` | 启动本机考场流水线 Web 工作台（OCR、人工核对、自动切后端与逐题求解） |
 | `tome bench` | 执行并发 Benchmark 评测与报告生成 |
 | `tome config` | 查看或原子修改 `config.yaml` 与 `kb/<name>/profile.yaml` |
 
@@ -43,6 +44,11 @@ tome search --kb <name> <query> [--top-k 5] [--collection all] [--lexical-only] 
 ### `tome solve`
 ```text
 tome solve --kb <name> [<question> | --file PATH] [--llm PROFILE] [--embedding-backend {llama_cpp,openai_api}] [--stream | --no-stream] [--time-budget SEC] [--wrapup-reserve SEC]
+```
+
+### `tome exam`
+```text
+tome exam --kb <name> [--llm PROFILE] [--ocr {vlm,cpu}] [--embedding-backend {llama_cpp,openai_api}] [--host 127.0.0.1] [--port 8765] [--resume DIR] [--no-browser] [--stream | --no-stream] [--time-budget SEC] [--wrapup-reserve SEC]
 ```
 
 ### `tome bench`
@@ -96,6 +102,10 @@ tome bench --kb operating_systems --dataset kb/operating_systems/benchmarks/os_b
 | `src/tome/tools/` | `registry`、`knowledge`、`calculator` |
 | `src/tome/agent/` | `prompts`、`solver` |
 | `src/tome/benchmark/` | `schema`、`grading`、`metrics`、`runner` |
+| `src/tome/services/` | 模型服务进程托管（启动命令、健康检查、独占 GPU 切换与退出清理） |
+| `src/tome/ocr/` | 可拔插 OCR 后端（`VlmOcrBackend`、`RapidOcrBackend`）、图片预处理与通用规则拆分器 |
+| `src/tome/exam/` | 考场流水线状态机、连续题流管理、会话落盘恢复与结果导出 |
+| `src/tome/web/` | FastAPI 路由、SSE 事件流与本地单页工作台前端 |
 | `src/tome/cli.py` | `tome` 命令行调度 |
 
 运行离线单元测试（全部基于 Mock，不依赖外部网络或 API Key）：

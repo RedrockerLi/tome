@@ -1,0 +1,139 @@
+"""FastAPI web API and CLI parser tests for `tome exam`."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from tome.cli import build_parser
+from tome.config import ExamConfig, KBProfile
+from tome.exam import ExamSession, ExamStore
+from tome.models import SolveResult
+from tome.ocr import DraftBlock, PageDraft
+from tome.services import ServiceManager, ServiceSpec, ServiceStatus
+from tome.web import create_exam_app
+
+
+def _png_bytes() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (80, 60), (255, 255, 255)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class _StubOcr:
+    name = "cpu"
+    service_name = ""
+    exclusive_gpu = False
+
+    def recognize(self, _path: Path, *, image_id: str) -> PageDraft:
+        return PageDraft(
+            image_id=image_id,
+            raw_text="1. Q?\nA. 1\nB. 2\nC. 3\nD. 4",
+            blocks=[
+                DraftBlock(kind="question", label="1", text="1. Q?\nA. 1\nB. 2\nC. 3\nD. 4")
+            ],
+            backend="cpu",
+            parser="stub",
+        )
+
+    def close(self) -> None:
+        pass
+
+
+class _StubSolver:
+    def solve(self, _q: str, *, stream: bool = True, on_event=None) -> SolveResult:
+        return SolveResult(status="done", answer="最终答案 C", pick="C", elapsed_sec=0.05)
+
+
+class _StubServices(ServiceManager):
+    def __init__(self) -> None:
+        super().__init__({"solver_llm": ServiceSpec(name="solver_llm")})
+
+    def switch_to(self, target_name: str) -> ServiceStatus:
+        return ServiceStatus(name=target_name, state="running", healthy=True, managed=False)
+
+    def stop_all_managed(self) -> None:
+        pass
+
+
+def test_web_api_end_to_end(tmp_path: Path) -> None:
+    kb_dir = tmp_path / "kb" / "demo"
+    kb_dir.mkdir(parents=True)
+    session = ExamSession(
+        kb_profile=KBProfile(name="demo", domain="Demo", kb_dir=kb_dir, profile_path=kb_dir / "profile.yaml"),
+        store=ExamStore(tmp_path / "run_web"),
+        exam_cfg=ExamConfig(solver_service="solver_llm", auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: _StubOcr(),
+        solver_factory=lambda: (_StubSolver(), lambda: None),
+        service_manager=_StubServices(),
+    )
+    app = create_exam_app(session, close_on_shutdown=True)
+    with TestClient(app) as client:
+        r_idx = client.get("/")
+        assert r_idx.status_code == 200
+        assert "tome exam" in r_idx.text
+
+        # Upload 2 images and reorder them.
+        png = _png_bytes()
+        r_up = client.post(
+            "/api/images",
+            files=[
+                ("files", ("page_2.png", png, "image/png")),
+                ("files", ("page_1.png", png, "image/png")),
+            ],
+        )
+        assert r_up.status_code == 200
+        imgs = r_up.json()["state"]["images"]
+        assert [i["filename"] for i in imgs] == ["page_1.png", "page_2.png"]
+
+        r_ord = client.put(
+            "/api/images/order",
+            json={"ordered_ids": [imgs[1]["id"], imgs[0]["id"]]},
+        )
+        assert r_ord.status_code == 200
+        assert [i["filename"] for i in r_ord.json()["images"]] == ["page_2.png", "page_1.png"]
+
+        # Create context and item, bind and unbind via PATCH.
+        c = client.post("/api/contexts", json={"title": "代码A", "content": "x = 1"}).json()["context"]
+        q = client.post(
+            "/api/items",
+            json={"text": "1. 值？\nA. 0\nB. 1\nC. 2\nD. 3", "context_id": c["id"]},
+        ).json()["item"]
+        assert q["context_id"] == c["id"]
+
+        r_unbind = client.patch(f"/api/items/{q['id']}", json={"context_id": None})
+        assert r_unbind.status_code == 200
+        assert r_unbind.json()["item"]["context_id"] is None
+
+        # Confirm item, switch to solver, and verify exports.
+        assert client.post(f"/api/items/{q['id']}/confirm").status_code == 200
+        assert client.post("/api/phase/switch-solver").status_code == 200
+
+        r_exp = client.get("/api/export/answers?format=txt")
+        assert r_exp.status_code == 200
+        assert q["id"] in r_exp.text
+
+
+def test_cli_parses_exam_command() -> None:
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "exam",
+            "--kb",
+            "gpu_exam",
+            "--ocr",
+            "cpu",
+            "--port",
+            "9000",
+            "--no-browser",
+        ]
+    )
+    assert args.command == "exam"
+    assert args.kb == "gpu_exam"
+    assert args.ocr == "cpu"
+    assert args.port == 9000
+    assert args.no_browser is True
