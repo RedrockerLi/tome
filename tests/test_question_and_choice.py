@@ -119,3 +119,66 @@ def test_single_block_prompt_keeps_context_and_stem_together() -> None:
     assert prompt.startswith("【题目（不定项）】\n背景材料:设数组长度为 N=1024。")
     assert "A. 选项一" in prompt
     assert "B. 选项二" in prompt
+
+
+
+def test_normalize_choice_trailing_json_markdown_and_cross_check() -> None:
+    # 1. Markdown analysis containing tricky contrastive prose + trailing fenced JSON block.
+    q38_with_json = (
+        "## 逐项判断\n"
+        "- **A. 模式(1) 间隔 8 字节、2 次事务；模式(2) 间隔 128 字节、32 次事务** —— 正确。\n"
+        "- **B. ...** —— 错误。\n"
+        "- **C. ...** —— 错误。\n"
+        "- **D. 模式(1) 间隔 16 字节、4 次事务；模式(2) 间隔 128 字节、32 次事务** —— 模式(2) 正确，但模式(1) 间隔与事务数均错，**错误**。\n\n"
+        "```json\n"
+        '{"judgments": {"A": true, "B": false, "C": false, "D": false}, "answer": "A"}\n'
+        "```"
+    )
+    formatted, pick, warn = normalize_choice_answer(q38_with_json, "ABCD", select_false=False)
+    assert pick == "A"
+    assert warn == ""
+    assert "```json" not in formatted
+    assert formatted.endswith("最终答案 A")
+
+    # 2. Multi-choice + reverse question (select_false=True) with list answer & raw JSON.
+    neg_json = (
+        "分析完成，B 与 D 表述错误。\n"
+        '{"judgments": {"A": true, "B": false, "C": true, "D": false}, "answer": ["D", "B"]}'
+    )
+    formatted2, pick2, warn2 = normalize_choice_answer(neg_json, "ABCD", select_false=True)
+    assert pick2 == "BD"
+    assert warn2 == ""
+    assert formatted2.endswith("最终答案 BD")
+
+    # 3. Disagreement between JSON answer and judgments keeps answer and surfaces warning (no silent overwrite).
+    mismatch = (
+        "分析完毕。\n"
+        "```json\n"
+        '{"judgments": {"A": true, "B": false, "C": true, "D": false}, "answer": "A"}\n'
+        "```"
+    )
+    formatted3, pick3, warn3 = normalize_choice_answer(mismatch, "ABCD", select_false=False)
+    assert pick3 == "A"
+    assert "不一致" in warn3
+    assert formatted3.endswith("最终答案 A")
+
+    # 4. Missing answer in JSON falls back to complete judgments.
+    no_ans = '推导略。\n```json\n{"judgments": {"A": true, "B": false, "C": true, "D": false}}\n```'
+    formatted4, pick4, warn4 = normalize_choice_answer(no_ans, "ABCD", select_false=False)
+    assert pick4 == "AC"
+    assert warn4 == ""
+    assert formatted4.endswith("最终答案 AC")
+
+
+def test_normalize_choice_legacy_fallback_handles_contrastive_clause_in_q38() -> None:
+    q38_legacy = (
+        "- **A. 模式(1)：间隔 8 字节、2 次事务；模式(2)：间隔 128 字节、32 次事务** —— 与上述推导完全一致，**正确**。\n"
+        "- **B. 模式(1) 间隔 8 字节但只有 1 次事务；模式(2) 16 次事务** —— 跨度超 128B，**错误**。\n"
+        "- **C. 模式(1) 间隔 4 字节、2 次事务；模式(2) 间隔 32 字节、8 次事务** —— 间隔应为 8B 与 128B，**错误**。\n"
+        "- **D. 模式(1) 间隔 16 字节、4 次事务；模式(2) 间隔 128 字节、32 次事务** —— 模式(2) 正确，但模式(1) 间隔与事务数均错（16 字节对应 `A[t*4]`），**错误**。\n"
+        "最终答案 A"
+    )
+    formatted, pick, warn = normalize_choice_answer(q38_legacy, "ABCD", select_false=False)
+    assert pick == "A"
+    assert warn == ""
+    assert formatted.endswith("最终答案 A")

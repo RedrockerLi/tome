@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
+from typing import Any
 
 from tome.models import ParsedOption, ParsedQuestion
 
@@ -47,7 +49,26 @@ _OPTION_LINE_VERDICT_RE = re.compile(
     r"(?:[：:,，—–\-][ \t]*|[)）][ \t]*[：:,，—–\-]?[ \t]*)"
     r"(?:均|都|皆)?(?:为|是)?(不正确|正确|错误)"
     r"(?=[。；;，,：:、！!（(.\s]|$)"
+    r"(?![ \t]*[,，；;]?[ \t]*(?:但|但是|然而|不过|却|只是))"
 )
+_OPTION_LINE_END_VERDICT_RE = re.compile(
+    r"^[ \t]*(?:(?:#{1,4}|[-•+]|\d+[.)、])[ \t]+)?(?:选项[ \t]*)?"
+    r"(?:\(|\[|（)?([A-H])(?:\)|\]|）)?(?:[ \t]*(?:项|选项))?"
+    r"(?:[ \t]*[.、．:：)\]]|[ \t]*[(（])[ \t]*"
+    r".*?"
+    r"(?:[：:,，—–\-→][ \t]*|[)）][ \t]*[：:,，—–\-→]?[ \t]*|[ \t]+)"
+    r"(?:均|都|皆)?(?:为|是)?(不正确|正确|错误)"
+    r"[ \t]*[。！!.]?[ \t]*$"
+)
+_TRAILING_FENCED_JSON_RE = re.compile(
+    r"(?:\n|^)[ \t]*```(?:json)?[ \t]*\n?(\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})[ \t]*\n?[ \t]*```[ \t]*\Z",
+    re.DOTALL | re.IGNORECASE,
+)
+_TRAILING_RAW_JSON_RE = re.compile(
+    r"(?:\n|^)[ \t]*(\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})[ \t]*\Z",
+    re.DOTALL,
+)
+_JSON_CHOICE_KEYS = frozenset({"answer", "judgments", "verdicts", "options", "pick", "selected"})
 
 
 def strip_choice_tag(text: str) -> str:
@@ -179,6 +200,90 @@ def _split_final_answer(raw: str) -> tuple[str, str]:
     return text, ""
 
 
+def _extract_trailing_json(raw: str) -> tuple[str, dict[str, Any] | None]:
+    """Extract a trailing mini-JSON block (`{"judgments": ..., "answer": ...}`) if present."""
+    text = (raw or "").strip()
+    if not text:
+        return "", None
+    for pat in (_TRAILING_FENCED_JSON_RE, _TRAILING_RAW_JSON_RE):
+        m = pat.search(text)
+        if not m:
+            continue
+        try:
+            obj = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and (_JSON_CHOICE_KEYS & set(obj.keys())):
+            body = text[: m.start()].strip()
+            return body, obj
+    return text, None
+
+
+def _coerce_bool_verdict(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = unicodedata.normalize("NFKC", val).strip().lower()
+        if low in ("true", "t", "yes", "y", "1", "正确", "对", "成立"):
+            return True
+        if low in ("false", "f", "no", "n", "0", "错误", "不正确", "错", "不成立"):
+            return False
+    return None
+
+
+def _parse_json_choice_payload(
+    obj: dict[str, Any],
+    labels: str,
+) -> tuple[str, bool, dict[str, bool]]:
+    """Parse answer letters and per-option boolean judgments from trailing JSON object.
+
+    Returns (raw_canonical_letters, answer_valid, judgments_map).
+    """
+    allowed = set(labels)
+    raw_ans: Any = None
+    for key in ("answer", "pick", "selected"):
+        if key in obj and obj[key] is not None:
+            raw_ans = obj[key]
+            break
+
+    ans_letters = ""
+    ans_valid = False
+    if isinstance(raw_ans, list):
+        joined = "".join(str(x) for x in raw_ans)
+        norm_ans = unicodedata.normalize("NFKC", joined).upper()
+        found_alpha = re.findall(r"[A-Z]", norm_ans)
+        if found_alpha and all(ch in allowed for ch in found_alpha):
+            ans_letters = "".join(ch for ch in labels if ch in set(found_alpha))
+            ans_valid = bool(ans_letters)
+    elif isinstance(raw_ans, str) and raw_ans.strip():
+        norm_ans = unicodedata.normalize("NFKC", raw_ans).upper()
+        found_alpha = re.findall(r"[A-Z]", norm_ans)
+        if found_alpha and all(ch in allowed for ch in found_alpha):
+            ans_letters = "".join(ch for ch in labels if ch in set(found_alpha))
+            ans_valid = bool(ans_letters)
+
+    judgments: dict[str, bool] = {}
+    raw_j = obj.get("judgments")
+    if not isinstance(raw_j, dict):
+        raw_j = obj.get("verdicts")
+    if not isinstance(raw_j, dict):
+        raw_j = obj.get("options")
+    if isinstance(raw_j, dict):
+        for k, v in raw_j.items():
+            key_norm = unicodedata.normalize("NFKC", str(k)).strip().upper()
+            m_k = re.search(r"[A-H]", key_norm)
+            if not m_k:
+                continue
+            letter = m_k.group(0)
+            if letter not in allowed:
+                continue
+            coerced = _coerce_bool_verdict(v)
+            if coerced is not None:
+                judgments[letter] = coerced
+
+    return ans_letters, ans_valid, judgments
+
+
 def _extract_votes(text: str, labels: str) -> dict[str, bool | None]:
     voted: dict[str, set[bool]] = {}
     norm = unicodedata.normalize("NFKC", text)
@@ -190,7 +295,13 @@ def _extract_votes(text: str, labels: str) -> dict[str, bool | None]:
     allowed = set(labels)
     for line in norm.splitlines():
         scan_start = 0
+        lm_end = _OPTION_LINE_END_VERDICT_RE.match(line)
         lm = _OPTION_LINE_VERDICT_RE.match(line)
+        if lm_end:
+            letter = lm_end.group(1)
+            if letter in allowed:
+                voted.setdefault(letter, set()).add(lm_end.group(2) == "正确")
+            continue
         if lm:
             letter = lm.group(1)
             if letter in allowed:
@@ -215,8 +326,36 @@ def normalize_choice_answer(
 ) -> tuple[str, str, str]:
     """Normalize a choice response.
 
+    Prefers a trailing structured JSON block (`{"judgments": {...}, "answer": "..."}`),
+    falling back gracefully to legacy `最终答案 <字母>` parsing.
     Returns (formatted_answer, canonical_pick_letters, warning_or_error).
     """
+    json_body, json_obj = _extract_trailing_json(raw_text)
+    if json_obj is not None:
+        # Remove any redundant legacy `最终答案 ...` line directly above the JSON block.
+        clean_body, _ = _split_final_answer(json_body)
+        ans_letters, ans_valid, judgments = _parse_json_choice_payload(json_obj, labels)
+        wanted = "".join(ch for ch in labels if judgments.get(ch) == (not select_false))
+        complete = len(judgments) == len(labels) and len(labels) > 0
+
+        if ans_valid:
+            warning = ""
+            if judgments and any(
+                (ch in ans_letters) != (val != select_false)
+                for ch, val in judgments.items()
+            ):
+                hint = wanted if complete else "不完整"
+                warning = f"JSON 中 answer({ans_letters}) 与逐项 judgments({hint}) 不一致，请人工复核"
+            formatted = "\n".join(x for x in (clean_body, f"最终答案 {ans_letters}") if x)
+            return formatted, ans_letters, warning
+
+        if complete and wanted:
+            note = "（JSON 缺少有效 answer，已按完整逐项 judgments 整理）"
+            formatted = "\n".join(x for x in (clean_body, note, f"最终答案 {wanted}") if x)
+            return formatted, wanted, ""
+
+        return clean_body, "", "JSON 答案缺少有效选项"
+
     body, letters = _split_final_answer(raw_text)
     body = re.sub(
         r"(?:(?<=^)|(?<=[。；;，,！!：:\n]))([ \t]*(?:[-•+][ \t]+)?(?:选项[ \t]*)?[A-H])[,，][ \t]*(?=正确|错误|不正确)",

@@ -331,7 +331,7 @@ class TomeSolver:
                 else:
                     wrap_msg = (
                         "已达到工具调用轮次上限。请停止调用工具，直接基于已有信息完成最终作答；"
-                        "如为选择题，末行严格按“最终答案 <字母>”格式输出。"
+                        '如为选择题，最后附上独立 ```json 代码块：`{"judgments": {"A": true, ...}, "answer": "<字母>"}`。'
                     )
                     messages.append({"role": "user", "content": wrap_msg})
 
