@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 from tome.ocr import (
     PageDraft,
+    decrypt_and_render_pdf,
     extract_context_scope,
     extract_numeric_label,
     is_pdf_upload,
     is_supported_upload_file,
-    render_and_probe_pdf,
     validate_question_block,
 )
 from tome.ocr.splitter import _line_option_letters, extract_question_label
@@ -85,12 +85,19 @@ class StreamStitcher:
     # Image batch management
     # ------------------------------------------------------------------
 
-    def add_images(self, files: list[tuple[str, bytes]]) -> list[dict[str, Any]]:
+    def add_images(
+        self,
+        files: list[tuple[str, bytes]],
+        *,
+        pdf_password: str | None = None,
+        pdf_passwords: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
         if not files:
             return []
         s = self._session
         sorted_files = sorted(files, key=lambda pair: natural_sort_key(pair[0]))
         max_side = s.get_max_image_side()
+        pw_map = pdf_passwords or {}
 
         prepared: list[tuple[str, str, bytes, list[Any] | None]] = []
         for filename, raw_bytes in sorted_files:
@@ -99,8 +106,16 @@ class StreamStitcher:
             if not is_supported_upload_file(filename, raw_bytes):
                 raise ValueError(f"不支持的文件格式: {filename}（仅支持图片与 PDF 文件）")
             if is_pdf_upload(filename, raw_bytes):
-                rendered_pages = render_and_probe_pdf(raw_bytes, max_side=max_side)
-                prepared.append(("pdf", filename, raw_bytes, rendered_pages))
+                pw = pw_map.get(filename)
+                if pw is None:
+                    pw = pdf_password
+                clean_pdf_bytes, rendered_pages = decrypt_and_render_pdf(
+                    raw_bytes,
+                    max_side=max_side,
+                    password=pw,
+                    filename=filename,
+                )
+                prepared.append(("pdf", filename, clean_pdf_bytes, rendered_pages))
             else:
                 prepared.append(("image", filename, raw_bytes, None))
 

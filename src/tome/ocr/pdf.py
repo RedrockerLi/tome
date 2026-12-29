@@ -42,6 +42,36 @@ def is_supported_upload_file(filename: str, raw_bytes: bytes) -> bool:
     return suffix == "" or suffix in SUPPORTED_IMAGE_EXTS
 
 
+class PdfPasswordRequiredError(ValueError):
+    """Raised when an encrypted PDF needs a password or the supplied password is incorrect."""
+
+    def __init__(self, *, filename: str = "", wrong_password: bool = False) -> None:
+        self.filename = str(filename or "")
+        self.wrong_password = bool(wrong_password)
+        name_part = f"「{self.filename}」" if self.filename else ""
+        if self.wrong_password:
+            msg = f"PDF 文件{name_part}密码错误，请重新输入。"
+        else:
+            msg = f"PDF 文件{name_part}已加密，请输入打开密码。"
+        super().__init__(msg)
+
+
+def _unlock_pdf_document(
+    doc: Any,
+    *,
+    password: str | None = None,
+    filename: str = "",
+) -> bool:
+    """Authenticate an encrypted PyMuPDF document. Returns True if decryption was performed."""
+    if not doc.needs_pass:
+        return False
+    if password is None or password == "":
+        raise PdfPasswordRequiredError(filename=filename, wrong_password=False)
+    if not doc.authenticate(password):
+        raise PdfPasswordRequiredError(filename=filename, wrong_password=True)
+    return True
+
+
 @dataclass
 class PdfPageProbe:
     page_index: int
@@ -391,13 +421,19 @@ def inspect_pdf_page(page: Any, *, page_index: int | None = None) -> PdfPageProb
     )
 
 
-def render_and_probe_pdf(
+def decrypt_and_render_pdf(
     raw_bytes: bytes,
     *,
     max_side: int = 2048,
     max_pages: int = MAX_PDF_PAGES,
-) -> list[RenderedPdfPage]:
-    """Validate, probe extractability, and render each PDF page as JPEG bytes."""
+    password: str | None = None,
+    filename: str = "",
+) -> tuple[bytes, list[RenderedPdfPage]]:
+    """Validate, decrypt (if password-protected), probe, and render each PDF page as JPEG bytes.
+
+    Returns `(clean_pdf_bytes, rendered_pages)` where `clean_pdf_bytes` has encryption removed
+    when the document required a password so persisted session PDFs need no stored passwords.
+    """
     if not raw_bytes:
         raise ValueError("PDF 文件为空。")
     if len(raw_bytes) > MAX_PDF_BYTES:
@@ -411,14 +447,17 @@ def render_and_probe_pdf(
         raise ValueError(f"无法解析 PDF 文件: {exc}") from exc
 
     try:
-        if doc.needs_pass:
-            raise ValueError("PDF 文件已加密，请先解除密码保护后再上传。")
+        was_encrypted = _unlock_pdf_document(doc, password=password, filename=filename)
         if len(doc) == 0:
             raise ValueError("PDF 文件不包含任何页面。")
         if len(doc) > max_pages:
             raise ValueError(
                 f"PDF 页数超过上限（最多支持 {max_pages} 页，当前 {len(doc)} 页）。"
             )
+
+        clean_pdf_bytes = (
+            doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_NONE) if was_encrypted else raw_bytes
+        )
 
         rendered: list[RenderedPdfPage] = []
         target_side = max(512, int(max_side))
@@ -440,9 +479,28 @@ def render_and_probe_pdf(
                     probe=probe,
                 )
             )
-        return rendered
+        return clean_pdf_bytes, rendered
     finally:
         doc.close()
+
+
+def render_and_probe_pdf(
+    raw_bytes: bytes,
+    *,
+    max_side: int = 2048,
+    max_pages: int = MAX_PDF_PAGES,
+    password: str | None = None,
+    filename: str = "",
+) -> list[RenderedPdfPage]:
+    """Validate, probe extractability, and render each PDF page as JPEG bytes."""
+    _, rendered = decrypt_and_render_pdf(
+        raw_bytes,
+        max_side=max_side,
+        max_pages=max_pages,
+        password=password,
+        filename=filename,
+    )
+    return rendered
 
 
 def extract_pdf_page_draft(
@@ -451,6 +509,7 @@ def extract_pdf_page_draft(
     page_index: int,
     image_id: str,
     replacements: Sequence[tuple[str, str]] | None = None,
+    password: str | None = None,
 ) -> PageDraft | None:
     """Directly parse a PDF page into a PageDraft if extractable, else return None for OCR fallback."""
     try:
@@ -459,8 +518,7 @@ def extract_pdf_page_draft(
         raise ValueError(f"无法解析 PDF 文件: {exc}") from exc
 
     try:
-        if doc.needs_pass:
-            raise ValueError("PDF 文件已加密，请先解除密码保护后再上传。")
+        _unlock_pdf_document(doc, password=password, filename=Path(pdf_path).name)
         if page_index < 0 or page_index >= len(doc):
             raise ValueError(f"PDF 页码越界: {page_index}（总页数 {len(doc)}）。")
 

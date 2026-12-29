@@ -1065,3 +1065,84 @@ def test_direct_pdf_not_blocked_by_leading_queued_ocr_during_solving(tmp_path: P
         assert svc.actions == [("start", "solver_llm")]
     finally:
         resumed.close()
+
+
+def test_encrypted_pdf_decrypted_persisted_and_resumed_without_password(tmp_path: Path) -> None:
+    import pymupdf
+    import pytest
+    from tome.ocr import PdfPasswordRequiredError
+
+    doc = pymupdf.open()
+    p = doc.new_page(width=595, height=842)
+    p.insert_text(
+        (50, 72),
+        "1. Encrypted exam question about GPU shared memory banks?\n"
+        "A. 16 banks\n"
+        "B. 32 banks\n"
+        "C. 64 banks\n"
+        "D. 128 banks\n",
+        fontsize=11,
+    )
+    enc_bytes = doc.tobytes(
+        encryption=pymupdf.PDF_ENCRYPT_AES_256,
+        user_pw="open123",
+        owner_pw="owner456",
+    )
+    doc.close()
+
+    session_dir = tmp_path / "run_enc_pdf"
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(session_dir),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: _FakeOcrBackend({}, service_name=""),
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+    )
+    try:
+        with pytest.raises(PdfPasswordRequiredError) as e_req:
+            session.add_images([("secret_exam.pdf", enc_bytes)])
+        assert e_req.value.wrong_password is False
+        assert e_req.value.filename == "secret_exam.pdf"
+
+        with pytest.raises(PdfPasswordRequiredError) as e_wrong:
+            session.add_images([("secret_exam.pdf", enc_bytes)], pdf_password="bad")
+        assert e_wrong.value.wrong_password is True
+
+        added = session.add_images([("secret_exam.pdf", enc_bytes)], pdf_password="open123")
+        assert len(added) == 1
+        assert added[0]["source_kind"] == "pdf_page"
+        assert added[0]["pdf_has_text"] is True
+
+        # Stored PDF on disk is decrypted and password is NOT saved anywhere in session.json.
+        stored_pdf = session.store.resolve_image_path(added[0]["pdf_path"])
+        with pymupdf.open(stored_pdf) as saved_doc:
+            assert not saved_doc.needs_pass
+        assert "open123" not in session.store.state_path.read_text(encoding="utf-8")
+
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["counts"]["images_done"] == 1)
+        snap = session.snapshot()
+        assert snap["images"][0]["backend"] == "pdf_text"
+        assert any("shared memory banks" in it["text"] for it in snap["items"].values())
+    finally:
+        session.close()
+
+    # Resuming works without re-entering any password.
+    resumed = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(session_dir),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: _FakeOcrBackend({}, service_name=""),
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+        resumed=True,
+    )
+    try:
+        rsnap = resumed.snapshot()
+        assert len(rsnap["images"]) == 1
+        assert rsnap["images"][0]["backend"] == "pdf_text"
+    finally:
+        resumed.close()

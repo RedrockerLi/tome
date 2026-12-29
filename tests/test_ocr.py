@@ -17,9 +17,11 @@ from tome.ocr import (
     MAX_PDF_PAGES,
     SUPPORTED_IMAGE_EXTS,
     PdfPageProbe,
+    PdfPasswordRequiredError,
     RapidOcrBackend,
     RenderedPdfPage,
     VlmOcrBackend,
+    decrypt_and_render_pdf,
     ensure_cpu_ocr_installed,
     extract_context_scope,
     extract_pdf_page_draft,
@@ -729,11 +731,16 @@ def test_pdf_mixed_two_page_direct_and_ocr_fallback(tmp_path: Path) -> None:
         extract_pdf_page_draft(pdf_path, page_index=2, image_id="img_003")
 
 
-def test_pdf_encrypted_corrupt_and_limits() -> None:
+def test_pdf_encrypted_corrupt_and_limits(tmp_path: Path) -> None:
     # Encrypted PDF
     doc = pymupdf.open()
     page = doc.new_page(width=595, height=842)
-    page.insert_text((50, 80), "Secret exam question content here", fontname="helv", fontsize=11)
+    page.insert_text(
+        (50, 80),
+        "1. Secret exam question content here?\nA. 1\nB. 2\nC. 3\nD. 4",
+        fontname="helv",
+        fontsize=11,
+    )
     enc_bytes = doc.tobytes(
         encryption=pymupdf.PDF_ENCRYPT_AES_256,
         user_pw="secret",
@@ -741,8 +748,38 @@ def test_pdf_encrypted_corrupt_and_limits() -> None:
     )
     doc.close()
 
-    with pytest.raises(ValueError, match="加密"):
-        render_and_probe_pdf(enc_bytes)
+    with pytest.raises(PdfPasswordRequiredError) as exc_missing:
+        render_and_probe_pdf(enc_bytes, filename="locked.pdf")
+    assert exc_missing.value.wrong_password is False
+    assert exc_missing.value.filename == "locked.pdf"
+    assert "加密" in str(exc_missing.value)
+
+    with pytest.raises(PdfPasswordRequiredError) as exc_wrong:
+        render_and_probe_pdf(enc_bytes, password="wrong", filename="locked.pdf")
+    assert exc_wrong.value.wrong_password is True
+    assert exc_wrong.value.filename == "locked.pdf"
+
+    clean_bytes, pages = decrypt_and_render_pdf(enc_bytes, password="secret", filename="locked.pdf")
+    assert len(pages) == 1
+    assert pages[0].probe.extractable is True
+    assert "Secret exam question" in pages[0].probe.text
+
+    # Decrypted bytes saved to disk open without needing any password.
+    dec_path = tmp_path / "decrypted.pdf"
+    dec_path.write_bytes(clean_bytes)
+    draft = extract_pdf_page_draft(dec_path, page_index=0, image_id="img_001")
+    assert draft is not None
+    assert draft.backend == "pdf_text"
+    assert "Secret exam question" in draft.raw_text
+
+    # extract_pdf_page_draft can also unlock an encrypted PDF on disk when given password.
+    enc_path = tmp_path / "encrypted.pdf"
+    enc_path.write_bytes(enc_bytes)
+    with pytest.raises(PdfPasswordRequiredError):
+        extract_pdf_page_draft(enc_path, page_index=0, image_id="img_001")
+    draft_pw = extract_pdf_page_draft(enc_path, page_index=0, image_id="img_001", password="secret")
+    assert draft_pw is not None
+    assert "Secret exam question" in draft_pw.raw_text
 
     # Corrupt PDF
     with pytest.raises(ValueError, match="无法解析 PDF 文件"):

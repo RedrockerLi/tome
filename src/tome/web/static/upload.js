@@ -111,35 +111,106 @@
       .join("");
   }
 
+  let pendingPwResolver = null;
+
+  function promptPdfPassword(filename, wrongPassword) {
+    return new Promise((resolve) => {
+      const modal = $("pdf-password-modal");
+      const input = $("pdf-password-input");
+      const desc = $("pdf-pw-desc");
+      const errEl = $("pdf-pw-error");
+      if (!modal || !input) {
+        resolve(null);
+        return;
+      }
+      pendingPwResolver = resolve;
+      const label = filename ? `「${filename}」` : "该 PDF 文件";
+      if (desc) {
+        desc.textContent = `请输入 ${label} 的打开密码，解密后的页面仅保存在本次本地会话中（不保存密码）。`;
+      }
+      if (errEl) {
+        if (wrongPassword) {
+          errEl.textContent = "密码错误，请重新输入。";
+          errEl.classList.remove("hidden");
+        } else {
+          errEl.textContent = "";
+          errEl.classList.add("hidden");
+        }
+      }
+      input.value = "";
+      modal.classList.remove("hidden");
+      setTimeout(() => input.focus(), 0);
+    });
+  }
+
+  function finishPdfPasswordPrompt(value) {
+    const modal = $("pdf-password-modal");
+    const input = $("pdf-password-input");
+    if (modal) modal.classList.add("hidden");
+    if (input) input.value = "";
+    const fn = pendingPwResolver;
+    pendingPwResolver = null;
+    if (fn) fn(value);
+  }
+
   async function uploadFiles(fileList) {
     if (isUploading) return;
     const files = Array.from(fileList || []).filter((f) => f && f.size > 0);
     if (!files.length) return;
-    const fd = new FormData();
-    files.forEach((f) =>
-      fd.append("files", f, f.name || (f.type === "application/pdf" ? "paste.pdf" : "paste.png"))
-    );
     const pickBtn = $("btn-pick-files");
     const hasPdf = files.some(
       (f) => f.type === "application/pdf" || (f.name && f.name.toLowerCase().endsWith(".pdf"))
     );
+    const passwordsMap = {};
     isUploading = true;
     if (pickBtn) pickBtn.disabled = true;
     if (hasPdf) {
       showToast("正在上传并展开 PDF 页面...");
     }
     try {
-      const resp = await api("POST", "/api/files", fd);
-      state.uploadCollapsed = false;
-      applyState(resp.state);
-      const pageCount = (resp.added && resp.added.length) || files.length;
-      showToast(
-        pageCount !== files.length
-          ? `已添加 ${pageCount} 页（来自 ${files.length} 个文件），可调整顺序后开始解析 / OCR`
-          : `已添加 ${pageCount} 个文件，可调整顺序后开始解析 / OCR`
-      );
-    } catch (err) {
-      showToast(`上传失败: ${err.message}`);
+      while (true) {
+        const fd = new FormData();
+        files.forEach((f) =>
+          fd.append("files", f, f.name || (f.type === "application/pdf" ? "paste.pdf" : "paste.png"))
+        );
+        if (Object.keys(passwordsMap).length > 0) {
+          fd.append("passwords", JSON.stringify(passwordsMap));
+        }
+        try {
+          const resp = await api("POST", "/api/files", fd);
+          state.uploadCollapsed = false;
+          applyState(resp.state);
+          const pageCount = (resp.added && resp.added.length) || files.length;
+          showToast(
+            pageCount !== files.length
+              ? `已添加 ${pageCount} 页（来自 ${files.length} 个文件），可调整顺序后开始解析 / OCR`
+              : `已添加 ${pageCount} 个文件，可调整顺序后开始解析 / OCR`
+          );
+          break;
+        } catch (err) {
+          if (err && err.code === "pdf_password_required") {
+            const fname = (err.data && err.data.filename) || "";
+            const wrong = Boolean(err.data && err.data.wrong_password);
+            const pw = await promptPdfPassword(fname, wrong);
+            if (pw === null) {
+              showToast("已取消上传加密 PDF");
+              break;
+            }
+            const targetKey =
+              fname ||
+              (files.find(
+                (f) =>
+                  f.type === "application/pdf" || (f.name && f.name.toLowerCase().endsWith(".pdf"))
+              ) || {}).name ||
+              "paste.pdf";
+            passwordsMap[targetKey] = pw;
+            showToast("正在校验密码并展开 PDF 页面...");
+            continue;
+          }
+          showToast(`上传失败: ${err.message}`);
+          break;
+        }
+      }
     } finally {
       isUploading = false;
       if (pickBtn) pickBtn.disabled = false;
@@ -151,6 +222,33 @@
     $("file-input").addEventListener("change", (e) => {
       uploadFiles(e.target.files);
       e.target.value = "";
+    });
+
+    const pwForm = $("pdf-password-form");
+    if (pwForm) {
+      pwForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const input = $("pdf-password-input");
+        const val = input ? input.value : "";
+        if (!val) return;
+        finishPdfPasswordPrompt(val);
+      });
+    }
+    if ($("btn-pdf-pw-close")) {
+      $("btn-pdf-pw-close").addEventListener("click", () => finishPdfPasswordPrompt(null));
+    }
+    if ($("btn-pdf-pw-cancel")) {
+      $("btn-pdf-pw-cancel").addEventListener("click", () => finishPdfPasswordPrompt(null));
+    }
+    if ($("pdf-password-modal")) {
+      $("pdf-password-modal").addEventListener("click", (e) => {
+        if (e.target === $("pdf-password-modal")) finishPdfPasswordPrompt(null);
+      });
+    }
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && pendingPwResolver) {
+        finishPdfPasswordPrompt(null);
+      }
     });
 
     const dz = $("drop-zone");

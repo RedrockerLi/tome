@@ -226,6 +226,24 @@
     </div>
   </div>
 
+  <div id="pdf-password-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-dialog-narrow">
+      <div class="modal-header">
+        <strong>🔒 PDF 已加密，请输入密码</strong>
+        <button id="btn-pdf-pw-close" type="button" class="btn btn-ghost btn-xs">关闭</button>
+      </div>
+      <form id="pdf-password-form" class="pdf-pw-form">
+        <div id="pdf-pw-desc" class="muted">请输入加密 PDF 的打开密码，解密后的页面仅保存在本次本地会话中（不保存密码）。</div>
+        <input id="pdf-password-input" type="password" class="pdf-pw-input" placeholder="输入 PDF 打开密码" autocomplete="off" required />
+        <div id="pdf-pw-error" class="pdf-pw-error hidden"></div>
+        <div class="pdf-pw-actions">
+          <button id="btn-pdf-pw-cancel" type="button" class="btn btn-secondary btn-sm">取消</button>
+          <button id="btn-pdf-pw-submit" type="submit" class="btn btn-primary btn-sm">解锁并上传</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
   <script src="/static/state.js"></script>
   <script src="/static/markdown.js"></script>

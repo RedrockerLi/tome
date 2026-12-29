@@ -95,8 +95,20 @@
       json = null;
     }
     if (!resp.ok) {
-      const detail = (json && json.detail) || text || `HTTP ${resp.status}`;
-      throw new Error(detail);
+      const rawDetail = json && json.detail;
+      const msg =
+        typeof rawDetail === "string"
+          ? rawDetail
+          : (rawDetail && typeof rawDetail === "object" && rawDetail.message) ||
+            text ||
+            `HTTP ${resp.status}`;
+      const err = new Error(msg);
+      err.status = resp.status;
+      if (rawDetail && typeof rawDetail === "object") {
+        err.code = rawDetail.code || "";
+        err.data = rawDetail;
+      }
+      throw err;
     }
     return json;
   }

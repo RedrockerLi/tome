@@ -11,17 +11,28 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Body, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from tome.doctor import run_doctor
 from tome.exam import ExamSession
+from tome.ocr import PdfPasswordRequiredError
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 def _handle_session_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, PdfPasswordRequiredError):
+        return HTTPException(
+            status_code=422,
+            detail={
+                "code": "pdf_password_required",
+                "message": str(exc),
+                "filename": exc.filename,
+                "wrong_password": exc.wrong_password,
+            },
+        )
     if isinstance(exc, KeyError):
         return HTTPException(status_code=404, detail=str(exc.args[0] if exc.args else exc))
     if isinstance(exc, ValueError):
@@ -240,7 +251,11 @@ def create_exam_app(
             raise _handle_session_error(exc) from exc
 
     @app.post("/api/files")
-    async def upload_files(files: list[UploadFile] = File(...)) -> dict[str, Any]:
+    async def upload_files(
+        files: list[UploadFile] = File(...),
+        password: str | None = Form(default=None),
+        passwords: str | None = Form(default=None),
+    ) -> dict[str, Any]:
         loaded: list[tuple[str, bytes]] = []
         for uf in files:
             data = await uf.read()
@@ -248,8 +263,24 @@ def create_exam_app(
                 loaded.append((uf.filename or "page.png", data))
         if not loaded:
             raise HTTPException(status_code=400, detail="未接收到有效文件")
+
+        pw_map: dict[str, str] | None = None
+        if passwords:
+            try:
+                parsed_pws = json.loads(passwords)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"passwords 字段必须为合法 JSON 对象: {exc}") from exc
+            if not isinstance(parsed_pws, dict):
+                raise HTTPException(status_code=400, detail="passwords 字段必须为 JSON 对象")
+            pw_map = {str(k): str(v) for k, v in parsed_pws.items() if v is not None}
+
         try:
-            added = await asyncio.to_thread(session.add_images, loaded)
+            added = await asyncio.to_thread(
+                session.add_images,
+                loaded,
+                pdf_password=password,
+                pdf_passwords=pw_map,
+            )
         except Exception as exc:
             raise _handle_session_error(exc) from exc
         return {"added": added, "state": session.snapshot()}

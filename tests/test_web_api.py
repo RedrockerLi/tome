@@ -256,3 +256,87 @@ def test_web_api_files_pdf_mixed_upload_and_validation(tmp_path: Path) -> None:
         assert imgs[0]["id"] not in called_ids
         assert set(called_ids) == {imgs[1]["id"], imgs[2]["id"]}
         assert any("GPU warp execution" in it["text"] for it in final_state["items"].values())
+
+
+def _make_encrypted_pdf_bytes(text: str, user_pw: str) -> bytes:
+    doc = pymupdf.open()
+    try:
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((72, 72), text, fontsize=12)
+        return doc.tobytes(
+            encryption=pymupdf.PDF_ENCRYPT_AES_256,
+            user_pw=user_pw,
+            owner_pw="owner-pw",
+        )
+    finally:
+        doc.close()
+
+
+def test_web_api_files_encrypted_pdf_password_flow(tmp_path: Path) -> None:
+    import json
+
+    session = ExamSession(
+        kb_profile=make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_web_enc_pdf"),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: StubOcr(),
+        solver_factory=lambda: (StubSolver(), lambda: None),
+        service_manager=FakeServiceManager(),
+        solver_text_service="solver_llm",
+    )
+    pdf1 = _make_encrypted_pdf_bytes(
+        "1. First secret question about CUDA streams?\nA. 1\nB. 2\nC. 3\nD. 4",
+        user_pw="pw-one",
+    )
+    pdf2 = _make_encrypted_pdf_bytes(
+        "2. Second secret question about tensor cores?\nA. 1\nB. 2\nC. 3\nD. 4",
+        user_pw="pw-two",
+    )
+
+    with TestClient(create_exam_app(session, close_on_shutdown=True)) as client:
+        r_idx = client.get("/")
+        assert 'id="pdf-password-modal"' in r_idx.text
+
+        # Missing password -> 422 structured error
+        r_no_pw = client.post(
+            "/api/files",
+            files=[("files", ("01_locked.pdf", pdf1, "application/pdf"))],
+        )
+        assert r_no_pw.status_code == 422
+        det = r_no_pw.json()["detail"]
+        assert det["code"] == "pdf_password_required"
+        assert det["filename"] == "01_locked.pdf"
+        assert det["wrong_password"] is False
+
+        # Wrong password -> 422 with wrong_password=True
+        r_bad_pw = client.post(
+            "/api/files",
+            files=[("files", ("01_locked.pdf", pdf1, "application/pdf"))],
+            data={"password": "nope"},
+        )
+        assert r_bad_pw.status_code == 422
+        det_bad = r_bad_pw.json()["detail"]
+        assert det_bad["code"] == "pdf_password_required"
+        assert det_bad["wrong_password"] is True
+
+        # Multi-PDF batch with distinct per-file passwords via JSON `passwords` map
+        r_ok = client.post(
+            "/api/files",
+            files=[
+                ("files", ("01_locked.pdf", pdf1, "application/pdf")),
+                ("files", ("02_locked.pdf", pdf2, "application/pdf")),
+            ],
+            data={"passwords": json.dumps({"01_locked.pdf": "pw-one", "02_locked.pdf": "pw-two"})},
+        )
+        assert r_ok.status_code == 200
+        imgs = r_ok.json()["state"]["images"]
+        assert [im["filename"] for im in imgs] == ["01_locked.pdf [P1]", "02_locked.pdf [P1]"]
+
+        # Direct parse both unlocked PDF pages without OCR
+        assert client.post("/api/ocr/start", json={}).status_code == 200
+        wait_until(lambda: client.get("/api/state").json()["counts"]["images_done"] == 2)
+        final_state = client.get("/api/state").json()
+        assert all(im["backend"] == "pdf_text" for im in final_state["images"])
+        all_texts = "\n".join(it["text"] for it in final_state["items"].values())
+        assert "CUDA streams" in all_texts and "tensor cores" in all_texts

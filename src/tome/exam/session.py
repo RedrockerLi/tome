@@ -474,8 +474,18 @@ class ExamSession:
     def set_ocr_backend(self, backend_name: str) -> dict[str, Any]:
         return self._scheduler.set_ocr_backend(backend_name)
 
-    def add_images(self, files: list[tuple[str, bytes]]) -> list[dict[str, Any]]:
-        return self._stitcher.add_images(files)
+    def add_images(
+        self,
+        files: list[tuple[str, bytes]],
+        *,
+        pdf_password: str | None = None,
+        pdf_passwords: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        return self._stitcher.add_images(
+            files,
+            pdf_password=pdf_password,
+            pdf_passwords=pdf_passwords,
+        )
 
     def reorder_images(self, ordered_ids: list[str]) -> list[dict[str, Any]]:
         return self._stitcher.reorder_images(ordered_ids)
