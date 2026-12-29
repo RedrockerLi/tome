@@ -27,6 +27,70 @@ _CODE_LINE_HINT_RE = re.compile(
 )
 _QUESTION_CUE_RE = re.compile(r"[？?]|下列|以下|哪一?项|哪[些个种]|是多少|应为|正确的是|错误的是|which\b|what\b|how\s+many\b", re.IGNORECASE)
 
+_RANGE_PATTERNS = (
+    re.compile(r"(?:第\s*)?(\d{1,3})\s*[-~～–—至到]\s*(\d{1,3})\s*题"),
+    re.compile(r"回答\s*第?\s*(\d{1,3})\s*[-~～–—至到]\s*(\d{1,3})(?:\s*小题|\s*题|\b)"),
+    re.compile(
+        r"\b(?:questions?|items?|problems?)\s+(\d{1,3})\s*(?:[-~–—]|to|through)\s*(\d{1,3})\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^\s*#{1,4}\s*(\d{1,3})\s*[-~～–—]\s*(\d{1,3})(?:\s|$)", re.MULTILINE),
+    re.compile(r"[（(\[【]\s*第?\s*(\d{1,3})\s*[-~～–—至到]\s*(\d{1,3})\s*题?[）)\]】]"),
+)
+_COUNT_PATTERNS = (
+    re.compile(r"(?:以下|下列|下面|后面|接下来)\s*(\d{1,2})\s*(?:道|个)?\s*(?:小题|选择题|题)"),
+    re.compile(r"\b(?:next|following)\s+(\d{1,2})\s+questions?\b", re.IGNORECASE),
+)
+_SECTION_BREAK_RE = re.compile(
+    r"^\s*(?:"
+    r"[一二三四五六七八九十]+[、.．]\s*\S|"
+    r"第[一二三四五六七八九十\d]+[大部节章]\s*|"
+    r"(?:Part|Section)\s+[A-Z0-9IVX]+(?:[.:：\s]|$)|"
+    r"#{2,3}\s+\S"
+    r")",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PURE_INT_LABEL_RE = re.compile(r"^\s*[Qq第]?\s*(\d{1,4})\s*题?\s*$")
+
+
+def extract_numeric_label(label: str) -> int | None:
+    """Extract an integer question number when the label represents a flat question number."""
+    m = _PURE_INT_LABEL_RE.match(label or "")
+    if not m:
+        return None
+    return int(m.group(1))
+
+
+def extract_context_scope(text: str) -> tuple[tuple[int, int] | None, int | None]:
+    """Detect explicit question-number range (start, end) or question count from material text."""
+    raw = text or ""
+    scope_range: tuple[int, int] | None = None
+    for pat in _RANGE_PATTERNS:
+        m = pat.search(raw)
+        if not m:
+            continue
+        start, end = int(m.group(1)), int(m.group(2))
+        if 1 <= start <= end and (end - start) <= 50:
+            scope_range = (start, end)
+            break
+
+    scope_count: int | None = None
+    for pat in _COUNT_PATTERNS:
+        m = pat.search(raw)
+        if not m:
+            continue
+        cnt = int(m.group(1))
+        if 1 <= cnt <= 30:
+            scope_count = cnt
+            break
+
+    return scope_range, scope_count
+
+
+def has_section_break(text: str) -> bool:
+    """Return True if text contains a major section/part heading that resets prior shared context."""
+    return bool(_SECTION_BREAK_RE.search(text or ""))
+
 
 def apply_ocr_replacements(
     text: str,
@@ -246,14 +310,26 @@ def split_page_text(
     if not groups:
         # Whole page has no complete A..H option sequence: either shared material/code or a cross-page fragment.
         if _looks_like_context_material(cleaned):
-            blocks.append(DraftBlock(kind="context", text=cleaned))
+            s_range, s_cnt = extract_context_scope(cleaned)
+            blocks.append(
+                DraftBlock(
+                    kind="context",
+                    text=cleaned,
+                    scope_range=s_range,
+                    scope_count=s_cnt,
+                    breaks_context=has_section_break(cleaned),
+                )
+            )
         else:
+            breaks = has_section_break(cleaned)
             blocks.append(
                 DraftBlock(
                     kind="question",
                     text=cleaned,
                     label=extract_question_label(cleaned),
                     warnings=["未检测到完整选项，可能为跨页片段（可向上合并或转为共享材料）"],
+                    uses_context="none" if breaks else "auto",
+                    breaks_context=breaks,
                 )
             )
         return PageDraft(
@@ -276,19 +352,31 @@ def split_page_text(
             has_following_questions=has_more,
         )
         if ctx_text:
-            blocks.append(DraftBlock(kind="context", text=ctx_text))
+            s_range, s_cnt = extract_context_scope(ctx_text)
+            blocks.append(
+                DraftBlock(
+                    kind="context",
+                    text=ctx_text,
+                    scope_range=s_range,
+                    scope_count=s_cnt,
+                    breaks_context=has_section_break(ctx_text),
+                )
+            )
 
         opt_text = "\n".join(opt_lines).strip()
         q_text = f"{stem_text}\n{opt_text}".strip() if stem_text else opt_text
         q_warnings = validate_question_block(q_text)
         if not stem_text:
             q_warnings.insert(0, "题干缺失（可能承接上一页末尾，可一键向上合并）")
+        stem_breaks = (not ctx_text) and has_section_break(stem_text)
         blocks.append(
             DraftBlock(
                 kind="question",
                 text=q_text,
                 label=extract_question_label(q_text),
                 warnings=q_warnings,
+                uses_context="none" if stem_breaks else "auto",
+                breaks_context=stem_breaks,
             )
         )
         cursor = grp.end_line
@@ -297,14 +385,26 @@ def split_page_text(
     trailing = "\n".join(lines[cursor:]).strip()
     if trailing:
         if _looks_like_context_material(trailing) and not _QUESTION_CUE_RE.search(trailing.splitlines()[-1]):
-            blocks.append(DraftBlock(kind="context", text=trailing))
+            s_range, s_cnt = extract_context_scope(trailing)
+            blocks.append(
+                DraftBlock(
+                    kind="context",
+                    text=trailing,
+                    scope_range=s_range,
+                    scope_count=s_cnt,
+                    breaks_context=has_section_break(trailing),
+                )
+            )
         else:
+            breaks = has_section_break(trailing)
             blocks.append(
                 DraftBlock(
                     kind="question",
                     text=trailing,
                     label=extract_question_label(trailing),
                     warnings=["页尾片段未含完整选项，可能与下一页合并"],
+                    uses_context="none" if breaks else "auto",
+                    breaks_context=breaks,
                 )
             )
 

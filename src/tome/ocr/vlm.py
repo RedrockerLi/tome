@@ -18,7 +18,9 @@ from .base import DraftBlock, OcrError, PageDraft
 from .preprocess import prepare_image
 from .splitter import (
     apply_ocr_replacements,
+    extract_context_scope,
     extract_question_label,
+    has_section_break,
     split_page_text,
     validate_question_block,
 )
@@ -32,10 +34,17 @@ _VLM_SYSTEM_PROMPT = (
     "1. 只转录原图内容，绝不解题、绝不给出答案、绝不改写或补全原图未出现的文字。\n"
     "2. 完整保留代码缩进、大小写、运算符、下标、标点、数学符号和选项字母（A/B/C/D 等）。\n"
     "3. 仅输出一个 JSON 对象，格式如下：\n"
-    '{"blocks": [{"kind": "context" | "question", "label": "题号或材料标识(可为空字符串)", "text": "完整原文"}]}\n'
-    "4. 分类规则：\n"
-    '   - "context"：供多道选择题共用的公共背景材料、代码段、参数说明或表格。\n'
-    '   - "question"：单道题目（包含题干与选项，若某道题内部自带只服务于本题的简短代码，可保留在该 question 内；若页面顶部承接上一页的残缺选项或底部是截断题干，仍按原样输出为 question）。\n'
+    '{"blocks": [\n'
+    '  {"kind": "context", "label": "材料标识(可空)", "text": "完整原文", "question_range": [起始题号, 结束题号]或null, "question_count": 题数或null},\n'
+    '  {"kind": "question", "label": "题号(可空)", "text": "完整题干与选项", "uses_context": "current" | "previous" | "none"}\n'
+    "]}\n"
+    "4. 分类与绑定标注规则：\n"
+    '   - "context"：供多道选择题共用的公共背景材料、代码段、参数说明或表格；若图中有题号范围提示（如“回答第9-13题”“Questions 9 to 13”）或题数提示（如“回答以下3题”），填入 question_range 或 question_count。\n'
+    '   - "question"：单道题目（含题干与选项；仅服务于本题的简短代码保留在本题内；跨页残缺题按原样输出）。\n'
+    '   - "uses_context"：\n'
+    '       * "current"：依赖本页上方出现的共享材料/代码（注意：即使题干简短未复述函数名，但明显依赖上文参数/代码才能作答的连续小题，也必须标 "current"）。\n'
+    '       * "previous"：位于页首且明显承接上一页共享材料/代码的连续小题。\n'
+    '       * "none"：题干完整自洽的独立概念题，或位于新大题/新分节标题之后、不依赖前文共享材料的题目。\n'
     "5. 不要输出 JSON 之外的任何说明文字。"
 )
 
@@ -113,10 +122,59 @@ def parse_vlm_structured_response(
             if not text:
                 continue
             label = str(entry.get("label") or "").strip()
-            if kind == "question" and not label:
-                label = extract_question_label(text)
-            b_warnings = validate_question_block(text) if kind == "question" else []
-            blocks.append(DraftBlock(kind=kind, text=text, label=label, warnings=b_warnings))
+            if kind == "context":
+                scope_range: tuple[int, int] | None = None
+                raw_range = entry.get("question_range")
+                if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2:
+                    try:
+                        s, e = int(raw_range[0]), int(raw_range[1])
+                        if 1 <= s <= e and (e - s) <= 50:
+                            scope_range = (s, e)
+                    except (TypeError, ValueError):
+                        pass
+                scope_count: int | None = None
+                raw_cnt = entry.get("question_count")
+                if raw_cnt is not None:
+                    try:
+                        val = int(raw_cnt)
+                        if 1 <= val <= 30:
+                            scope_count = val
+                    except (TypeError, ValueError):
+                        pass
+                if scope_range is None or scope_count is None:
+                    inferred_range, inferred_cnt = extract_context_scope(f"{label}\n{text}")
+                    scope_range = scope_range or inferred_range
+                    scope_count = scope_count or inferred_cnt
+                blocks.append(
+                    DraftBlock(
+                        kind="context",
+                        text=text,
+                        label=label,
+                        scope_range=scope_range,
+                        scope_count=scope_count,
+                        breaks_context=has_section_break(f"{label}\n{text}"),
+                    )
+                )
+            else:
+                if not label:
+                    label = extract_question_label(text)
+                b_warnings = validate_question_block(text)
+                raw_use = str(entry.get("uses_context") or "auto").strip().lower()
+                if raw_use not in ("current", "previous", "none", "auto"):
+                    raw_use = "auto"
+                breaks = has_section_break(text)
+                if breaks and raw_use == "auto":
+                    raw_use = "none"
+                blocks.append(
+                    DraftBlock(
+                        kind="question",
+                        text=text,
+                        label=label,
+                        warnings=b_warnings,
+                        uses_context=raw_use,  # type: ignore[arg-type]
+                        breaks_context=breaks,
+                    )
+                )
             raw_parts.append(text)
         if blocks:
             return PageDraft(

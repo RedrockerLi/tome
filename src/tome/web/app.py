@@ -228,19 +228,43 @@ def create_exam_app(session: ExamSession, *, close_on_shutdown: bool = False) ->
 
     @app.patch("/api/items/{item_id}")
     async def update_item(item_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {}
-        if "text" in payload:
-            kwargs["text"] = str(payload["text"])
-        if "label" in payload:
-            kwargs["label"] = str(payload["label"])
-        if "context_id" in payload:
-            raw_cid = payload["context_id"]
-            kwargs["context_id"] = str(raw_cid) if raw_cid else None
+        cascade = bool(payload.get("cascade", False))
+        has_text_or_label = ("text" in payload) or ("label" in payload)
+        has_ctx = "context_id" in payload
         try:
-            item = session.update_item(item_id, **kwargs)
+            if has_text_or_label:
+                kwargs: dict[str, Any] = {}
+                if "text" in payload:
+                    kwargs["text"] = str(payload["text"])
+                if "label" in payload:
+                    kwargs["label"] = str(payload["label"])
+                if has_ctx and not cascade:
+                    raw_cid = payload["context_id"]
+                    kwargs["context_id"] = str(raw_cid) if raw_cid else None
+                item = session.update_item(item_id, **kwargs)
+                if has_ctx and cascade:
+                    raw_cid = payload["context_id"]
+                    info = session.set_item_context(
+                        item_id,
+                        str(raw_cid) if raw_cid else None,
+                        cascade=True,
+                    )
+                    return {**info, "state": session.snapshot()}
+                return {"item": item, "cascaded_ids": [], "state": session.snapshot()}
+
+            if has_ctx:
+                raw_cid = payload["context_id"]
+                info = session.set_item_context(
+                    item_id,
+                    str(raw_cid) if raw_cid else None,
+                    cascade=cascade,
+                )
+                return {**info, "state": session.snapshot()}
+
+            item = session.update_item(item_id)
+            return {"item": item, "cascaded_ids": [], "state": session.snapshot()}
         except Exception as exc:
             raise _handle_session_error(exc) from exc
-        return {"item": item, "state": session.snapshot()}
 
     @app.delete("/api/items/{item_id}")
     async def delete_item(item_id: str) -> dict[str, Any]:
@@ -318,10 +342,16 @@ def create_exam_app(session: ExamSession, *, close_on_shutdown: bool = False) ->
         if not isinstance(raw_ids, list):
             raise HTTPException(status_code=400, detail="item_ids 必须为数组")
         raw_cid = payload.get("context_id")
+        binding_source = str(payload.get("binding_source") or "manual")
+        kwargs: dict[str, Any] = {"binding_source": binding_source}
+        if "restore_active_context_id" in payload:
+            raw_active = payload.get("restore_active_context_id")
+            kwargs["restore_active_context_id"] = str(raw_active) if raw_active else None
         try:
             updated = session.bind_items_batch(
                 [str(x) for x in raw_ids],
                 str(raw_cid) if raw_cid else None,
+                **kwargs,
             )
         except Exception as exc:
             raise _handle_session_error(exc) from exc

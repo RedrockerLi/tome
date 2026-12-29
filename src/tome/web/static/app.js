@@ -34,12 +34,26 @@
 
   const $ = (id) => document.getElementById(id);
 
-  function showToast(msg) {
+  function showToast(msg, opts) {
     const el = $("toast");
-    el.textContent = msg;
+    el.innerHTML = "";
+    const span = document.createElement("span");
+    span.textContent = msg;
+    el.appendChild(span);
+    if (opts && opts.actionLabel && typeof opts.onAction === "function") {
+      const btn = document.createElement("button");
+      btn.className = "toast-action";
+      btn.textContent = opts.actionLabel;
+      btn.addEventListener("click", async () => {
+        el.classList.add("hidden");
+        await opts.onAction();
+      });
+      el.appendChild(btn);
+    }
     el.classList.remove("hidden");
     clearTimeout(showToast._timer);
-    showToast._timer = setTimeout(() => el.classList.add("hidden"), 2400);
+    const ms = (opts && opts.durationMs) || (opts && opts.actionLabel ? 6500 : 2400);
+    showToast._timer = setTimeout(() => el.classList.add("hidden"), ms);
   }
 
   async function api(method, path, body) {
@@ -288,12 +302,18 @@
         const srcBtns = (ctx.source_image_ids || [])
           .map((iid) => `<button class="btn btn-ghost btn-xs" data-view-img="${escapeHtml(iid)}">原图 ${escapeHtml(iid)}</button>`)
           .join("");
+        const scopeText = ctx.scope_range
+          ? `范围 ${ctx.scope_range[0]}–${ctx.scope_range[1]}`
+          : ctx.scope_count
+          ? `共 ${ctx.scope_count} 题`
+          : "";
 
         htmlParts.push(`
           <article class="card card-context" data-entry-kind="context" data-entry-id="${escapeHtml(ctx.id)}">
             <div class="card-header">
               <div class="card-header-left">
                 <span class="badge badge-info">共享材料 ${escapeHtml(ctx.id)} · v${ctx.version}</span>
+                ${scopeText ? `<span class="badge badge-neutral">${escapeHtml(scopeText)}</span>` : ""}
                 <input class="title-input" data-ctx-title="${escapeHtml(ctx.id)}" data-edit-key="ctx-title:${escapeHtml(ctx.id)}" value="${escapeHtml(titleVal)}" />
                 <span class="muted">已绑定 ${total} 题</span>
                 ${srcBtns}
@@ -357,6 +377,12 @@
         const srcBtns = (it.source_image_ids || [])
           .map((iid) => `<button class="btn btn-ghost btn-xs" data-view-img="${escapeHtml(iid)}">原图 ${escapeHtml(iid)}</button>`)
           .join("");
+        const bindHint =
+          it.context_id && it.binding_source === "auto"
+            ? '<span class="muted" title="未检测到明确题号范围，按前序材料自动延续，请确认边界">自动延续</span>'
+            : it.context_id && it.binding_source === "scope"
+            ? '<span class="muted" title="按试卷题号范围/题数自动匹配">范围匹配</span>'
+            : "";
 
         const warns = (it.parse_warnings || [])
           .map((w) => `<div class="warn-pill">⚠ ${escapeHtml(w)}</div>`)
@@ -381,6 +407,7 @@
                 <input class="label-input" placeholder="原题号" data-item-label="${escapeHtml(it.id)}" data-edit-key="item-label:${escapeHtml(it.id)}" value="${escapeHtml(labelVal)}" ${solving ? "disabled" : ""} />
                 <span class="badge ${statusBadgeClass}">${statusText}</span>
                 <select class="ctx-select" data-item-ctx="${escapeHtml(it.id)}" ${solving ? "disabled" : ""}>${ctxOptions}</select>
+                ${bindHint}
                 ${srcBtns}
               </div>
               <div class="card-header-right">
@@ -802,12 +829,41 @@
       const sel = e.target.closest("[data-item-ctx]");
       if (!sel) return;
       const qid = sel.dataset.itemCtx;
+      const newCtx = sel.value || null;
       try {
         await saveDirtyItemIfNeeded(qid);
         const resp = await api("PATCH", `/api/items/${encodeURIComponent(qid)}`, {
-          context_id: sel.value || null,
+          context_id: newCtx,
+          cascade: true,
         });
         applyState(resp.state);
+        const cascaded = resp.cascaded_ids || [];
+        if (cascaded.length > 0) {
+          const rangeLabel =
+            cascaded.length === 1
+              ? cascaded[0]
+              : `${cascaded[0]}–${cascaded[cascaded.length - 1]}`;
+          const verb = newCtx ? `绑定到 ${newCtx}` : "解绑为独立题";
+          const oldCtx = resp.old_context_id || null;
+          const prevActive = resp.previous_active_context_id || null;
+          showToast(`已连带将后续 ${cascaded.length} 道草稿题 (${rangeLabel}) ${verb}`, {
+            actionLabel: `仅改 ${qid}`,
+            onAction: async () => {
+              try {
+                const undoResp = await api("POST", "/api/items/bind-batch", {
+                  item_ids: cascaded,
+                  context_id: oldCtx,
+                  binding_source: "auto",
+                  restore_active_context_id: prevActive,
+                });
+                applyState(undoResp.state);
+                showToast(`已恢复 ${rangeLabel}，仅修改了 ${qid}`);
+              } catch (undoErr) {
+                showToast(undoErr.message);
+              }
+            },
+          });
+        }
       } catch (err) {
         showToast(err.message);
       }

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Literal, Protocol
 
 BlockKind = Literal["context", "question"]
+ContextUseHint = Literal["auto", "current", "previous", "none"]
 
 
 class OcrError(RuntimeError):
@@ -19,6 +19,10 @@ class DraftBlock:
     text: str
     label: str = ""
     warnings: list[str] = field(default_factory=list)
+    scope_range: tuple[int, int] | None = None
+    scope_count: int | None = None
+    uses_context: ContextUseHint = "auto"
+    breaks_context: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -26,6 +30,10 @@ class DraftBlock:
             "text": self.text,
             "label": self.label,
             "warnings": list(self.warnings),
+            "scope_range": list(self.scope_range) if self.scope_range is not None else None,
+            "scope_count": self.scope_count,
+            "uses_context": self.uses_context,
+            "breaks_context": self.breaks_context,
         }
 
     @classmethod
@@ -33,11 +41,36 @@ class DraftBlock:
         kind = str(data.get("kind") or "question").strip().lower()
         if kind not in ("context", "question"):
             kind = "question"
+        raw_range = data.get("scope_range")
+        scope_range: tuple[int, int] | None = None
+        if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2:
+            try:
+                s, e = int(raw_range[0]), int(raw_range[1])
+                if 1 <= s <= e:
+                    scope_range = (s, e)
+            except (TypeError, ValueError):
+                pass
+        raw_cnt = data.get("scope_count")
+        scope_count: int | None = None
+        if raw_cnt is not None:
+            try:
+                val = int(raw_cnt)
+                if val >= 1:
+                    scope_count = val
+            except (TypeError, ValueError):
+                pass
+        raw_use = str(data.get("uses_context") or "auto").strip().lower()
+        if raw_use not in ("auto", "current", "previous", "none"):
+            raw_use = "auto"
         return cls(
             kind=kind,  # type: ignore[arg-type]
             text=str(data.get("text") or ""),
             label=str(data.get("label") or ""),
             warnings=[str(w) for w in (data.get("warnings") or []) if str(w).strip()],
+            scope_range=scope_range,
+            scope_count=scope_count,
+            uses_context=raw_use,  # type: ignore[arg-type]
+            breaks_context=bool(data.get("breaks_context", False)),
         )
 
 

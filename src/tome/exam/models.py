@@ -55,6 +55,8 @@ class ContextBlock:
     content: str
     version: int = 1
     source_image_ids: list[str] = field(default_factory=list)
+    scope_range: list[int] | None = None
+    scope_count: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -63,16 +65,38 @@ class ContextBlock:
             "content": self.content,
             "version": self.version,
             "source_image_ids": list(self.source_image_ids),
+            "scope_range": list(self.scope_range) if self.scope_range is not None else None,
+            "scope_count": self.scope_count,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ContextBlock:
+        raw_range = data.get("scope_range")
+        scope_range: list[int] | None = None
+        if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2:
+            try:
+                s, e = int(raw_range[0]), int(raw_range[1])
+                if 1 <= s <= e:
+                    scope_range = [s, e]
+            except (TypeError, ValueError):
+                pass
+        raw_cnt = data.get("scope_count")
+        scope_count: int | None = None
+        if raw_cnt is not None:
+            try:
+                val = int(raw_cnt)
+                if val >= 1:
+                    scope_count = val
+            except (TypeError, ValueError):
+                pass
         return cls(
             id=str(data["id"]),
             title=str(data.get("title") or data["id"]),
             content=str(data.get("content") or ""),
             version=max(1, int(data.get("version", 1))),
             source_image_ids=[str(x) for x in (data.get("source_image_ids") or [])],
+            scope_range=scope_range,
+            scope_count=scope_count,
         )
 
 
@@ -133,6 +157,7 @@ class QuestionItem:
     text: str
     label: str = ""
     context_id: str | None = None
+    binding_source: str = "auto"  # scope | vlm | auto | manual
     solved_context_id: str | None = None
     solved_context_version: int | None = None
     source_image_ids: list[str] = field(default_factory=list)
@@ -160,6 +185,7 @@ class QuestionItem:
             "label": self.label,
             "text": self.text,
             "context_id": self.context_id,
+            "binding_source": self.binding_source,
             "solved_context_id": self.solved_context_id,
             "solved_context_version": self.solved_context_version,
             "stale": stale,
@@ -181,6 +207,7 @@ class QuestionItem:
             text=str(data.get("text") or ""),
             label=str(data.get("label") or ""),
             context_id=str(raw_ctx) if raw_ctx else None,
+            binding_source=str(data.get("binding_source") or "auto"),
             solved_context_id=str(raw_solved_ctx) if raw_solved_ctx else None,
             solved_context_version=int(raw_solved_ver) if raw_solved_ver is not None else None,
             source_image_ids=[str(x) for x in (data.get("source_image_ids") or [])],

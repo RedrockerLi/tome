@@ -97,17 +97,38 @@ def test_web_api_end_to_end(tmp_path: Path) -> None:
         assert r_ord.status_code == 200
         assert [i["filename"] for i in r_ord.json()["images"]] == ["page_2.png", "page_1.png"]
 
-        # Create context and item, bind and unbind via PATCH.
+        # Create context and two bound items, verify cascade unbind & 1-click undo via API.
         c = client.post("/api/contexts", json={"title": "代码A", "content": "x = 1"}).json()["context"]
         q = client.post(
             "/api/items",
             json={"text": "1. 值？\nA. 0\nB. 1\nC. 2\nD. 3", "context_id": c["id"]},
         ).json()["item"]
+        q2 = client.post(
+            "/api/items",
+            json={"text": "2. 值2？\nA. 0\nB. 1\nC. 2\nD. 3", "context_id": c["id"]},
+        ).json()["item"]
         assert q["context_id"] == c["id"]
+        assert q2["context_id"] == c["id"]
 
-        r_unbind = client.patch(f"/api/items/{q['id']}", json={"context_id": None})
+        r_unbind = client.patch(f"/api/items/{q['id']}", json={"context_id": None, "cascade": True})
         assert r_unbind.status_code == 200
-        assert r_unbind.json()["item"]["context_id"] is None
+        body = r_unbind.json()
+        assert body["item"]["context_id"] is None
+        assert body["cascaded_ids"] == [q2["id"]]
+        assert body["state"]["items"][q2["id"]]["context_id"] is None
+
+        # Undo cascade (restore q2 only).
+        r_undo = client.post(
+            "/api/items/bind-batch",
+            json={
+                "item_ids": body["cascaded_ids"],
+                "context_id": body["old_context_id"],
+                "binding_source": "auto",
+            },
+        )
+        assert r_undo.status_code == 200
+        assert r_undo.json()["state"]["items"][q["id"]]["context_id"] is None
+        assert r_undo.json()["state"]["items"][q2["id"]]["context_id"] == c["id"]
 
         # Confirm item, switch to solver, and verify exports.
         assert client.post(f"/api/items/{q['id']}/confirm").status_code == 200

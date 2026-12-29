@@ -308,3 +308,139 @@ def test_stream_merge_split_and_convert(tmp_path: Path) -> None:
         assert "Second?" in snap["items"][created["id"]]["text"]
     finally:
         session.close()
+
+
+def test_pre_binding_scope_range_count_section_break_and_vlm_none(tmp_path: Path) -> None:
+    ocr = _FakeOcrBackend(
+        {
+            "p1": [
+                DraftBlock(kind="context", label="代码1", text="根据下列代码回答第 9-10 题\nint a = 1;", scope_range=(9, 10)),
+                DraftBlock(kind="question", label="9", text="9. Q9?\nA. 1\nB. 2\nC. 3\nD. 4"),
+                DraftBlock(kind="question", label="10", text="10. Q10?\nA. 1\nB. 2\nC. 3\nD. 4"),
+                DraftBlock(kind="question", label="11", text="11. 超出范围独立题?\nA. 1\nB. 2\nC. 3\nD. 4"),
+                DraftBlock(kind="question", label="12", text="12. 后续独立题?\nA. 1\nB. 2\nC. 3\nD. 4"),
+            ],
+            "p2": [
+                DraftBlock(kind="context", label="代码2", text="阅读下面材料回答以下 2 题\nint b = 2;", scope_count=2),
+                DraftBlock(kind="question", label="13", text="13. Q13?\nA. 1\nB. 2\nC. 3\nD. 4"),
+                DraftBlock(kind="question", label="14", text="14. Q14?\nA. 1\nB. 2\nC. 3\nD. 4"),
+                DraftBlock(kind="question", label="15", text="15. 第3题自动解绑?\nA. 1\nB. 2\nC. 3\nD. 4"),
+            ],
+            "p3": [
+                DraftBlock(kind="context", label="代码3", text="int c = 3;"),
+                DraftBlock(kind="question", label="16", text="16. 依赖代码3?\nA. 1\nB. 2\nC. 3\nD. 4", uses_context="current"),
+                DraftBlock(kind="question", label="17", text="17. VLM判定独立题?\nA. 1\nB. 2\nC. 3\nD. 4", uses_context="none"),
+                DraftBlock(kind="question", label="18", text="18. 紧跟独立题也不误挂?\nA. 1\nB. 2\nC. 3\nD. 4"),
+            ],
+        },
+        service_name="",
+    )
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_scope"),
+        exam_cfg=ExamConfig(solver_service="", auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: ocr,
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+    )
+    try:
+        raw = _png_bytes()
+        session.add_images([("p1.png", raw), ("p2.png", raw), ("p3.png", raw)])
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["counts"]["images_done"] == 3)
+
+        items = session.snapshot()["items"]
+        # Range 9-10 -> Q1(9), Q2(10) bound to C1; Q3(11), Q4(12) unbound!
+        assert items["Q1"]["context_id"] == "C1"
+        assert items["Q1"]["binding_source"] == "scope"
+        assert items["Q2"]["context_id"] == "C1"
+        assert items["Q3"]["context_id"] is None
+        assert items["Q4"]["context_id"] is None
+
+        # Count 2 -> Q5(13), Q6(14) bound to C2; Q7(15) unbound!
+        assert items["Q5"]["context_id"] == "C2"
+        assert items["Q6"]["context_id"] == "C2"
+        assert items["Q7"]["context_id"] is None
+
+        # VLM uses_context="none" on Q9(17) clears active context so Q10(18) also stays unbound!
+        assert items["Q8"]["context_id"] == "C3"
+        assert items["Q9"]["context_id"] is None
+        assert items["Q10"]["context_id"] is None
+    finally:
+        session.close()
+
+
+def test_forward_cascade_unbind_respects_boundaries_and_supports_undo(tmp_path: Path) -> None:
+    ocr = _FakeOcrBackend(
+        {
+            "p1": [
+                DraftBlock(kind="context", label="C1", text="shared code"),
+                *[
+                    DraftBlock(
+                        kind="question",
+                        label=str(i),
+                        text=f"{i}. Q{i}?\nA. 1\nB. 2\nC. 3\nD. 4",
+                    )
+                    for i in range(1, 11)
+                ],
+            ],
+            "p2": [
+                DraftBlock(kind="question", label="11", text="11. Later page?\nA. 1\nB. 2\nC. 3\nD. 4"),
+            ],
+        },
+        service_name="",
+    )
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_cascade"),
+        exam_cfg=ExamConfig(solver_service="", auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: ocr,
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+    )
+    try:
+        raw = _png_bytes()
+        session.add_images([("p1.png", raw)])
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["counts"]["images_done"] == 1)
+
+        # Confirm Q8 as queued to verify cascade stops before non-draft items!
+        session.confirm_item("Q8")
+
+        # User unbinds Q4 -> Q5, Q6, Q7 cascade to None, stopping before queued Q8!
+        info = session.set_item_context("Q4", None, cascade=True)
+        assert info["old_context_id"] == "C1"
+        assert info["new_context_id"] is None
+        assert info["cascaded_ids"] == ["Q5", "Q6", "Q7"]
+
+        snap = session.snapshot()
+        assert snap["items"]["Q3"]["context_id"] == "C1"
+        assert snap["items"]["Q4"]["context_id"] is None
+        assert snap["items"]["Q4"]["binding_source"] == "manual"
+        assert snap["items"]["Q5"]["context_id"] is None
+        assert snap["items"]["Q7"]["context_id"] is None
+        assert snap["items"]["Q8"]["context_id"] == "C1"  # Queued item untouched!
+        assert snap["active_context_id"] is None  # Trailing active context cleared!
+
+        # Newly OCR'd page 2 must NOT auto-attach to C1 after active context was cleared.
+        session.add_images([("p2.png", raw)])
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["counts"]["images_done"] == 2)
+        assert session.snapshot()["items"]["Q11"]["context_id"] is None
+
+        # 1-click Undo ("仅改 Q4") restores Q5-Q7 back to C1 while keeping Q4 unbound.
+        session.bind_items_batch(
+            info["cascaded_ids"],
+            info["old_context_id"],
+            binding_source="auto",
+            restore_active_context_id=info["previous_active_context_id"],
+        )
+        snap2 = session.snapshot()
+        assert snap2["items"]["Q4"]["context_id"] is None
+        assert snap2["items"]["Q5"]["context_id"] == "C1"
+        assert snap2["items"]["Q6"]["context_id"] == "C1"
+        assert snap2["items"]["Q7"]["context_id"] == "C1"
+    finally:
+        session.close()

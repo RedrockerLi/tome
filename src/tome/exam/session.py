@@ -24,7 +24,15 @@ from tome.config import (
 from tome.embeddings import create_embedding_backend
 from tome.kb import HybridRetriever, KnowledgeStore
 from tome.llm import OpenAICompatClient
-from tome.ocr import OCRBackend, OcrError, PageDraft, create_ocr_backend, validate_question_block
+from tome.ocr import (
+    OCRBackend,
+    OcrError,
+    PageDraft,
+    create_ocr_backend,
+    extract_context_scope,
+    extract_numeric_label,
+    validate_question_block,
+)
 from tome.ocr.splitter import extract_question_label
 from tome.services import ServiceError, ServiceManager, ServiceStatus
 
@@ -693,6 +701,7 @@ class ExamSession:
         text: str | None = None,
         context_id: str | None = _UNSET,
         label: str | None = None,
+        cascade_context: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             it = self._items.get(item_id)
@@ -706,16 +715,89 @@ class ExamSession:
             if label is not None:
                 it.label = label.strip()
             if context_id is not _UNSET:
-                if context_id:
-                    if context_id not in self._contexts:
-                        raise KeyError(f"共享材料不存在: {context_id}")
-                    it.context_id = context_id
-                else:
-                    it.context_id = None
+                self._apply_item_context_locked(
+                    item_id,
+                    context_id,
+                    cascade=cascade_context,
+                )
             self._persist_locked()
             out = it.to_dict(self._contexts)
         self._emit_snapshot()
         return out
+
+    def set_item_context(
+        self,
+        item_id: str,
+        context_id: str | None,
+        *,
+        cascade: bool = True,
+    ) -> dict[str, Any]:
+        """Rebind or unbind a question's shared context, optionally cascading to contiguous draft siblings."""
+        with self._lock:
+            it = self._items.get(item_id)
+            if it is None:
+                raise KeyError(f"题目不存在: {item_id}")
+            if it.status == "solving":
+                raise RuntimeError("题目正在求解中，暂不可调整材料绑定。")
+            info = self._apply_item_context_locked(item_id, context_id, cascade=cascade)
+            self._persist_locked()
+            info["item"] = it.to_dict(self._contexts)
+        self._emit_snapshot()
+        return info
+
+    def _apply_item_context_locked(
+        self,
+        item_id: str,
+        context_id: str | None,
+        *,
+        cascade: bool,
+    ) -> dict[str, Any]:
+        it = self._items[item_id]
+        new_ctx = str(context_id) if context_id else None
+        if new_ctx and new_ctx not in self._contexts:
+            raise KeyError(f"共享材料不存在: {new_ctx}")
+        old_ctx = it.context_id
+        prev_active = self._active_context_id
+
+        it.context_id = new_ctx
+        it.binding_source = "manual"
+
+        cascaded_ids: list[str] = []
+        if cascade and new_ctx != old_ctx:
+            try:
+                idx = self._find_stream_index_locked("question", item_id)
+            except KeyError:
+                idx = -1
+            if idx >= 0:
+                has_later_context = False
+                for entry in self._stream_order[idx + 1 :]:
+                    if entry.kind == "context":
+                        has_later_context = True
+                        break
+                    nxt = self._items.get(entry.id)
+                    if nxt is None:
+                        continue
+                    if nxt.status != "draft":
+                        break
+                    if nxt.binding_source == "manual":
+                        break
+                    if nxt.context_id != old_ctx:
+                        break
+                    nxt.context_id = new_ctx
+                    nxt.binding_source = "auto"
+                    cascaded_ids.append(nxt.id)
+
+                # If this item is in the trailing group (no newer ContextBlock after it),
+                # keep active_context_id aligned so ongoing background OCR pages respect the cut.
+                if not has_later_context and self._active_context_id == old_ctx:
+                    self._active_context_id = new_ctx
+
+        return {
+            "old_context_id": old_ctx,
+            "new_context_id": new_ctx,
+            "cascaded_ids": cascaded_ids,
+            "previous_active_context_id": prev_active,
+        }
 
     def delete_item(self, item_id: str) -> None:
         with self._lock:
@@ -973,7 +1055,14 @@ class ExamSession:
         self._emit_snapshot()
         return out
 
-    def bind_items_batch(self, item_ids: list[str], context_id: str | None) -> list[str]:
+    def bind_items_batch(
+        self,
+        item_ids: list[str],
+        context_id: str | None,
+        *,
+        binding_source: str = "manual",
+        restore_active_context_id: str | None = _UNSET,
+    ) -> list[str]:
         updated: list[str] = []
         with self._lock:
             if context_id and context_id not in self._contexts:
@@ -983,10 +1072,14 @@ class ExamSession:
                 if it is None or it.status == "solving":
                     continue
                 it.context_id = context_id or None
+                it.binding_source = binding_source
                 updated.append(iid)
-            if updated:
+            if restore_active_context_id is not _UNSET:
+                if not restore_active_context_id or restore_active_context_id in self._contexts:
+                    self._active_context_id = restore_active_context_id or None
+            if updated or restore_active_context_id is not _UNSET:
                 self._persist_locked()
-        if updated:
+        if updated or restore_active_context_id is not _UNSET:
             self._emit_snapshot()
         return updated
 
@@ -1137,12 +1230,22 @@ class ExamSession:
                 cid = f"C{self._next_context_num}"
                 self._next_context_num += 1
                 title = blk.label.strip() if blk.label.strip() else f"共享材料 {cid}"
+                s_range = list(blk.scope_range) if blk.scope_range is not None else None
+                s_cnt = blk.scope_count
+                if s_range is None or s_cnt is None:
+                    inf_range, inf_cnt = extract_context_scope(f"{title}\n{blk.text}")
+                    if s_range is None and inf_range is not None:
+                        s_range = list(inf_range)
+                    if s_cnt is None and inf_cnt is not None:
+                        s_cnt = inf_cnt
                 ctx = ContextBlock(
                     id=cid,
                     title=title,
                     content=blk.text,
                     version=1,
                     source_image_ids=[draft.image_id],
+                    scope_range=s_range,
+                    scope_count=s_cnt,
                 )
                 self._contexts[cid] = ctx
                 self._stream_order.append(StreamEntry("context", cid))
@@ -1150,17 +1253,62 @@ class ExamSession:
             else:
                 qid = f"Q{self._next_item_num}"
                 self._next_item_num += 1
+                label = blk.label.strip() or extract_question_label(blk.text)
+                bound_ctx_id, binding_source = self._resolve_initial_binding_locked(
+                    label=label,
+                    uses_context=blk.uses_context,
+                    breaks_context=blk.breaks_context,
+                )
                 item = QuestionItem(
                     id=qid,
-                    label=blk.label.strip() or extract_question_label(blk.text),
+                    label=label,
                     text=blk.text,
-                    context_id=self._active_context_id,
+                    context_id=bound_ctx_id,
+                    binding_source=binding_source,
                     source_image_ids=[draft.image_id],
                     status="draft",
                     parse_warnings=list(blk.warnings),
                 )
                 self._items[qid] = item
                 self._stream_order.append(StreamEntry("question", qid))
+
+    def _resolve_initial_binding_locked(
+        self,
+        *,
+        label: str,
+        uses_context: str,
+        breaks_context: bool,
+    ) -> tuple[str | None, str]:
+        """Determine pre-binding for an ingested question using section breaks, scope range/count, and VLM hints."""
+        if breaks_context or uses_context == "none":
+            self._active_context_id = None
+            return None, ("vlm" if uses_context == "none" else "scope")
+
+        active_id = self._active_context_id
+        if not active_id or active_id not in self._contexts:
+            return None, "auto"
+
+        ctx = self._contexts[active_id]
+        if ctx.scope_range and len(ctx.scope_range) == 2:
+            start_num, end_num = ctx.scope_range
+            q_num = extract_numeric_label(label)
+            if q_num is not None:
+                if q_num > end_num:
+                    self._active_context_id = None
+                    return None, "scope"
+                if start_num <= q_num <= end_num:
+                    return ctx.id, "scope"
+
+        if ctx.scope_count is not None and ctx.scope_count >= 1:
+            bound_already = sum(1 for it in self._items.values() if it.context_id == ctx.id)
+            if bound_already >= ctx.scope_count:
+                self._active_context_id = None
+                return None, "scope"
+            return ctx.id, "scope"
+
+        if uses_context in ("current", "previous"):
+            return ctx.id, "vlm"
+        return ctx.id, "auto"
 
     def _run_transition_to_solver(self) -> None:
         """Stop GPU OCR service, start pure-text solver service, and warm up TomeSolver."""

@@ -12,6 +12,8 @@ from tome.config import VlmOcrConfig
 from tome.ocr import (
     RapidOcrBackend,
     VlmOcrBackend,
+    extract_context_scope,
+    has_section_break,
     parse_vlm_structured_response,
     prepare_image,
     reconstruct_lines_from_boxes,
@@ -219,3 +221,48 @@ def test_rapidocr_line_reconstruction_and_backend(tmp_path: Path) -> None:
     assert len(draft.blocks) == 1
     assert draft.blocks[0].kind == "question"
     assert draft.blocks[0].warnings == []
+
+
+def test_context_scope_and_section_break_detection() -> None:
+    assert extract_context_scope("根据下列代码回答第 9–13 题：") == ((9, 13), None)
+    assert extract_context_scope("Questions 14 to 22 refer to the following snippet:") == ((14, 22), None)
+    assert extract_context_scope("阅读下列材料，回答以下 3 道选择题：") == (None, 3)
+    # Years like 2023-2025 must not be misread as question ranges.
+    assert extract_context_scope("2023-2025 历年考试代码片段") == (None, None)
+
+    assert has_section_break("二、概念选择题\n14. 下列正确的是？") is True
+    assert has_section_break("Part II: Conceptual Questions") is True
+    assert has_section_break("10. 总共生成多少个 warp？") is False
+
+
+def test_vlm_parses_question_range_and_uses_context() -> None:
+    vlm_out = json.dumps(
+        {
+            "blocks": [
+                {
+                    "kind": "context",
+                    "label": "9-13",
+                    "text": "int x = 1;",
+                    "question_range": [9, 13],
+                    "question_count": None,
+                },
+                {
+                    "kind": "question",
+                    "label": "9",
+                    "text": "9. 值？\nA. 1\nB. 2\nC. 3\nD. 4",
+                    "uses_context": "current",
+                },
+                {
+                    "kind": "question",
+                    "label": "14",
+                    "text": "14. 独立概念题？\nA. 1\nB. 2\nC. 3\nD. 4",
+                    "uses_context": "none",
+                },
+            ]
+        },
+        ensure_ascii=False,
+    )
+    draft = parse_vlm_structured_response(vlm_out, image_id="img_001")
+    assert draft.blocks[0].scope_range == (9, 13)
+    assert draft.blocks[1].uses_context == "current"
+    assert draft.blocks[2].uses_context == "none"
