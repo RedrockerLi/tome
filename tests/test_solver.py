@@ -448,3 +448,48 @@ def test_solver_time_budget_disabled_passes_none_deadline(tmp_path: Path) -> Non
         assert llm.calls[0]["deadline"] is None
     finally:
         store.close()
+
+
+def test_solver_auto_calculator_gating_and_quota_preserves_kv_prefix(tmp_path: Path) -> None:
+    gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=False, max_rounds=4)
+    set_yaml_value(gcfg.config_path, "tools.calculator.enabled", "auto")
+    set_yaml_value(gcfg.config_path, "tools.calculator.max_calls", 1)
+    gcfg = load_global_config(root=tmp_path)
+    try:
+        # 1. Pure conceptual question: calculator must NOT be exposed.
+        llm_concept = FakeLLM([ChatResponse(content="A 正确，B 错误。\n最终答案 A")])
+        solver = TomeSolver(profile, retriever, llm_concept, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
+        res_c = solver.solve("Which formula defines C(n,k)?\nA. Binomial\nB. Exponential")
+        assert res_c.calculator_exposed is False
+        names_c = [t["function"]["name"] for t in (llm_concept.calls[0]["tools"] or [])]
+        assert "calculate" not in names_c
+
+        # 2. Quantitative question: calculator exposed, quota=1 enforced without mutating `tools` prefix.
+        llm_calc = FakeLLM(
+            [
+                ChatResponse(
+                    tool_calls=[ToolCall("c1", "calculate", json.dumps({"steps": ["x = 12000 * 4", "x / 1000"]}))],
+                    usage=ChatUsage(20, 10, 30),
+                ),
+                ChatResponse(
+                    tool_calls=[ToolCall("c2", "calculate", json.dumps({"expression": "1 + 1"}))],
+                    usage=ChatUsage(30, 10, 40),
+                ),
+                ChatResponse(
+                    content="A 正确，B 错误。\n最终答案 A",
+                    usage=ChatUsage(40, 10, 50),
+                ),
+            ]
+        )
+        solver2 = TomeSolver(profile, retriever, llm_calc, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
+        res_q = solver2.solve("数组长度 12000，每项 4 B，总字节数是多少？\nA. 48000 B\nB. 24000 B")
+        assert res_q.calculator_exposed is True
+        assert res_q.pick == "A"
+        assert len(res_q.tool_calls) == 2
+        assert res_q.tool_calls[0].ok is True
+        assert res_q.tool_calls[1].ok is False
+        assert "quota (1) reached" in res_q.tool_calls[1].result_preview
+        # Tools schema must stay identical across rounds to preserve KV cache prefix.
+        assert llm_calc.calls[0]["tools"] == llm_calc.calls[1]["tools"] == llm_calc.calls[2]["tools"]
+    finally:
+        store.close()

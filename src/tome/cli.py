@@ -327,12 +327,12 @@ def _cmd_config(args: argparse.Namespace) -> int:
 
     if action == "toggle-tool":
         state = args.state.strip().lower()
-        if state not in ("on", "off", "true", "false"):
-            print("Error: state must be on|off|true|false", file=sys.stderr)
+        if state not in ("on", "off", "true", "false", "auto"):
+            print("Error: state must be on|off|true|false|auto", file=sys.stderr)
             return 2
-        enabled = state in ("on", "true")
-        set_yaml_value(gcfg.config_path, f"tools.{args.tool_name}.enabled", enabled)
-        print(f"Set tool '{args.tool_name}' enabled={enabled} in {gcfg.config_path}")
+        val: bool | str = "auto" if state == "auto" else (state in ("on", "true"))
+        set_yaml_value(gcfg.config_path, f"tools.{args.tool_name}.enabled", val)
+        print(f"Set tool '{args.tool_name}' enabled={val!r} in {gcfg.config_path}")
         return 0
 
     if action == "use-llm":
@@ -463,7 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tog = cfg_sub.add_parser("toggle-tool", help="Enable or disable a tool in global config.yaml.")
     p_tog.add_argument("tool_name")
-    p_tog.add_argument("state", choices=["on", "off", "true", "false"])
+    p_tog.add_argument("state", choices=["on", "off", "true", "false", "auto"])
     p_tog.set_defaults(func=_cmd_config)
 
     p_use = cfg_sub.add_parser("use-llm", help="Switch default_llm in global config.yaml.")

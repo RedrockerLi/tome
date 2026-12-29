@@ -18,7 +18,11 @@ def build_system_prompt(
         if "search_knowledge" in enabled_tools:
             parts.append("参考资料不足或需核对特定概念、公式、条款或选项细节时，可调用 `search_knowledge` 补充检索")
         if "calculate" in enabled_tools:
-            parts.append("需要精确数值计算时，可调用 `calculate` 验证")
+            parts.append(
+                "涉及逐次 IEEE binary32 浮点舍入（可用 `fadd_rn`/`fmul_rn`/`f32`/`ulp32`）、位掩码统计（`popc`/`ffs`）、"
+                "大数或多位小数单位换算、以及 3 步以上链式数值推导时，优先将全部待算步骤一次性打包写入 `calculate` 的 `steps` 参数验证；"
+                "简单口算（两位数四则运算、常见 2 的幂整除）不要调用 `calculate`"
+            )
         if parts:
             tool_hint = "；".join(parts) + "。"
 

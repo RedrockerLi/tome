@@ -11,7 +11,7 @@ import pytest
 from tome.benchmark import load_benchmark, run_benchmark
 from tome.config import LLMProfileConfig, init_kb, load_global_config
 from tome.llm.client import NonRetryableAPIError, RetryableAPIError
-from tome.models import ChatUsage, SolveResult
+from tome.models import ChatUsage, SolveResult, ToolTraceEntry
 
 
 class MockSolver:
@@ -595,3 +595,62 @@ def test_benchmark_records_budget_meta_and_wrapup_summary(tmp_path: Path) -> Non
     assert summary["latency"]["budget_wrapup_count"] == 1
     report = (run_dir / "report.md").read_text(encoding="utf-8")
     assert "budget_wrapups 1" in report
+
+
+def test_benchmark_records_calculator_mode_exposure_and_by_tool_table(tmp_path: Path) -> None:
+    gcfg, profile, ds, llm_prof = _setup_kb_and_dataset(tmp_path)
+    tools_cfg = {
+        "search_knowledge": {"enabled": True, "default_top_k": 5, "max_top_k": 12},
+        "calculator": {"enabled": "auto", "max_calls": 2, "max_steps": 24},
+    }
+    solver = MockSolver(
+        {
+            "Q1": [
+                SolveResult(
+                    status="done",
+                    answer="ok",
+                    pick="A",
+                    calculator_exposed=True,
+                    tool_rounds=1,
+                    tool_calls=[ToolTraceEntry(1, "c1", "calculate", '{"steps":["1+1"]}', '{"result":2}', True)],
+                )
+            ],
+            "Q2": [
+                SolveResult(
+                    status="done",
+                    answer="ok",
+                    pick="B",
+                    calculator_exposed=False,
+                    tool_rounds=1,
+                    tool_calls=[ToolTraceEntry(1, "s1", "search_knowledge", '{"query":"q"}', '{}', True)],
+                )
+            ],
+            "Q3": [SolveResult(status="done", answer="ok", pick="AC", calculator_exposed=True)],
+        }
+    )
+    out = run_benchmark(
+        kb_profile=profile,
+        dataset_path=ds,
+        runs_dir=gcfg.runs_dir,
+        solver=solver,  # type: ignore[arg-type]
+        llm_profile=llm_prof,
+        tools_cfg=tools_cfg,
+        concurrency=1,
+        log_fn=lambda _: None,
+    )
+    run_dir = Path(out["run_dir"])
+    meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["calculator_enabled"] is True
+    assert meta["calculator_mode"] == "auto"
+    assert meta["calculator_max_calls"] == 2
+
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["tools"]["calculator_exposed_items"] == 2
+    assert summary["tools"]["by_tool"] == {"calculate": 1, "search_knowledge": 1}
+    assert summary["tools"]["by_tool_items"] == {"calculate": 1, "search_knowledge": 1}
+
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "Calculator: `auto` (max_calls=2)" in report
+    assert "calculator_exposed 2/3" in report
+    assert "## By Tool" in report
+    assert "| calculate | 1 | 1 | 33.3% |" in report

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from tome.agent.solver import TomeSolver
-from tome.config import DEFAULT_TOOLS, KBProfile, LLMProfileConfig
+from tome.config import DEFAULT_TOOLS, KBProfile, LLMProfileConfig, normalize_tool_mode
 from tome.llm.client import RetryableAPIError
 from tome.models import BenchmarkItem, SolveResult
 
@@ -52,11 +52,15 @@ def _write_results_atomic(path: Path, records: Iterable[dict[str, Any]]) -> None
     os.replace(tmp_path, path)
 
 
-def _tool_enabled(tools_cfg: dict[str, Any], tool_name: str) -> bool:
+def _tool_mode(tools_cfg: dict[str, Any], tool_name: str) -> str:
     cfg = tools_cfg.get(tool_name)
     if not isinstance(cfg, dict):
-        return False
-    return bool(cfg.get("enabled", False))
+        return "off"
+    return normalize_tool_mode(cfg.get("enabled", False))
+
+
+def _tool_enabled(tools_cfg: dict[str, Any], tool_name: str) -> bool:
+    return _tool_mode(tools_cfg, tool_name) != "off"
 
 
 def _sanitize_meta(
@@ -87,6 +91,8 @@ def _sanitize_meta(
         "collections": dict(collections),
         "prefetch_enabled": bool(kb_profile.retrieval.get("prefetch_enabled", True)),
         "calculator_enabled": _tool_enabled(tools_cfg, "calculator"),
+        "calculator_mode": _tool_mode(tools_cfg, "calculator"),
+        "calculator_max_calls": int((tools_cfg.get("calculator") or {}).get("max_calls", 2)),
         "max_tool_rounds": int(kb_profile.agent.get("max_tool_rounds", 4)),
         "time_budget_sec": kb_profile.agent.get("time_budget_sec", 200.0),
         "wrapup_reserve_sec": kb_profile.agent.get("wrapup_reserve_sec", 40.0),
@@ -141,6 +147,7 @@ def _solve_one_with_meta(
         "usage": result.usage.to_dict() if result else {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
         "elapsed_sec": elapsed,
         "wrapup_reason": result.wrapup_reason if result else "",
+        "calculator_exposed": bool(result.calculator_exposed) if result else False,
         "error": error,
         "attempts": 1,
         **graded,
@@ -262,7 +269,10 @@ def run_benchmark(
         log(f"Embedding Model : {meta['embedding_model'] or '(none)'}")
         log(f"LLM Profile     : {meta['llm_profile'] or '(none)'} / model={meta['model'] or '(none)'}")
         log(f"API Key Present : {bool(llm_profile and llm_profile.api_key)}")
-        log(f"Tools           : search_knowledge={_tool_enabled(eff_tools, 'search_knowledge')}, calculator={_tool_enabled(eff_tools, 'calculator')}")
+        log(
+            f"Tools           : search_knowledge={_tool_enabled(eff_tools, 'search_knowledge')}, "
+            f"calculator={_tool_mode(eff_tools, 'calculator')} (max_calls={meta['calculator_max_calls']})"
+        )
         log(f"Dataset         : {dataset_path}")
         log(f"Items Loaded    : {len(items)} | Suites: {suite_counts}")
         return {"dry_run": True, "item_count": len(items), "suites": suite_counts, "meta": meta}

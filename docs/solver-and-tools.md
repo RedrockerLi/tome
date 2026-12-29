@@ -59,17 +59,22 @@
 - 特性：当前知识库的集合名称、条目数与 `profile.yaml` 中的 `description` 会自动注入工具描述；自动跳过预检索或前序工具调用中已返回过的 `chunk_id`（并在返回中附 `skipped_duplicates`、`skipped_titles` 与提示），按 `retrieval.tool_char_budget`（默认 `4000`）限制单次工具返回的正文总长度（超限置 `truncated_by_budget: true`）；所有新命中的来源都会追加到 `tool_sources`。
 
 ### `calculate`
-- 开关：`tools.calculator.enabled`（默认 `false`）
-- 通过命令行一键开关：
+- 开关：`tools.calculator.enabled`（支持 `false` / `true` / `"auto"`，默认 `false`），单题配额 `tools.calculator.max_calls`（默认 `2`），单次最大步数 `tools.calculator.max_steps`（默认 `24`）
+- 通过命令行一键切换：
   ```bash
   tome config toggle-tool calculator on
+  tome config toggle-tool calculator auto
   tome config toggle-tool calculator off
   ```
-- 基于 Python `ast` 白名单的安全求值器（禁用 `eval`、属性访问、导入、关键字参数）：
+- **自动门控（`auto`）**：根据题面与选项中的代码片段、浮点/科学计数/幂次/十六进制字面量、多数字量纲计算词及可选 `gate_extra_keywords` 决定单题是否注册 `calculate`，纯概念题不暴露工具 schema。
+- **单题配额与 KV Cache 保持**：单题调用达到 `max_calls` 上限时，工具返回配额耗尽错误提示，请求前缀中的 `tools` 列表保持不变以复用 KV cache。
+- **安全求值能力**：基于 Python `ast` 白名单，支持单表达式 `expression` 与有序多步变量打包 `steps`（支持 `var = expr` 顺序赋值）：
   - 运算符：`+`、`-`、`*`、`/`、`//`、`%`、`**`（同时兼容 `×`、`÷`、`−`、`^`）
-  - 函数：`ceil`、`floor`、`round`、`abs`、`sqrt`、`log`、`log2`、`log10`、`gcd`、`lcm`、`min`、`max`、`pow`、`comb`、`perm`
+  - 基础数学函数：`ceil`、`floor`、`round`、`abs`、`sqrt`、`log`、`log2`、`log10`、`gcd`、`lcm`、`min`、`max`、`pow`、`comb`、`perm`
+  - IEEE binary32 舍入函数：`f32`、`fadd_rn`、`fsub_rn`、`fmul_rn`、`fdiv_rn`、`fma_rn`、`ulp32`
+  - 位运算辅助函数：`bit_and`、`bit_or`、`bit_xor`、`shl`、`shr`、`popc`、`ffs`
   - 常量：`pi`、`e`
-  - 安全限制：表达式长度 `<= 500`、指数绝对值 `<= 1000`、底数绝对值过大时禁止高于 2 次幂。
+  - 安全限制：单步表达式长度 `<= 500`、批量总字符 `<= 4000`、步数 `<= max_steps`、指数绝对值 `<= 1000`、移位 `0..64`、底数绝对值过大时禁止高于 2 次幂。
 
 ---
 

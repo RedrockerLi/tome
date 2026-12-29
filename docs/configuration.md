@@ -143,7 +143,10 @@ runtime:
 | `tools.search_knowledge.enabled` | bool | `true` | 是否向模型开放 `search_knowledge` 工具 |
 | `tools.search_knowledge.default_top_k` | int | `5` | 工具默认返回条数 |
 | `tools.search_knowledge.max_top_k` | int | `12` | 工具允许请求的最大返回条数 |
-| `tools.calculator.enabled` | bool | `false` | 是否向模型开放安全数学计算器 `calculate` |
+| `tools.calculator.enabled` | bool \| `"auto"` | `false` | `false` 关闭、`true` 始终开放、`"auto"` 按题面计算特征自动门控开放 `calculate` |
+| `tools.calculator.max_calls` | int | `2` | 单题 `calculate` 最大调用次数（`<= 0` 表示不限） |
+| `tools.calculator.max_steps` | int | `24` | 单次 `steps` 批量计算允许的最大表达式步数 |
+| `tools.calculator.gate_extra_keywords` | string[] | `[]` | `auto` 门控模式下的可选额外触发关键词 |
 
 #### `runtime`
 
@@ -287,6 +290,7 @@ tome config set tools.calculator.enabled true
 
 # 开关工具（修改全局 config.yaml 中的 tools.<tool_name>.enabled）
 tome config toggle-tool calculator on
+tome config toggle-tool calculator auto
 tome config toggle-tool calculator off
 
 # 切换默认 LLM profile

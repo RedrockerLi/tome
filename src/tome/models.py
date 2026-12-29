@@ -152,6 +152,7 @@ class SolveResult:
     elapsed_sec: float = 0.0
     error: str = ""
     wrapup_reason: str = ""
+    calculator_exposed: bool = False
 
     def all_sources(self) -> list[dict[str, Any]]:
         seen: set[str] = set()

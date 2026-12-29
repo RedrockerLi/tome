@@ -96,5 +96,10 @@ def test_cli_config_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ca
     assert cli_main(["config", "show", "--key", "tools.calculator.enabled"]) == 0
     out = capsys.readouterr().out
     assert "True" in out or "true" in out
+    assert cli_main(["config", "toggle-tool", "calculator", "auto"]) == 0
+    reloaded_auto = load_global_config(root=tmp_path)
+    assert reloaded_auto.tool_mode("calculator") == "auto"
+    assert reloaded_auto.tool_enabled("calculator") is True
+    assert reloaded_auto.tools["calculator"]["max_calls"] == 2
     assert cli_main(["config", "use-llm", "b"]) == 0
     assert load_global_config(root=tmp_path).default_llm == "b"

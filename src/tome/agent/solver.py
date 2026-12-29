@@ -6,11 +6,12 @@ import copy
 import time
 from typing import Any, Callable
 
-from tome.config import DEFAULT_TOOLS, KBProfile
+from tome.config import DEFAULT_TOOLS, KBProfile, normalize_tool_mode
 from tome.kb.retriever import HybridRetriever
 from tome.llm.client import APIError, DeadlineExceededError, OpenAICompatClient
 from tome.models import (
     ChatUsage,
+    ParsedQuestion,
     SolveResult,
     ToolTraceEntry,
 )
@@ -19,6 +20,7 @@ from tome.tools import (
     ToolRegistry,
     create_calculator_tool,
     create_search_knowledge_tool,
+    should_enable_calculator,
 )
 
 from .prompts import (
@@ -56,11 +58,14 @@ class TomeSolver:
         self.tools_cfg = copy.deepcopy(tools_cfg if tools_cfg is not None else DEFAULT_TOOLS)
         self._monotonic = monotonic_fn or time.monotonic
 
-    def _tool_enabled(self, tool_name: str) -> bool:
+    def _tool_mode(self, tool_name: str) -> str:
         cfg = self.tools_cfg.get(tool_name)
         if not isinstance(cfg, dict):
-            return False
-        return bool(cfg.get("enabled", False))
+            return "off"
+        return normalize_tool_mode(cfg.get("enabled", False))
+
+    def _tool_enabled(self, tool_name: str) -> bool:
+        return self._tool_mode(tool_name) != "off"
 
     def _resolve_soft_deadline(
         self,
@@ -88,10 +93,11 @@ class TomeSolver:
 
     def _build_registry(
         self,
+        parsed_q: ParsedQuestion,
         tool_sources: list[dict[str, Any]],
         *,
         seen_chunk_ids: set[str] | None = None,
-    ) -> ToolRegistry:
+    ) -> tuple[ToolRegistry, bool]:
         registry = ToolRegistry()
         if self._tool_enabled("search_knowledge"):
             registry.register(
@@ -103,9 +109,24 @@ class TomeSolver:
                     seen_chunk_ids=seen_chunk_ids,
                 )
             )
-        if self._tool_enabled("calculator"):
-            registry.register(create_calculator_tool())
-        return registry
+        calc_exposed = False
+        calc_mode = self._tool_mode("calculator")
+        calc_cfg = self.tools_cfg.get("calculator") or {}
+        if calc_mode == "always":
+            calc_exposed = True
+        elif calc_mode == "auto":
+            extra_kw = calc_cfg.get("gate_extra_keywords")
+            calc_exposed, _ = should_enable_calculator(
+                parsed_q,
+                extra_keywords=extra_kw if isinstance(extra_kw, list) else None,
+            )
+        if calc_exposed:
+            max_calls = int(calc_cfg.get("max_calls", 2))
+            max_steps = int(calc_cfg.get("max_steps", 24))
+            registry.register(
+                create_calculator_tool(max_calls=max_calls, max_steps=max_steps)
+            )
+        return registry, calc_exposed
 
     def solve(
         self,
@@ -131,7 +152,9 @@ class TomeSolver:
 
         tool_sources: list[dict[str, Any]] = []
         seen_chunk_ids = {str(s["chunk_id"]) for s in prefetch_sources if s.get("chunk_id")}
-        registry = self._build_registry(tool_sources, seen_chunk_ids=seen_chunk_ids)
+        registry, calculator_exposed = self._build_registry(
+            parsed_q, tool_sources, seen_chunk_ids=seen_chunk_ids
+        )
         openai_tools = registry.openai_tools()
         enabled_names = registry.names()
 
@@ -339,4 +362,5 @@ class TomeSolver:
             usage=total_usage,
             elapsed_sec=elapsed,
             wrapup_reason=wrapup_reason,
+            calculator_exposed=calculator_exposed,
         )

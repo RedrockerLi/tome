@@ -39,8 +39,25 @@ DEFAULT_TOOLS: dict[str, Any] = {
     },
     "calculator": {
         "enabled": False,
+        "max_calls": 2,
+        "max_steps": 24,
+        "gate_extra_keywords": [],
     },
 }
+
+
+def normalize_tool_mode(raw: Any) -> str:
+    """Normalize a tool's `enabled` setting into 'off', 'always', or 'auto'."""
+    if isinstance(raw, bool):
+        return "always" if raw else "off"
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low == "auto":
+            return "auto"
+        if low in ("true", "on", "yes", "always"):
+            return "always"
+        return "off"
+    return "always" if bool(raw) else "off"
 
 DEFAULT_AGENT: dict[str, Any] = {
     "max_tool_rounds": 4,
@@ -79,11 +96,14 @@ class GlobalConfig:
     tools: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_TOOLS))
     raw: dict[str, Any] = field(default_factory=dict)
 
-    def tool_enabled(self, tool_name: str) -> bool:
+    def tool_mode(self, tool_name: str) -> str:
         cfg = self.tools.get(tool_name)
         if not isinstance(cfg, dict):
-            return False
-        return bool(cfg.get("enabled", False))
+            return "off"
+        return normalize_tool_mode(cfg.get("enabled", False))
+
+    def tool_enabled(self, tool_name: str) -> bool:
+        return self.tool_mode(tool_name) != "off"
 
 
 @dataclass
