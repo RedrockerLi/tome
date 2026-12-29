@@ -11,6 +11,9 @@
     renderAll,
   } = window.TomeApp;
 
+  const md = window.TomeMarkdown || null;
+  let _streamRafId = null;
+
   function renderAnswerStrip() {
     const d = state.data;
     const orderedIds = d.stream_order
@@ -102,6 +105,113 @@
     `;
   }
 
+  function getLiveSplit(d) {
+    const rawContent = d.live_stream_text || "";
+    const rawReasoning = d.live_reasoning_text || "";
+    if (!md) {
+      return { reasoning: rawReasoning, content: rawContent };
+    }
+    const inline = md.splitInlineThink(rawContent);
+    const mergedReasoning = [rawReasoning, inline.reasoning].filter(Boolean).join("\n\n");
+    return { reasoning: mergedReasoning, content: inline.content };
+  }
+
+  function renderAnswerBodyHtml(text, { isSolving, isError, isStatusPlaceholder }) {
+    if (isStatusPlaceholder) {
+      return `<div class="muted">${escapeHtml(text)}</div>`;
+    }
+    if (isError || state.answerRawMode || !md) {
+      return `<pre class="detail-raw-pre">${escapeHtml(text)}</pre>`;
+    }
+    const rendered = md.renderAnswerMarkdown(text, { streaming: isSolving });
+    return rendered || `<div class="muted">${isSolving ? "正在生成最终解答…" : "（无内容）"}</div>`;
+  }
+
+  function renderReasoningBlock(reasoningText, { isSolving, hasContent }) {
+    if (!isSolving && !reasoningText) return "";
+    const len = reasoningText.length;
+    const label = isSolving
+      ? len > 0
+        ? hasContent
+          ? `原始思维链（已完成，${len} 字）`
+          : `原始思维链（思考中 · ${len} 字）`
+        : "原始思维链（等待模型输出…）"
+      : `原始思维链（思考过程 · ${len} 字）`;
+    const openAttr = isSolving ? " open" : "";
+    const bodyText = reasoningText || (isSolving ? "正在检索知识库并进入推理…" : "");
+    return `
+      <div id="live-reasoning-section" class="detail-section reasoning-section ${isSolving && !hasContent ? "reasoning-active" : ""}">
+        <details id="live-reasoning-details"${openAttr}>
+          <summary id="live-reasoning-summary">${escapeHtml(label)}</summary>
+          <pre id="live-reasoning-body" class="detail-pre reasoning-pre">${escapeHtml(bodyText)}</pre>
+        </details>
+      </div>
+    `;
+  }
+
+  function updateLivePanelsInPlace() {
+    const d = state.data;
+    if (!d || !d.solving_item_id) return;
+    const qid = state.selectedItemId || d.solving_item_id;
+    if (qid !== d.solving_item_id) return;
+
+    const { reasoning, content } = getLiveSplit(d);
+    const hasContent = Boolean(content.trim());
+
+    const reasBody = $("live-reasoning-body");
+    const reasSummary = $("live-reasoning-summary");
+    const reasSection = $("live-reasoning-section");
+    if (reasBody && reasSummary) {
+      const wasNearBottom =
+        reasBody.scrollHeight - reasBody.scrollTop - reasBody.clientHeight < 36;
+      reasBody.textContent = reasoning || "正在检索知识库并进入推理…";
+      if (wasNearBottom) {
+        reasBody.scrollTop = reasBody.scrollHeight;
+      }
+      reasSummary.textContent =
+        reasoning.length > 0
+          ? hasContent
+            ? `原始思维链（已完成，${reasoning.length} 字）`
+            : `原始思维链（思考中 · ${reasoning.length} 字）`
+          : "原始思维链（等待模型输出…）";
+      if (reasSection) {
+        reasSection.classList.toggle("reasoning-active", !hasContent);
+      }
+    }
+
+    const ansBody = $("live-answer-body");
+    if (ansBody) {
+      if (hasContent) {
+        ansBody.classList.toggle("md-rendered", !state.answerRawMode);
+        ansBody.classList.toggle("md-raw", Boolean(state.answerRawMode));
+        ansBody.innerHTML = renderAnswerBodyHtml(content, {
+          isSolving: true,
+          isError: false,
+          isStatusPlaceholder: false,
+        });
+      } else {
+        ansBody.innerHTML = `<div class="muted">${
+          reasoning
+            ? "模型正在思维链推理中，思考完成后将在此流式输出解答…"
+            : "正在检索知识库并推理中..."
+        }</div>`;
+      }
+    }
+  }
+
+  function scheduleLivePatch() {
+    if (_streamRafId !== null) return;
+    _streamRafId = window.requestAnimationFrame(() => {
+      _streamRafId = null;
+      if (state.inspectorTab !== "answer") return;
+      if ($("live-answer-body") && $("live-reasoning-body")) {
+        updateLivePanelsInPlace();
+      } else {
+        renderAnswerDetail();
+      }
+    });
+  }
+
   function renderAnswerDetail() {
     const el = $("answer-detail");
     const d = state.data;
@@ -118,13 +228,36 @@
     const isSolving = d.solving_item_id === it.id;
     const res = it.result;
     const pick = isSolving ? "…" : (res && res.pick) || (it.status === "done" ? "完成" : "-");
-    const answerText = isSolving
-      ? d.live_stream_text || "正在检索知识库并推理中..."
-      : (res && (res.answer || res.error)) || `当前状态：${STATUS_LABELS[it.status] || it.status}`;
+
+    let answerText = "";
+    let reasoning = "";
+    let isError = false;
+    let isPlaceholder = false;
+
+    if (isSolving) {
+      const split = getLiveSplit(d);
+      reasoning = split.reasoning;
+      answerText = split.content;
+      if (!answerText.trim()) {
+        isPlaceholder = true;
+        answerText = reasoning
+          ? "模型正在思维链推理中，思考完成后将在此流式输出解答…"
+          : "正在检索知识库并推理中...";
+      }
+    } else if (res && res.answer) {
+      answerText = res.answer;
+      reasoning = res.reasoning || "";
+    } else if (res && res.error) {
+      answerText = res.error;
+      reasoning = res.reasoning || "";
+      isError = true;
+    } else {
+      isPlaceholder = true;
+      answerText = `当前状态：${STATUS_LABELS[it.status] || it.status}`;
+    }
 
     const toolCalls = isSolving ? d.live_tool_calls || [] : (res && res.tool_calls) || [];
     const sources = (res && res.sources) || [];
-    const reasoning = (res && res.reasoning) || "";
 
     const metaParts = [];
     if (it.label) metaParts.push(`原题号 ${it.label}`);
@@ -135,6 +268,12 @@
     if (res && res.usage && res.usage.total_tokens) metaParts.push(`${res.usage.total_tokens} tok`);
     if (res && res.wrapup_reason) metaParts.push(`收尾: ${res.wrapup_reason}`);
 
+    const bodyModeClass = isError || isPlaceholder || state.answerRawMode ? "md-raw" : "md-rendered";
+    const reasoningHtml = renderReasoningBlock(reasoning, {
+      isSolving,
+      hasContent: !isPlaceholder,
+    });
+
     el.innerHTML = `
       <div class="detail-header">
         <div>
@@ -142,14 +281,29 @@
           <span class="badge ${it.stale ? "badge-warn" : "badge-neutral"}">${it.stale ? "材料已变更" : STATUS_LABELS[it.status] || it.status}</span>
           <div class="muted" style="margin-top:4px">${escapeHtml(metaParts.join(" · "))}</div>
         </div>
-        <div class="detail-pick">${escapeHtml(pick)}</div>
+        <div class="detail-header-right">
+          ${
+            !isPlaceholder && !isError
+              ? `<button class="btn btn-ghost btn-xs" data-toggle-answer-raw="1" title="在 Markdown 渲染视图与纯文本原文之间切换">${
+                  state.answerRawMode ? "渲染视图" : "查看原文"
+                }</button>`
+              : ""
+          }
+          <div class="detail-pick">${escapeHtml(pick)}</div>
+        </div>
       </div>
       ${!isSolving ? renderRiskCallout(it) : ""}
       ${res && res.warning ? `<div class="warn-pill">⚠ ${escapeHtml(res.warning)}</div>` : ""}
-      <div id="live-answer-body" class="detail-answer-body">${escapeHtml(answerText)}</div>
+      ${isSolving ? reasoningHtml : ""}
+      <div id="live-answer-body" class="detail-answer-body ${bodyModeClass}">${renderAnswerBodyHtml(answerText, {
+        isSolving,
+        isError,
+        isStatusPlaceholder: isPlaceholder,
+      })}</div>
+      ${!isSolving ? reasoningHtml : ""}
       ${
         toolCalls.length
-          ? `<div class="detail-section"><details><summary>工具调用轨迹 (${toolCalls.length})</summary><pre class="detail-pre">${escapeHtml(
+          ? `<div class="detail-section"><details${isSolving ? " open" : ""}><summary>工具调用轨迹 (${toolCalls.length})</summary><pre class="detail-pre">${escapeHtml(
               toolCalls.map((tc) => `[r${tc.round || "?"}] ${tc.name}(${tc.arguments || ""}) -> ok=${tc.ok}`).join("\n")
             )}</pre></details></div>`
           : ""
@@ -159,11 +313,6 @@
           ? `<div class="detail-section"><details><summary>检索来源 (${sources.length})</summary><pre class="detail-pre">${escapeHtml(
               sources.map((s) => `- [${s.collection}] ${s.title} (${s.source})`).join("\n")
             )}</pre></details></div>`
-          : ""
-      }
-      ${
-        reasoning
-          ? `<div class="detail-section"><details><summary>思考过程</summary><pre class="detail-pre">${escapeHtml(reasoning)}</pre></details></div>`
           : ""
       }
     `;
@@ -187,6 +336,14 @@
         renderAnswerStrip();
       });
     }
+
+    $("answer-detail").addEventListener("click", (e) => {
+      const toggleBtn = e.target.closest("[data-toggle-answer-raw]");
+      if (toggleBtn) {
+        state.answerRawMode = !state.answerRawMode;
+        renderAnswerDetail();
+      }
+    });
 
     $("answer-strip").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-jump]");
@@ -228,23 +385,44 @@
         if (msg.state) applyState(msg.state);
       } else if (msg.event === "solve_delta" && state.data) {
         if (state.data.solving_item_id === msg.item_id) {
-          state.data.live_stream_text = (state.data.live_stream_text || "") + (msg.text || "");
+          if (msg.type === "reasoning") {
+            state.data.live_reasoning_text =
+              (state.data.live_reasoning_text || "") + (msg.text || "");
+          } else {
+            state.data.live_stream_text =
+              (state.data.live_stream_text || "") + (msg.text || "");
+          }
           if (
             state.inspectorTab === "answer" &&
             (state.selectedItemId === msg.item_id || state.autoFollow)
           ) {
-            const bodyEl = $("live-answer-body");
-            if (bodyEl) {
-              bodyEl.textContent = state.data.live_stream_text;
-            } else {
-              renderAnswerDetail();
-            }
+            scheduleLivePatch();
           }
         }
       } else if (msg.event === "solve_tool_call" && state.data) {
         if (state.data.solving_item_id === msg.item_id) {
           state.data.live_tool_calls = [...(state.data.live_tool_calls || []), msg.tool];
+          if (
+            state.data.live_reasoning_text &&
+            !state.data.live_reasoning_text.endsWith("\n\n")
+          ) {
+            state.data.live_reasoning_text += "\n\n";
+          }
+          state.data.live_stream_text = "";
           renderAnswerDetail();
+        }
+      } else if (msg.event === "solve_stage" && state.data) {
+        if (state.data.solving_item_id === msg.item_id && msg.event === "solve_stage") {
+          if (msg.reason === "time_budget") {
+            if (
+              state.data.live_reasoning_text &&
+              !state.data.live_reasoning_text.endsWith("\n\n")
+            ) {
+              state.data.live_reasoning_text += "\n\n";
+            }
+            state.data.live_stream_text = "";
+            renderAnswerDetail();
+          }
         }
       } else if ((msg.event === "question_solved" || msg.event === "question_error") && state.data && msg.item) {
         state.data.items = { ...(state.data.items || {}), [msg.item_id]: msg.item };

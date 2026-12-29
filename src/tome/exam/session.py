@@ -113,6 +113,7 @@ class ExamSession:
 
         self._solving_item_id: str | None = None
         self._live_stream_text: str = ""
+        self._live_reasoning_text: str = ""
         self._live_tool_calls: list[dict[str, Any]] = []
 
         self._subscribers: list[queue.Queue[dict[str, Any]]] = []
@@ -420,6 +421,7 @@ class ExamSession:
                 "active_context_id": self._active_context_id,
                 "solving_item_id": self._solving_item_id,
                 "live_stream_text": self._live_stream_text,
+                "live_reasoning_text": self._live_reasoning_text,
                 "live_tool_calls": list(self._live_tool_calls),
                 "counts": counts,
                 "risk_summary": risk_summary,
@@ -654,6 +656,9 @@ class ExamSession:
 
     def confirm_item(self, item_id: str) -> dict[str, Any]:
         return self._scheduler.confirm_item(item_id)
+
+    def confirm_through(self, item_id: str) -> tuple[dict[str, Any], list[str]]:
+        return self._scheduler.confirm_through(item_id)
 
     def confirm_batch(self, item_ids: list[str] | None = None) -> list[str]:
         return self._scheduler.confirm_batch(item_ids)

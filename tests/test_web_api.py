@@ -113,3 +113,37 @@ def test_web_api_crops_global_context_and_logs(tmp_path: Path) -> None:
         assert client.delete(f"/api/crops/context/{c['id']}/{crop_id}").status_code == 200
         r_log = client.get("/api/services/solver_llm/logs?lines=10")
         assert r_log.status_code == 200 and "ready" in r_log.json()["log"]
+
+
+def test_web_api_confirm_includes_preceding_drafts_by_default(tmp_path: Path) -> None:
+    session = ExamSession(
+        kb_profile=make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_web_confirm_through"),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: StubOcr(),
+        solver_factory=lambda: (StubSolver(), lambda: None),
+        service_manager=FakeServiceManager(),
+        solver_text_service="solver_llm",
+    )
+    with TestClient(create_exam_app(session, close_on_shutdown=True)) as client:
+        q1 = client.post("/api/items", json={"text": "1. Q1?\nA. 1\nB. 2"}).json()["item"]["id"]
+        q2 = client.post("/api/items", json={"text": "2. Q2?\nA. 1\nB. 2"}).json()["item"]["id"]
+        q3 = client.post("/api/items", json={"text": "3. Q3?\nA. 1\nB. 2"}).json()["item"]["id"]
+
+        r = client.post(f"/api/items/{q2}/confirm")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["confirmed"] == [q1, q2]
+        assert data["state"]["items"][q1]["status"] == "queued"
+        assert data["state"]["items"][q2]["status"] == "queued"
+        assert data["state"]["items"][q3]["status"] == "draft"
+
+        # Single-item opt-out still works when explicitly requested.
+        q4 = client.post("/api/items", json={"text": "4. Q4?\nA. 1\nB. 2"}).json()["item"]["id"]
+        r2 = client.post(f"/api/items/{q4}/confirm", json={"include_preceding": False})
+        assert r2.status_code == 200
+        data2 = r2.json()
+        assert data2["confirmed"] == [q4]
+        assert data2["state"]["items"][q3]["status"] == "draft"
+        assert data2["state"]["items"][q4]["status"] == "queued"

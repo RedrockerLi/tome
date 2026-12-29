@@ -29,6 +29,7 @@
     stripRiskOnly: false,
     uploadCollapsed: false,
     autoFollow: true,
+    answerRawMode: false,
     dirtyContexts: new Map(), // context_id -> { title, content }
     dirtyItems: new Map(), // item_id -> { label, text }
     dragImageId: null,
@@ -108,6 +109,16 @@
       text: dirty.text,
     });
     state.dirtyItems.delete(itemId);
+  }
+
+  async function saveDirtyContextIfNeeded(ctxId) {
+    const dirty = state.dirtyContexts.get(ctxId);
+    if (!dirty) return;
+    await api("PATCH", `/api/contexts/${encodeURIComponent(ctxId)}`, {
+      title: dirty.title,
+      content: dirty.content,
+    });
+    state.dirtyContexts.delete(ctxId);
   }
 
   async function saveDirtyContext(ctxId) {
@@ -196,6 +207,7 @@
     showToast,
     api,
     saveDirtyItemIfNeeded,
+    saveDirtyContextIfNeeded,
     saveDirtyContext,
     openServiceLogModal,
     applyState,

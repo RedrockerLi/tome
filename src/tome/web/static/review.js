@@ -10,6 +10,7 @@
     showToast,
     api,
     saveDirtyItemIfNeeded,
+    saveDirtyContextIfNeeded,
     saveDirtyContext,
     applyState,
     renderAll,
@@ -105,6 +106,7 @@
       .map((e) => e.id);
 
     const htmlParts = [];
+    let precedingDraftCount = 0;
     d.stream_order.forEach((entry, idx) => {
       if (entry.kind === "context") {
         const ctx = d.contexts[entry.id];
@@ -185,11 +187,17 @@
         `);
       } else {
         const it = d.items[entry.id];
-        if (!it || !itemMatchesFilter(it)) return;
-
+        if (!it) return;
         const dirty = state.dirtyItems.get(it.id);
-        const labelVal = dirty ? dirty.label : it.label;
         const textVal = dirty ? dirty.text : it.text;
+        const isSubmittableDraft = it.status === "draft" && Boolean((textVal || "").trim());
+        const priorDrafts = precedingDraftCount;
+        if (isSubmittableDraft) {
+          precedingDraftCount += 1;
+        }
+        if (!itemMatchesFilter(it)) return;
+
+        const labelVal = dirty ? dirty.label : it.label;
         const isDirty = Boolean(dirty);
         const solving = it.status === "solving";
 
@@ -287,7 +295,15 @@
               <div class="card-actions">
                 ${
                   it.status === "draft" || it.status === "error"
-                    ? `<button class="btn btn-success btn-xs" data-confirm-item="${escapeHtml(it.id)}">确认送答 (Ctrl+Enter)</button>`
+                    ? `<button class="btn btn-success btn-xs" data-confirm-item="${escapeHtml(it.id)}" title="${
+                        priorDrafts > 0
+                          ? `连同前面 ${priorDrafts} 道未提交题目一并送入答题队列 (Ctrl+Enter)`
+                          : "确认本题并送入答题队列 (Ctrl+Enter)"
+                      }">${
+                        priorDrafts > 0
+                          ? `确认至此题 (+前${priorDrafts}题)`
+                          : "确认送答 (Ctrl+Enter)"
+                      }</button>`
                     : ""
                 }
                 ${
@@ -358,8 +374,38 @@
       }
     });
 
+    async function confirmItemThrough(qid) {
+      const order = (state.data && state.data.stream_order) || [];
+      const targetIdx = order.findIndex((e) => e.kind === "question" && e.id === qid);
+      if (targetIdx >= 0) {
+        for (let i = 0; i <= targetIdx; i++) {
+          const entry = order[i];
+          if (entry.kind === "context" && state.dirtyContexts.has(entry.id)) {
+            await saveDirtyContextIfNeeded(entry.id);
+          } else if (entry.kind === "question" && state.dirtyItems.has(entry.id)) {
+            await saveDirtyItemIfNeeded(entry.id);
+          }
+        }
+      } else {
+        await saveDirtyItemIfNeeded(qid);
+      }
+      const resp = await api("POST", `/api/items/${encodeURIComponent(qid)}/confirm`, {
+        include_preceding: true,
+      });
+      applyState(resp.state);
+      const count = Array.isArray(resp.confirmed) ? resp.confirmed.length : 1;
+      if (count > 1) {
+        showToast(`已连同前面 ${count - 1} 道未提交题目一起送答（共 ${count} 题）`);
+      } else {
+        showToast(`${qid} 已送入答题队列`);
+      }
+    }
+
     $("btn-confirm-all").addEventListener("click", async () => {
       try {
+        for (const cid of Array.from(state.dirtyContexts.keys())) {
+          await saveDirtyContextIfNeeded(cid);
+        }
         for (const qid of Array.from(state.dirtyItems.keys())) {
           await saveDirtyItemIfNeeded(qid);
         }
@@ -468,10 +514,7 @@
           e.preventDefault();
           const qid = t.dataset.itemText || t.dataset.itemLabel;
           try {
-            await saveDirtyItemIfNeeded(qid);
-            const resp = await api("POST", `/api/items/${encodeURIComponent(qid)}/confirm`);
-            applyState(resp.state);
-            showToast(`${qid} 已确认送答`);
+            await confirmItemThrough(qid);
           } catch (err) {
             showToast(err.message);
           }
@@ -567,10 +610,7 @@
           }
           if (btn.dataset.confirmItem) {
             const qid = btn.dataset.confirmItem;
-            await saveDirtyItemIfNeeded(qid);
-            const resp = await api("POST", `/api/items/${encodeURIComponent(qid)}/confirm`);
-            applyState(resp.state);
-            showToast(`${qid} 已送入答题队列`);
+            await confirmItemThrough(qid);
             return;
           }
           if (btn.dataset.prioritizeItem) {

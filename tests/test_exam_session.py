@@ -512,3 +512,193 @@ def test_global_context_cross_page_stitching_crops_and_vision_service_switch(tmp
         assert session.snapshot()["items"]["Q1"]["stale"] is True
     finally:
         session.close()
+
+
+def test_confirm_through_queues_preceding_drafts_in_order(tmp_path: Path) -> None:
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_confirm_through"),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: _FakeOcrBackend({}, service_name=""),
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+    )
+    try:
+        q1 = session.create_item(text="1. First?\nA. 1\nB. 2")["id"]
+        q_empty = session.create_item(text="   ")["id"]
+        q2 = session.create_item(text="2. Second?\nA. 1\nB. 2")["id"]
+        q3 = session.create_item(text="3. Third?\nA. 1\nB. 2")["id"]
+        q4 = session.create_item(text="4. Fourth?\nA. 1\nB. 2")["id"]
+
+        # Confirm Q3 -> Q1, Q2, Q3 queued in order; empty draft skipped; Q4 remains draft.
+        item, confirmed = session.confirm_through(q3)
+        assert item["id"] == q3
+        assert item["status"] == "queued"
+        assert confirmed == [q1, q2, q3]
+
+        snap = session.snapshot()
+        assert snap["items"][q1]["status"] == "queued"
+        assert snap["items"][q_empty]["status"] == "draft"
+        assert snap["items"][q2]["status"] == "queued"
+        assert snap["items"][q3]["status"] == "queued"
+        assert snap["items"][q4]["status"] == "draft"
+        assert (
+            snap["items"][q1]["queue_seq"]
+            < snap["items"][q2]["queue_seq"]
+            < snap["items"][q3]["queue_seq"]
+        )
+    finally:
+        session.close()
+
+
+def test_live_reasoning_delta_streamed_via_events(tmp_path: Path) -> None:
+    class _ReasoningStreamSolver:
+        def solve(self, question_text: str, *, stream: bool = True, on_event=None) -> SolveResult:
+            if on_event is not None:
+                on_event({"event": "delta", "type": "reasoning", "text": "Step 1: check options. "})
+                on_event({"event": "delta", "type": "reasoning", "text": "Step 2: choose B."})
+                on_event({"event": "delta", "type": "content", "text": "## 关键依据\n\n最终答案 B"})
+            return SolveResult(
+                status="done",
+                answer="## 关键依据\n\n最终答案 B",
+                pick="B",
+                reasoning="Step 1: check options. Step 2: choose B.",
+                elapsed_sec=0.05,
+            )
+
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_live_reasoning"),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: _FakeOcrBackend({}, service_name=""),
+        solver_factory=lambda: (_ReasoningStreamSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+    )
+    sub_q = session.subscribe()
+    try:
+        qid = session.create_item(text="1. Test?\nA. 1\nB. 2")["id"]
+        session.trigger_switch_to_solver()
+        _wait_until(lambda: session.snapshot()["phase"] == "solving")
+        session.confirm_item(qid)
+        _wait_until(lambda: session.snapshot()["items"][qid]["status"] == "done")
+
+        events: list[dict[str, Any]] = []
+        while not sub_q.empty():
+            events.append(sub_q.get_nowait())
+
+        reasoning_deltas = [
+            ev["text"]
+            for ev in events
+            if ev.get("event") == "solve_delta" and ev.get("type") == "reasoning"
+        ]
+        content_deltas = [
+            ev["text"]
+            for ev in events
+            if ev.get("event") == "solve_delta" and ev.get("type") == "content"
+        ]
+        assert "".join(reasoning_deltas) == "Step 1: check options. Step 2: choose B."
+        assert "## 关键依据" in "".join(content_deltas)
+        assert session.snapshot()["live_reasoning_text"] == ""
+    finally:
+        session.unsubscribe(sub_q)
+        session.close()
+
+
+def test_engine_affinity_batches_matching_items_and_switches_back_to_text(tmp_path: Path) -> None:
+    svc = FakeServiceManager()
+    order_log: list[tuple[str, str, bool]] = []
+
+    class _TaggedSolver:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def solve(
+            self,
+            question_text: str,
+            *,
+            images: list[Path] | None = None,
+            stream: bool = True,
+            on_event=None,
+        ) -> SolveResult:
+            imgs = list(images or [])
+            # Extract question tag ("T1", "V1", etc.) from prompt
+            marker = next((tok for tok in ("V1", "V2", "V3", "T1", "T2", "T3", "T4") if tok in question_text), "?")
+            order_log.append((marker, self.tag, bool(imgs)))
+            return SolveResult(status="done", answer="最终答案 A", pick="A", elapsed_sec=0.01)
+
+    text_solver = _TaggedSolver("text")
+    vision_solver = _TaggedSolver("vision")
+
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_affinity"),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: _FakeOcrBackend({}, service_name=""),
+        solver_factory=lambda: (text_solver, vision_solver, lambda: None),
+        service_manager=svc,
+        solver_text_service="solver_llm",
+        vision_service="solver_vlm",
+    )
+    try:
+        added = session.add_images([("p1.png", _png_bytes())])
+        img_id = added[0]["id"]
+
+        # Queue mixed order BEFORE starting solver: V1, T1, V2, T2
+        q_v1 = session.create_item(text="1. V1?\nA. 1\nB. 2")["id"]
+        q_t1 = session.create_item(text="2. T1?\nA. 1\nB. 2")["id"]
+        q_v2 = session.create_item(text="3. V2?\nA. 1\nB. 2")["id"]
+        q_t2 = session.create_item(text="4. T2?\nA. 1\nB. 2")["id"]
+        session.attach_crop(img_id, [0.1, 0.1, 0.4, 0.4], target_kind="question", target_id=q_v1)
+        session.attach_crop(img_id, [0.1, 0.1, 0.4, 0.4], target_kind="question", target_id=q_v2)
+
+        session.confirm_batch([q_v1, q_t1, q_v2, q_t2])
+        session.trigger_switch_to_solver()
+        _wait_until(
+            lambda: all(
+                session.snapshot()["items"][qid]["status"] == "done"
+                for qid in (q_v1, q_t1, q_v2, q_t2)
+            )
+        )
+
+        # Text engine starts first -> drains T1, T2 before switching ONCE to solver_vlm for V1, V2!
+        assert order_log == [
+            ("T1", "text", False),
+            ("T2", "text", False),
+            ("V1", "vision", True),
+            ("V2", "vision", True),
+        ]
+        assert session.snapshot()["active_solver_service"] == "solver_vlm"
+
+        # Now solver_vlm is active! Enqueue T3, V3, T4 -> drains V3 on solver_vlm FIRST,
+        # then switches BACK to solver_llm to solve T3 and T4!
+        q_t3 = session.create_item(text="5. T3?\nA. 1\nB. 2")["id"]
+        q_v3 = session.create_item(text="6. V3?\nA. 1\nB. 2")["id"]
+        q_t4 = session.create_item(text="7. T4?\nA. 1\nB. 2")["id"]
+        session.attach_crop(img_id, [0.1, 0.1, 0.4, 0.4], target_kind="question", target_id=q_v3)
+        session.confirm_batch([q_t3, q_v3, q_t4])
+        _wait_until(
+            lambda: all(
+                session.snapshot()["items"][qid]["status"] == "done"
+                for qid in (q_t3, q_v3, q_t4)
+            )
+        )
+
+        assert order_log[4:] == [
+            ("V3", "vision", True),
+            ("T3", "text", False),
+            ("T4", "text", False),
+        ]
+        assert session.snapshot()["active_solver_service"] == "solver_llm"
+        # Verify minimal service switches: start llm -> (stop llm, start vlm) -> (stop vlm, start llm).
+        assert svc.actions == [
+            ("start", "solver_llm"),
+            ("stop", "solver_llm"),
+            ("start", "solver_vlm"),
+            ("stop", "solver_vlm"),
+            ("start", "solver_llm"),
+        ]
+    finally:
+        session.close()

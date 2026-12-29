@@ -309,6 +309,7 @@ def test_integrated_web_api_doctor_state_and_static_assets(tmp_path: Path) -> No
         script_srcs = re.findall(r'<script\s+src="(/static/[^"]+)"', html)
         assert script_srcs == [
             "/static/state.js",
+            "/static/markdown.js",
             "/static/upload.js",
             "/static/review.js",
             "/static/cropper.js",

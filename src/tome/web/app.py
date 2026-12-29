@@ -451,12 +451,20 @@ def create_exam_app(
         return {"created": created, "state": session.snapshot()}
 
     @app.post("/api/items/{item_id}/confirm")
-    async def confirm_item(item_id: str) -> dict[str, Any]:
+    async def confirm_item(
+        item_id: str,
+        payload: dict[str, Any] | None = Body(default=None),
+    ) -> dict[str, Any]:
+        include_preceding = bool((payload or {}).get("include_preceding", True))
         try:
-            item = session.confirm_item(item_id)
+            if include_preceding:
+                item, confirmed = session.confirm_through(item_id)
+            else:
+                item = session.confirm_item(item_id)
+                confirmed = [item_id] if item.get("status") == "queued" else []
         except Exception as exc:
             raise _handle_session_error(exc) from exc
-        return {"item": item, "state": session.snapshot()}
+        return {"item": item, "confirmed": confirmed, "state": session.snapshot()}
 
     @app.post("/api/items/confirm-batch")
     async def confirm_batch(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:

@@ -223,6 +223,50 @@ class ExamScheduler:
         s._emit_snapshot()
         return out
 
+    def confirm_through(self, item_id: str) -> tuple[dict[str, Any], list[str]]:
+        """Confirm `item_id` along with all preceding unsubmitted draft questions in stream order."""
+        s = self._session
+        confirmed: list[str] = []
+        with s._lock:
+            target = s._items.get(item_id)
+            if target is None:
+                raise KeyError(f"题目不存在: {item_id}")
+            if not target.text.strip():
+                raise ValueError("题目内容为空，无法送入答题队列。")
+
+            target_idx = -1
+            for idx, entry in enumerate(s._stream_order):
+                if entry.kind == "question" and entry.id == item_id:
+                    target_idx = idx
+                    break
+
+            candidates: list[str] = []
+            if target_idx >= 0:
+                for entry in s._stream_order[:target_idx]:
+                    if entry.kind != "question":
+                        continue
+                    prev = s._items.get(entry.id)
+                    if prev is not None and prev.status == "draft" and prev.text.strip():
+                        candidates.append(prev.id)
+            if target.status in ("draft", "error"):
+                candidates.append(target.id)
+
+            for qid in candidates:
+                it = s._items[qid]
+                _clear_item_risk_locked(it)
+                it.status = "queued"
+                it.queue_seq = s._next_queue_seq
+                s._next_queue_seq += 1
+                confirmed.append(qid)
+
+            if confirmed:
+                s._persist_locked()
+                s._solver_cv.notify_all()
+            out = target.to_dict(s._contexts)
+        if confirmed:
+            s._emit_snapshot()
+        return out, confirmed
+
     def confirm_batch(self, item_ids: list[str] | None = None) -> list[str]:
         s = self._session
         confirmed: list[str] = []
@@ -553,11 +597,8 @@ class ExamScheduler:
         s = self._session
         text_svc = s._solver_text_service
         vision_svc = self.resolve_vision_service_name()
-        if needs_vision and vision_svc:
-            return vision_svc
-        # Avoid needless GPU restarts if the vision service is already warm & active.
-        if s._active_solver_service and s._active_solver_service == vision_svc:
-            return vision_svc
+        if needs_vision:
+            return vision_svc or text_svc
         return text_svc or vision_svc
 
     def run_transition_to_solver(self) -> None:
@@ -565,7 +606,11 @@ class ExamScheduler:
         s = self._session
         try:
             with s._lock:
-                initial_needs_vision = self.session_has_any_crops_locked()
+                queued = [it for it in s._items.values() if it.status == "queued"]
+                if queued:
+                    initial_needs_vision = all(it.needs_vision(s._contexts) for it in queued)
+                else:
+                    initial_needs_vision = self.session_has_any_crops_locked()
                 target_svc = self.desired_solver_service_locked(needs_vision=initial_needs_vision)
                 ocr_svc = s._ocr_backend.service_name if s._ocr_backend is not None else ""
                 ocr_excl = s._ocr_backend.exclusive_gpu if s._ocr_backend is not None else False
@@ -710,17 +755,24 @@ class ExamScheduler:
         queued = [it for it in s._items.values() if it.status == "queued"]
         if not queued:
             return None
+        text_svc = s._solver_text_service
         vision_svc = self.resolve_vision_service_name()
-        vision_active = bool(vision_svc and s._active_solver_service == vision_svc)
-        # Highest explicit user priority first; when vision service is already running,
-        # batch vision items ahead of text items to minimize future swaps, otherwise pure FIFO.
-        queued.sort(
-            key=lambda it: (
-                -it.priority,
-                0 if (vision_active and it.needs_vision(s._contexts)) else 1,
-                it.queue_seq,
-            )
-        )
+        distinct_engines = bool(text_svc and vision_svc and text_svc != vision_svc)
+        active_svc = s._active_solver_service
+
+        def _affinity_rank(it: QuestionItem) -> int:
+            if not distinct_engines:
+                return 0
+            needs_v = it.needs_vision(s._contexts)
+            if active_svc == vision_svc:
+                return 0 if needs_v else 1
+            if active_svc == text_svc or not active_svc:
+                return 0 if not needs_v else 1
+            return 0
+
+        # Highest explicit user priority first; within equal priority, drain items
+        # matching the currently active engine (text vs vision) before switching.
+        queued.sort(key=lambda it: (-it.priority, _affinity_rank(it), it.queue_seq))
         return queued[0].id
 
     def solver_worker_loop(self) -> None:
@@ -753,6 +805,7 @@ class ExamScheduler:
                 item.status = "solving"
                 s._solving_item_id = next_qid
                 s._live_stream_text = ""
+                s._live_reasoning_text = ""
                 s._live_tool_calls = []
 
                 ctx_id_snapshot = item.context_id
@@ -772,10 +825,14 @@ class ExamScheduler:
                     except Exception:
                         pass
                 item_needs_vision = bool(crop_paths)
+                vision_svc = self.resolve_vision_service_name()
                 target_svc = self.desired_solver_service_locked(needs_vision=item_needs_vision)
                 current_svc = s._active_solver_service
                 composed_prompt = compose_question_prompt(item, s._contexts, s._stream_order)
-                solver = (s._vision_solver or s._solver) if item_needs_vision else s._solver
+                use_vision_solver = item_needs_vision or (
+                    bool(vision_svc) and target_svc == vision_svc
+                )
+                solver = (s._vision_solver or s._solver) if use_vision_solver else s._solver
                 stream_enabled = getattr(s, "_stream_solve", True)
                 s._persist_locked()
 
@@ -783,9 +840,23 @@ class ExamScheduler:
 
             def _on_event(ev: dict[str, Any]) -> None:
                 kind = ev.get("event")
-                if kind == "delta" and ev.get("type") == "content":
+                if kind == "delta":
+                    delta_type = ev.get("type")
                     chunk = str(ev.get("text") or "")
-                    if chunk:
+                    if not chunk:
+                        return
+                    if delta_type == "reasoning":
+                        with s._lock:
+                            s._live_reasoning_text += chunk
+                        s._broadcast(
+                            {
+                                "event": "solve_delta",
+                                "item_id": next_qid,
+                                "type": "reasoning",
+                                "text": chunk,
+                            }
+                        )
+                    elif delta_type == "content":
                         with s._lock:
                             s._live_stream_text += chunk
                         s._broadcast(
@@ -799,6 +870,9 @@ class ExamScheduler:
                 elif kind == "tool_call":
                     with s._lock:
                         s._live_tool_calls.append(dict(ev))
+                        if s._live_reasoning_text and not s._live_reasoning_text.endswith("\n\n"):
+                            s._live_reasoning_text += "\n\n"
+                        s._live_stream_text = ""
                     s._broadcast(
                         {
                             "event": "solve_tool_call",
@@ -807,7 +881,12 @@ class ExamScheduler:
                         }
                     )
                 elif kind in ("stage", "budget_wrapup"):
-                    s._broadcast({"event": "solve_stage", "item_id": next_qid, **ev})
+                    if kind == "budget_wrapup":
+                        with s._lock:
+                            if s._live_reasoning_text and not s._live_reasoning_text.endswith("\n\n"):
+                                s._live_reasoning_text += "\n\n"
+                            s._live_stream_text = ""
+                    s._broadcast({**ev, "event": "solve_stage", "stage_event": kind, "item_id": next_qid})
 
             try:
                 with s._inference_lock:
@@ -816,7 +895,7 @@ class ExamScheduler:
                             s._phase_message = (
                                 f"题面含附图，正在自动切换至多模态服务 {target_svc}..."
                                 if item_needs_vision
-                                else f"正在切换至推理服务 {target_svc}..."
+                                else f"队列中已无含图题，正在切换回纯文本服务 {target_svc}..."
                             )
                         s._emit_snapshot()
                         s.service_manager.switch_to(target_svc)
@@ -876,6 +955,7 @@ class ExamScheduler:
                     item_snapshot = cur_item.to_dict(s._contexts)
                 s._solving_item_id = None
                 s._live_stream_text = ""
+                s._live_reasoning_text = ""
                 s._live_tool_calls = []
                 s._persist_locked()
                 s.store.append_result(
