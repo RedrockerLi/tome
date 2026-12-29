@@ -102,7 +102,8 @@ tome kb-init gpu_exam --domain "GPU 架构与编程"
 {"id": "s1", "doc_id": "ch1", "seq": 1, "title": "标题", "body": "正文内容", "source": "来源说明", "meta": {}}
 ```
 
-`profile.yaml` 中检索与 Agent 的主要配置项（工具开关位于全局 `config.yaml`）：
+`profile.yaml` 中工具、检索与 Agent 的主要配置项（按学科隔离）：
+- `tools`：`search_knowledge`（`enabled`、`default_top_k`、`max_top_k`）、`calculator`（`enabled: off|auto|always`、`max_calls`、`max_steps`、`gate_extra_keywords`）
 - `retrieval`：`prefetch_enabled`、`per_option_prefetch`、`prefetch_top_k`、`prefetch_char_budget`、`per_snippet_chars`、`rrf_k`、`dense_weight`、`lexical_weight`
 - `agent`：`max_tool_rounds`（默认 `4`）、`choice_system_prompt`、`open_system_prompt`
 - `synonyms`：可选同义词组列表，仅用于查询扩展
@@ -156,9 +157,9 @@ tome config show --key models
 tome config set retrieval.prefetch_top_k 10 --kb gpu_exam
 tome config set models.profiles.qwen4-text.model gpt-4o-mini
 
-# 开关工具（修改全局 config.yaml，例如开启/关闭安全数学计算器）
-tome config toggle-tool calculator on
-tome config toggle-tool calculator off
+# 开关工具（修改指定知识库的 kb/<name>/profile.yaml）
+tome config toggle-tool --kb gpu_exam calculator auto
+tome config toggle-tool --kb gpu_exam calculator off
 
 # 切换角色绑定的模型 profile
 tome config use-llm qwen4-text

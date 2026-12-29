@@ -57,7 +57,9 @@ class TomeSolver:
         self.profile = kb_profile
         self.retriever = retriever
         self.llm = llm_client
-        self.tools_cfg = copy.deepcopy(tools_cfg if tools_cfg is not None else DEFAULT_TOOLS)
+        self.tools_cfg = copy.deepcopy(
+            tools_cfg if tools_cfg is not None else kb_profile.tools
+        )
         self._monotonic = monotonic_fn or time.monotonic
 
     def _tool_mode(self, tool_name: str) -> str:

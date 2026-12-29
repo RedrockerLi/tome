@@ -60,11 +60,11 @@
 
 ### `calculate`
 - 开关：`tools.calculator.enabled`（支持 `false` / `true` / `"auto"`，默认 `false`），单题配额 `tools.calculator.max_calls`（默认 `2`），单次最大步数 `tools.calculator.max_steps`（默认 `24`）
-- 通过命令行一键切换：
+- 通过命令行按学科一键切换（写入 `kb/<name>/profile.yaml`）：
   ```bash
-  tome config toggle-tool calculator on
-  tome config toggle-tool calculator auto
-  tome config toggle-tool calculator off
+  tome config toggle-tool --kb gpu_exam calculator on
+  tome config toggle-tool --kb gpu_exam calculator auto
+  tome config toggle-tool --kb gpu_exam calculator off
   ```
 - **自动门控（`auto`）**：根据题面与选项中的代码片段、浮点/科学计数/幂次/十六进制字面量、多数字量纲计算词及可选 `gate_extra_keywords` 决定单题是否注册 `calculate`，纯概念题不暴露工具 schema。
 - **单题配额与 KV Cache 保持**：单题调用达到 `max_calls` 上限时，工具返回配额耗尽错误提示，请求前缀中的 `tools` 列表保持不变以复用 KV cache。

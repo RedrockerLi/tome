@@ -97,10 +97,6 @@ def _write_demo_workspace(tmp_path: Path) -> tuple[Path, Path]:
                 "exclusive_gpu": False,
             },
         },
-        "tools": {
-            "search_knowledge": {"enabled": True, "default_top_k": 5, "max_top_k": 12},
-            "calculator": {"enabled": "auto", "max_calls": 2, "max_steps": 24, "gate_extra_keywords": []},
-        },
         "runtime": {"kb_root": "kb", "runs_dir": "runs"},
         "ocr": {
             "default_backend": "cpu",
@@ -132,6 +128,10 @@ def _write_demo_workspace(tmp_path: Path) -> tuple[Path, Path]:
         "query_instruction": "Instruct: Demo\nQuery: ",
         "collections": {
             "notes": {"chunker": "record", "weight": 1.1, "description": "Notes"},
+        },
+        "tools": {
+            "search_knowledge": {"enabled": True, "default_top_k": 5, "max_top_k": 12},
+            "calculator": {"enabled": "auto", "max_calls": 2, "max_steps": 24, "gate_extra_keywords": []},
         },
         "retrieval": {
             "prefetch_enabled": True,
@@ -389,17 +389,18 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
         assert solver_builds[1]["llm"] == "qwen-fast"
         assert solver_builds[1]["budget"] == 150.0
 
-        # 4. Untouched fields in config.yaml and profile.yaml are strictly preserved!
+        # 4. Untouched fields in config.yaml and profile.yaml are strictly preserved; tools live in profile.yaml!
         saved_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
         assert saved_cfg["runtime"] == {"kb_root": "kb", "runs_dir": "runs"}
         assert saved_cfg["downloads"]["embedding"]["sha256"] == "deadbeef123456"
         assert saved_cfg["models"]["profiles"]["qwen-emb"]["batch_size"] == 16
-        assert saved_cfg["tools"]["calculator"]["enabled"] is True
-        assert saved_cfg["tools"]["calculator"]["gate_extra_keywords"] == ["带宽", "FLOPS"]
+        assert "tools" not in saved_cfg
 
         saved_prof = yaml.safe_load(prof_path.read_text(encoding="utf-8"))
         assert saved_prof["synonyms"] == [["warp", "线程束"]]
         assert saved_prof["collections"]["notes"]["weight"] == 1.1
+        assert saved_prof["tools"]["calculator"]["enabled"] is True
+        assert saved_prof["tools"]["calculator"]["gate_extra_keywords"] == ["带宽", "FLOPS"]
         assert saved_prof["agent"]["time_budget_sec"] == 150.0
         assert saved_prof["retrieval"]["prefetch_top_k"] == 10
 

@@ -165,7 +165,6 @@ class GlobalConfig:
     models: dict[str, Any]
     kb_root: Path
     runs_dir: Path
-    tools: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_TOOLS))
     services: dict[str, dict[str, Any]] = field(default_factory=dict)
     ocr: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_OCR))
     exam: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_EXAM))
@@ -179,15 +178,6 @@ class GlobalConfig:
 
     def role_profile_name(self, role: str) -> str:
         return str(self.models.get(role) or "").strip()
-
-    def tool_mode(self, tool_name: str) -> str:
-        cfg = self.tools.get(tool_name)
-        if not isinstance(cfg, dict):
-            return "off"
-        return normalize_tool_mode(cfg.get("enabled", False))
-
-    def tool_enabled(self, tool_name: str) -> bool:
-        return self.tool_mode(tool_name) != "off"
 
 
 @dataclass
@@ -211,6 +201,7 @@ class KBProfile:
     profile_path: Path
     query_instruction: str = ""
     collections: dict[str, CollectionConfig] = field(default_factory=dict)
+    tools: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_TOOLS))
     retrieval: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_RETRIEVAL))
     agent: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_AGENT))
     synonyms: list[list[str]] = field(default_factory=list)
@@ -233,6 +224,15 @@ class KBProfile:
         if name in self.collections:
             return self.collections[name]
         return CollectionConfig(name=name)
+
+    def tool_mode(self, tool_name: str) -> str:
+        cfg = self.tools.get(tool_name)
+        if not isinstance(cfg, dict):
+            return "off"
+        return normalize_tool_mode(cfg.get("enabled", False))
+
+    def tool_enabled(self, tool_name: str) -> bool:
+        return self.tool_mode(tool_name) != "off"
 
 
 def find_project_root(start: Path | None = None) -> Path:
@@ -387,7 +387,6 @@ def load_global_config(root: Path | None = None, config_file: Path | None = None
         "profiles": copy.deepcopy(raw_profiles),
     }
 
-    tools = _deep_merge(DEFAULT_TOOLS, raw.get("tools") or {})
     services = copy.deepcopy(raw.get("services") if isinstance(raw.get("services"), dict) else {})
     ocr = _deep_merge(DEFAULT_OCR, raw.get("ocr") or {})
     exam = _deep_merge(DEFAULT_EXAM, raw.get("exam") or {})
@@ -399,7 +398,6 @@ def load_global_config(root: Path | None = None, config_file: Path | None = None
         models=models,
         kb_root=kb_root,
         runs_dir=runs_dir,
-        tools=tools,
         services=services,
         ocr=ocr,
         exam=exam,
@@ -618,6 +616,7 @@ def load_kb_profile(kb_name: str, root: Path | None = None, global_cfg: GlobalCo
                 description=str(cfg.get("description", "")),
             )
 
+    tools = _deep_merge(DEFAULT_TOOLS, raw.get("tools") or {})
     retrieval = _deep_merge(DEFAULT_RETRIEVAL, raw.get("retrieval") or {})
     agent = _deep_merge(DEFAULT_AGENT, raw.get("agent") or {})
 
@@ -654,6 +653,7 @@ def load_kb_profile(kb_name: str, root: Path | None = None, global_cfg: GlobalCo
         profile_path=profile_path,
         query_instruction=str(raw.get("query_instruction") or ""),
         collections=collections,
+        tools=tools,
         retrieval=retrieval,
         agent=agent,
         synonyms=synonyms,
@@ -682,6 +682,7 @@ def init_kb(kb_name: str, domain: str, root: Path | None = None, global_cfg: Glo
             "notes, reference excerpts, and formula/method cards.\nQuery: "
         ),
         "collections": {},
+        "tools": copy.deepcopy(DEFAULT_TOOLS),
         "retrieval": copy.deepcopy(DEFAULT_RETRIEVAL),
         "agent": copy.deepcopy(DEFAULT_AGENT),
         "synonyms": [],

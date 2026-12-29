@@ -241,7 +241,7 @@ def run_benchmark(
 ) -> dict[str, Any]:
     log = log_fn or (lambda msg: print(msg, flush=True))
     eff_sleep = sleep_fn or time.sleep
-    eff_tools = tools_cfg if tools_cfg is not None else DEFAULT_TOOLS
+    eff_tools = tools_cfg if tools_cfg is not None else kb_profile.tools
     items = load_benchmark(dataset_path, suites=suites, tags=tags, limit=limit)
     meta = _sanitize_meta(
         kb_profile=kb_profile,

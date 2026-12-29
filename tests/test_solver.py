@@ -73,7 +73,7 @@ def _setup_kb(tmp_path: Path, *, calc_enabled: bool = True, max_rounds: int = 4)
     )
     gcfg = load_global_config(root=tmp_path)
     profile = init_kb("math_exam", domain="Discrete Math", global_cfg=gcfg)
-    set_yaml_value(gcfg.config_path, "tools.calculator.enabled", calc_enabled)
+    set_yaml_value(profile.profile_path, "tools.calculator.enabled", calc_enabled)
     set_yaml_value(profile.profile_path, "agent.max_tool_rounds", max_rounds)
     gcfg = load_global_config(root=tmp_path)
     cards = profile.sources_dir / "formulas"
@@ -106,7 +106,7 @@ def test_solver_direct_answer(tmp_path: Path) -> None:
                 )
             ]
         )
-        solver = TomeSolver(profile, retriever, llm, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
+        solver = TomeSolver(profile, retriever, llm, tools_cfg=profile.tools)  # type: ignore[arg-type]
         res = solver.solve("Which formula is C(n,k)?\nA. n!/(k!(n-k)!)\nB. n^k")
         assert res.status == "done"
         assert res.pick == "A"
@@ -147,7 +147,7 @@ def test_solver_search_and_calculator_tools(tmp_path: Path) -> None:
                 ),
             ]
         )
-        solver = TomeSolver(profile, retriever, llm, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
+        solver = TomeSolver(profile, retriever, llm, tools_cfg=profile.tools)  # type: ignore[arg-type]
         res = solver.solve("Compute C(5,2).\nA. 8\nB. 10")
         assert res.pick == "B"
         assert res.tool_rounds == 1
@@ -174,7 +174,7 @@ def test_solver_max_tool_rounds_wrapup(tmp_path: Path) -> None:
                 ChatResponse(content="A 正确，B 错误。\n最终答案 A", usage=ChatUsage(8, 4, 12)),
             ]
         )
-        solver = TomeSolver(profile, retriever, llm, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
+        solver = TomeSolver(profile, retriever, llm, tools_cfg=profile.tools)  # type: ignore[arg-type]
         res = solver.solve("1+1=?\nA. 2\nB. 3")
         assert res.pick == "A"
         assert res.tool_rounds == 2
@@ -206,7 +206,7 @@ def test_solver_deduplicates_prefetched_chunks_in_tool_calls(tmp_path: Path) -> 
                 ),
             ]
         )
-        solver = TomeSolver(profile, retriever, llm, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
+        solver = TomeSolver(profile, retriever, llm, tools_cfg=profile.tools)  # type: ignore[arg-type]
         res = solver.solve("Which formula is binomial C(n,k)?\nA. n!/(k!(n-k)!)\nB. n^k")
         assert res.pick == "A"
         tool_msg = next(m for m in llm.calls[1]["messages"] if m["role"] == "tool")
@@ -257,7 +257,7 @@ def test_solver_retries_later_round_without_rerunning_round_one(tmp_path: Path) 
         jitter_fn=lambda _: 0.0,
     )
     try:
-        solver = TomeSolver(profile, retriever, client, tools_cfg=gcfg.tools)
+        solver = TomeSolver(profile, retriever, client, tools_cfg=profile.tools)
         res = solver.solve("2+3=?\nA. 5\nB. 6")
         assert res.pick == "A"
         assert res.tool_rounds == 1
@@ -302,7 +302,7 @@ def test_solver_soft_deadline_interrupts_stream_and_passes_full_reasoning_to_unb
             profile,
             retriever,
             llm,  # type: ignore[arg-type]
-            tools_cfg=gcfg.tools,
+            tools_cfg=profile.tools,
             monotonic_fn=lambda: clock["now"],
         )
         res = solver.solve("Test?\nA. yes\nB. no", on_event=events.append)
@@ -357,7 +357,7 @@ def test_solver_tool_calling_budget_gate_skips_further_rounds(tmp_path: Path) ->
             profile,
             retriever,
             llm,  # type: ignore[arg-type]
-            tools_cfg=gcfg.tools,
+            tools_cfg=profile.tools,
             monotonic_fn=lambda: clock["now"],
         )
         res = solver.solve("2+2=?\nA. 4\nB. 5")
@@ -389,7 +389,7 @@ def test_solver_phase1_deadline_exceeded_falls_back_to_unbounded_wrapup(tmp_path
             profile,
             retriever,
             llm,  # type: ignore[arg-type]
-            tools_cfg=gcfg.tools,
+            tools_cfg=profile.tools,
             monotonic_fn=lambda: clock["now"],
         )
         res = solver.solve("Pick A?\nA. yes\nB. no")
@@ -429,7 +429,7 @@ def test_solver_no_tools_branch_respects_soft_deadline(tmp_path: Path) -> None:
             profile,
             retriever,
             llm,  # type: ignore[arg-type]
-            tools_cfg=gcfg.tools,
+            tools_cfg=profile.tools,
             monotonic_fn=lambda: clock["now"],
         )
         res = solver.solve("Q?\nA. 1\nB. 2")
@@ -449,7 +449,7 @@ def test_solver_time_budget_disabled_passes_none_deadline(tmp_path: Path) -> Non
     gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=False, max_rounds=2)
     try:
         llm = FakeLLM([ChatResponse(content="A 正确，B 错误。\n最终答案 A")])
-        solver = TomeSolver(profile, retriever, llm, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
+        solver = TomeSolver(profile, retriever, llm, tools_cfg=profile.tools)  # type: ignore[arg-type]
         res = solver.solve("Q?\nA. 1\nB. 2", time_budget_sec=0)
         assert res.pick == "A"
         assert res.wrapup_reason == ""
@@ -460,13 +460,13 @@ def test_solver_time_budget_disabled_passes_none_deadline(tmp_path: Path) -> Non
 
 def test_solver_auto_calculator_gating_and_quota_preserves_kv_prefix(tmp_path: Path) -> None:
     gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=False, max_rounds=4)
-    set_yaml_value(gcfg.config_path, "tools.calculator.enabled", "auto")
-    set_yaml_value(gcfg.config_path, "tools.calculator.max_calls", 1)
-    gcfg = load_global_config(root=tmp_path)
+    set_yaml_value(profile.profile_path, "tools.calculator.enabled", "auto")
+    set_yaml_value(profile.profile_path, "tools.calculator.max_calls", 1)
+    profile = load_kb_profile("math_exam", root=tmp_path, global_cfg=gcfg)
     try:
         # 1. Pure conceptual question: calculator must NOT be exposed.
         llm_concept = FakeLLM([ChatResponse(content="A 正确，B 错误。\n最终答案 A")])
-        solver = TomeSolver(profile, retriever, llm_concept, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
+        solver = TomeSolver(profile, retriever, llm_concept, tools_cfg=profile.tools)  # type: ignore[arg-type]
         res_c = solver.solve("Which formula defines C(n,k)?\nA. Binomial\nB. Exponential")
         assert res_c.calculator_exposed is False
         names_c = [t["function"]["name"] for t in (llm_concept.calls[0]["tools"] or [])]
@@ -489,7 +489,7 @@ def test_solver_auto_calculator_gating_and_quota_preserves_kv_prefix(tmp_path: P
                 ),
             ]
         )
-        solver2 = TomeSolver(profile, retriever, llm_calc, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
+        solver2 = TomeSolver(profile, retriever, llm_calc, tools_cfg=profile.tools)  # type: ignore[arg-type]
         res_q = solver2.solve("数组长度 12000，每项 4 B，总字节数是多少？\nA. 48000 B\nB. 24000 B")
         assert res_q.calculator_exposed is True
         assert res_q.pick == "A"
@@ -515,7 +515,7 @@ def test_solver_multimodal_images_and_budget_wrapup_on_list_content(tmp_path: Pa
     try:
         # 1. Normal multimodal solve passes OpenAI image_url parts + visual system prompt hint.
         llm = FakeLLM([ChatResponse(content="结合附图判断 A 正确，B 错误。\n最终答案 A")])
-        solver = TomeSolver(profile, retriever, llm, tools_cfg=gcfg.tools)  # type: ignore[arg-type]
+        solver = TomeSolver(profile, retriever, llm, tools_cfg=profile.tools)  # type: ignore[arg-type]
         res = solver.solve("4. 图中回边有哪些？\nA. B7->B4\nB. 无", images=[img_path])
         assert res.pick == "A"
         sys_msg = llm.calls[0]["messages"][0]["content"]
@@ -532,7 +532,7 @@ def test_solver_multimodal_images_and_budget_wrapup_on_list_content(tmp_path: Pa
             profile,
             retriever,
             llm_wrap,  # type: ignore[arg-type]
-            tools_cfg=gcfg.tools,
+            tools_cfg=profile.tools,
             monotonic_fn=lambda: clock["now"],
         )
         res2 = solver2.solve(

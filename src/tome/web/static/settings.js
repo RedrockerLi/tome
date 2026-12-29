@@ -377,8 +377,8 @@
     return `
       <div class="settings-section">
         <div class="settings-section-head">
-          <h3>工具调用配置 (config.yaml · tools)</h3>
-          <span class="muted">保存后立即热刷新工具集</span>
+          <h3>工具调用配置（当前知识库: ${esc(d.kb_name)}）</h3>
+          <span class="muted">写入 kb/${esc(d.kb_name)}/profile.yaml · 保存后立即热刷新</span>
         </div>
         <div class="settings-grid">
           <div class="settings-field">

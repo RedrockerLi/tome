@@ -18,7 +18,7 @@ def create_search_knowledge_tool(
     seen_chunk_ids: set[str] | None = None,
 ) -> ToolSpec:
     """Build search_knowledge ToolSpec with live collection enum and descriptions."""
-    effective_tools = tools_cfg if tools_cfg is not None else DEFAULT_TOOLS
+    effective_tools = tools_cfg if tools_cfg is not None else kb_profile.tools
     tool_cfg = effective_tools.get("search_knowledge") or {}
     default_top_k = int(tool_cfg.get("default_top_k", 5))
     max_top_k = int(tool_cfg.get("max_top_k", 12))

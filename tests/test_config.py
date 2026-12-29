@@ -80,16 +80,16 @@ def test_init_and_load_kb_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert (profile.kb_dir / "sources").is_dir()
     assert (profile.kb_dir / "index").is_dir()
     assert (profile.kb_dir / "benchmarks").is_dir()
-    assert gcfg.tool_enabled("search_knowledge") is True
-    assert gcfg.tool_enabled("calculator") is False
+    assert profile.tool_enabled("search_knowledge") is True
+    assert profile.tool_enabled("calculator") is False
     assert profile.agent["time_budget_sec"] == 200.0
     assert profile.agent["wrapup_reserve_sec"] == 40.0
-    assert "tools" not in profile.raw
+    assert "tools" in profile.raw
 
-    set_yaml_value(gcfg.config_path, "tools.calculator.enabled", True)
-    reloaded = load_global_config(root=tmp_path)
+    set_yaml_value(profile.profile_path, "tools.calculator.enabled", True)
+    reloaded = load_kb_profile("os_exam", root=tmp_path)
     assert reloaded.tool_enabled("calculator") is True
-    assert get_yaml_value(gcfg.config_path, "tools.calculator.enabled") is True
+    assert get_yaml_value(profile.profile_path, "tools.calculator.enabled") is True
 
 
 def test_cli_config_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -118,12 +118,12 @@ def test_cli_config_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ca
     )
     monkeypatch.chdir(tmp_path)
     assert cli_main(["kb-init", "bio_exam", "--domain", "Cell Biology"]) == 0
-    assert cli_main(["config", "toggle-tool", "calculator", "on"]) == 0
-    assert cli_main(["config", "show", "--key", "tools.calculator.enabled"]) == 0
+    assert cli_main(["config", "toggle-tool", "--kb", "bio_exam", "calculator", "on"]) == 0
+    assert cli_main(["config", "show", "--kb", "bio_exam", "--key", "tools.calculator.enabled"]) == 0
     out = capsys.readouterr().out
     assert "True" in out or "true" in out
-    assert cli_main(["config", "toggle-tool", "calculator", "auto"]) == 0
-    reloaded_auto = load_global_config(root=tmp_path)
+    assert cli_main(["config", "toggle-tool", "--kb", "bio_exam", "calculator", "auto"]) == 0
+    reloaded_auto = load_kb_profile("bio_exam", root=tmp_path)
     assert reloaded_auto.tool_mode("calculator") == "auto"
     assert reloaded_auto.tool_enabled("calculator") is True
     assert reloaded_auto.tools["calculator"]["max_calls"] == 2

@@ -5,8 +5,8 @@
 | 文件 | 作用范围 | 是否入库 |
 | --- | --- | --- |
 | `.env` | 敏感凭据（API Key） | 否（已忽略） |
-| `config.yaml` | 全局配置：统一模型 Profile 与角色绑定、本地服务命令、工具开关、OCR/工作台偏好、默认下载清单 | 是 |
-| `kb/<name>/profile.yaml` | 单学科知识库配置：集合与切分器、检索参数、提示词、同义词 | 否（`/kb/` 已整体忽略） |
+| `config.yaml` | 全局配置：统一模型 Profile 与角色绑定、本地服务命令、OCR/工作台偏好、默认下载清单 | 是 |
+| `kb/<name>/profile.yaml` | 单学科知识库配置：集合与切分器、工具开关与门控词、检索参数、提示词、同义词 | 否（`/kb/` 已整体忽略） |
 
 ---
 
@@ -93,17 +93,6 @@ services:
     shutdown_timeout_sec: 15
     exclusive_gpu: false
 
-tools:
-  search_knowledge:
-    enabled: true
-    default_top_k: 5
-    max_top_k: 12
-  calculator:
-    enabled: auto
-    max_calls: 2
-    max_steps: 24
-    gate_extra_keywords: []
-
 runtime:
   kb_root: kb
   runs_dir: runs
@@ -172,18 +161,6 @@ downloads:
 | `services.<name>.shutdown_timeout_sec` | float | `20` | 停止服务等待退出的超时秒数 |
 | `services.<name>.exclusive_gpu` | bool | `true` | 为 `true` 时，切换启动前自动停止其他由 `tome` 托管的独占 GPU 服务；纯 CPU Embedding 设为 `false` |
 
-#### `tools`
-
-| 字段 | 类型 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `tools.search_knowledge.enabled` | bool | `true` | 是否向模型开放 `search_knowledge` 工具 |
-| `tools.search_knowledge.default_top_k` | int | `5` | 工具默认返回条数 |
-| `tools.search_knowledge.max_top_k` | int | `12` | 工具允许请求的最大返回条数 |
-| `tools.calculator.enabled` | bool \| `"auto"` | `false` | `false` 关闭、`true` 始终开放、`"auto"` 按题面计算特征自动门控开放 `calculate` |
-| `tools.calculator.max_calls` | int | `2` | 单题 `calculate` 最大调用次数（`<= 0` 表示不限） |
-| `tools.calculator.max_steps` | int | `24` | 单次 `steps` 批量计算允许的最大表达式步数 |
-| `tools.calculator.gate_extra_keywords` | string[] | `[]` | `auto` 门控模式下的可选额外触发关键词 |
-
 #### `runtime`、`ocr`、`exam` 与 `downloads`
 
 | 字段 | 类型 | 默认值 | 说明 |
@@ -234,6 +211,17 @@ collections:
     weight: 1.15
     description: 专项计算公式卡、代码推理方法卡与高频易错辨析卡
 
+tools:
+  search_knowledge:
+    enabled: true
+    default_top_k: 5
+    max_top_k: 12
+  calculator:
+    enabled: auto
+    max_calls: 2
+    max_steps: 24
+    gate_extra_keywords: []
+
 retrieval:
   prefetch_enabled: true
   per_option_prefetch: true
@@ -283,6 +271,18 @@ synonyms:
 | `weight` | float | `1.0` | RRF 融合时的集合权重乘数 |
 | `description` | string | `""` | 注入 `search_knowledge` 工具描述，帮助模型选择过滤集合 |
 
+#### `tools`（按学科隔离的工具与计算器门控配置）
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `tools.search_knowledge.enabled` | bool | `true` | 是否向模型开放 `search_knowledge` 工具 |
+| `tools.search_knowledge.default_top_k` | int | `5` | 工具默认返回条数 |
+| `tools.search_knowledge.max_top_k` | int | `12` | 工具允许请求的最大返回条数 |
+| `tools.calculator.enabled` | bool \| `"auto"` | `false` | `false` 关闭、`true` 始终开放、`"auto"` 按题面计算特征自动门控开放 `calculate` |
+| `tools.calculator.max_calls` | int | `2` | 单题 `calculate` 最大调用次数（`<= 0` 表示不限） |
+| `tools.calculator.max_steps` | int | `24` | 单次 `steps` 批量计算允许的最大表达式步数 |
+| `tools.calculator.gate_extra_keywords` | string[] | `[]` | `auto` 门控模式下该学科的额外触发关键词 |
+
 #### `retrieval`
 
 | 字段 | 类型 | 默认值 | 说明 |
@@ -325,12 +325,12 @@ tome config show --key tools
 # 设置点分键（不传 --kb 修改 config.yaml，传 --kb 修改对应 profile.yaml）
 tome config set models.profiles.qwen4-text.max_tokens 16384
 tome config set retrieval.prefetch_top_k 10 --kb gpu_exam
-tome config set tools.calculator.enabled true
+tome config set tools.calculator.enabled auto --kb gpu_exam
 
-# 开关工具（修改全局 config.yaml 中的 tools.<tool_name>.enabled）
-tome config toggle-tool calculator on
-tome config toggle-tool calculator auto
-tome config toggle-tool calculator off
+# 开关工具（修改指定学科 kb/<name>/profile.yaml 中的 tools.<tool_name>.enabled）
+tome config toggle-tool --kb gpu_exam calculator on
+tome config toggle-tool --kb gpu_exam calculator auto
+tome config toggle-tool --kb gpu_exam calculator off
 
 # 切换角色绑定的模型 profile
 tome config use-llm qwen4-text

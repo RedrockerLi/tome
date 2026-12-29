@@ -280,7 +280,7 @@ class ExamSession:
                 cur_kb,
                 retriever,
                 text_client,
-                tools_cfg=cur_gcfg.tools,
+                tools_cfg=cur_kb.tools,
             )
 
             close_objs: list[Any] = [text_client, emb_backend, kb_store]
@@ -290,7 +290,7 @@ class ExamSession:
                     cur_kb,
                     retriever,
                     vision_client,
-                    tools_cfg=cur_gcfg.tools,
+                    tools_cfg=cur_kb.tools,
                 )
                 close_objs.insert(0, vision_client)
             else:
@@ -632,7 +632,7 @@ class ExamSession:
                 "concurrency": int(self.exam_cfg.concurrency),
             }
 
-            raw_tools = copy.deepcopy(gcfg.tools if gcfg is not None else DEFAULT_TOOLS)
+            raw_tools = copy.deepcopy(kb.tools if isinstance(kb.tools, dict) else DEFAULT_TOOLS)
             sk_cfg = raw_tools.get("search_knowledge") if isinstance(raw_tools.get("search_knowledge"), dict) else {}
             calc_cfg = raw_tools.get("calculator") if isinstance(raw_tools.get("calculator"), dict) else {}
             calc_mode = normalize_tool_mode(calc_cfg.get("enabled", False))
@@ -982,7 +982,7 @@ class ExamSession:
                     if calc_patch:
                         tools_patch["calculator"] = calc_patch
                 if tools_patch:
-                    global_updates["tools"] = tools_patch
+                    kb_updates["tools"] = tools_patch
                     need_solver_reload = True
 
             # 6. KB Agent & Retrieval
@@ -1071,6 +1071,13 @@ class ExamSession:
 
             persisted_kb = False
             if kb_updates:
+                if "tools" in kb_updates:
+                    for tname, tpatch in kb_updates["tools"].items():
+                        cur_t = self.kb_profile.tools.get(tname)
+                        if isinstance(cur_t, dict) and isinstance(tpatch, dict):
+                            cur_t.update(tpatch)
+                        else:
+                            self.kb_profile.tools[tname] = copy.deepcopy(tpatch)
                 if "agent" in kb_updates:
                     self.kb_profile.agent.update(kb_updates["agent"])
                 if "retrieval" in kb_updates:

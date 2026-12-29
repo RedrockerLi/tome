@@ -184,7 +184,7 @@ def _cmd_solve(args: argparse.Namespace) -> int:
         if llm_prof.service and svc_manager.has_service(llm_prof.service):
             svc_manager.ensure_started(llm_prof.service)
         retriever = HybridRetriever(profile, store, backend)
-        solver = TomeSolver(profile, retriever, client, tools_cfg=gcfg.tools)
+        solver = TomeSolver(profile, retriever, client, tools_cfg=profile.tools)
 
         def _on_event(ev: dict[str, Any]) -> None:
             kind = ev.get("event")
@@ -264,7 +264,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 max_retries=args.max_retries,
                 retry_backoff_sec=args.retry_backoff,
                 dry_run=True,
-                tools_cfg=gcfg.tools,
+                tools_cfg=profile.tools,
                 stream=bool(args.stream),
             )
             return 0
@@ -290,7 +290,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         if llm_prof.service and svc_manager.has_service(llm_prof.service):
             svc_manager.ensure_started(llm_prof.service)
         retriever = HybridRetriever(profile, store, backend)
-        solver = TomeSolver(profile, retriever, client, tools_cfg=gcfg.tools)
+        solver = TomeSolver(profile, retriever, client, tools_cfg=profile.tools)
         run_benchmark(
             kb_profile=profile,
             dataset_path=dataset,
@@ -307,7 +307,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             retry_backoff_sec=args.retry_backoff,
             resume_dir=Path(args.resume) if args.resume else None,
             dry_run=False,
-            tools_cfg=gcfg.tools,
+            tools_cfg=profile.tools,
             stream=bool(args.stream),
         )
         return 0
@@ -385,8 +385,9 @@ def _cmd_config(args: argparse.Namespace) -> int:
             print("Error: state must be on|off|true|false|auto", file=sys.stderr)
             return 2
         val: bool | str = "auto" if state == "auto" else (state in ("on", "true"))
-        set_yaml_value(gcfg.config_path, f"tools.{args.tool_name}.enabled", val)
-        print(f"Set tool '{args.tool_name}' enabled={val!r} in {gcfg.config_path}")
+        target_path = load_kb_profile(args.kb, global_cfg=gcfg).profile_path
+        set_yaml_value(target_path, f"tools.{args.tool_name}.enabled", val)
+        print(f"Set tool '{args.tool_name}' enabled={val!r} in {target_path}")
         return 0
 
     if action == "use-llm":
@@ -558,7 +559,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_set.add_argument("--kb", default=None)
     p_set.set_defaults(func=_cmd_config)
 
-    p_tog = cfg_sub.add_parser("toggle-tool", help="Enable or disable a tool in global config.yaml.")
+    p_tog = cfg_sub.add_parser("toggle-tool", help="Enable or disable a tool in a KB's profile.yaml.")
+    p_tog.add_argument("--kb", required=True, help="Knowledge base name.")
     p_tog.add_argument("tool_name")
     p_tog.add_argument("state", choices=["on", "off", "true", "false", "auto"])
     p_tog.set_defaults(func=_cmd_config)
