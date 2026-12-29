@@ -7,11 +7,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
-from tome.ocr import OCRBackend, OcrError
+from tome.ocr import OCRBackend, OcrError, PageDraft, extract_pdf_page_draft
 from tome.services import ServiceError
 
 from .exporter import compose_question_prompt
-from .models import QuestionItem, QuestionResultRecord
+from .models import ExamImage, QuestionItem, QuestionResultRecord
 from .risk import assess_question_risk, extract_solve_diagnostics
 
 if TYPE_CHECKING:
@@ -96,8 +96,18 @@ class ExamScheduler:
         s._emit_snapshot()
         return s.snapshot()
 
+    def _needs_ocr_backend_locked(self, img: ExamImage) -> bool:
+        if (
+            img.source_kind == "pdf_page"
+            and bool(img.pdf_path)
+            and img.pdf_page_index is not None
+            and img.pdf_has_text is True
+        ):
+            return False
+        return True
+
     def start_ocr_batch(self, *, image_ids: list[str] | None = None) -> dict[str, Any]:
-        """Queue uploaded/errored images for OCR and enter OCR phase (or run CPU OCR alongside solving)."""
+        """Queue uploaded/errored pages for direct PDF parsing or OCR and enter OCR phase when needed."""
         s = self._session
         with s._lock:
             targets = (
@@ -110,24 +120,43 @@ class ExamScheduler:
                 ]
             )
             if not targets:
-                raise ValueError("没有待识别的图片。")
+                raise ValueError("没有待解析或待识别的文件页面。")
 
             if s._phase in ("switching_to_solver", "switching_to_ocr"):
                 raise RuntimeError("后端正在切换中，请稍候。")
 
-            # If currently solving and OCR backend requires exclusive GPU, require explicit switch_to_ocr.
-            if s._phase == "solving" and s._ocr_backend_name == "vlm":
-                ocr_backend = self.ensure_ocr_backend_object_locked()
-                if ocr_backend.exclusive_gpu:
+            targets_need_ocr = any(
+                self._needs_ocr_backend_locked(s._images[iid]) for iid in targets
+            )
+            targets_have_direct_pdf = any(
+                not self._needs_ocr_backend_locked(s._images[iid]) for iid in targets
+            )
+
+            if s._phase == "solving":
+                if not targets_need_ocr:
                     for iid in targets:
                         s._images[iid].status = "queued_ocr"
                         s._images[iid].error = ""
-                    s._phase = "switching_to_ocr"
-                    s._phase_message = "正在等待当前题目结束后切回 VLM OCR 补扫..."
-                    s._phase_error = ""
                     s._persist_locked()
                     s._ocr_cv.notify_all()
-                    s._solver_cv.notify_all()
+                elif s._ocr_backend_name == "vlm":
+                    ocr_backend = self.ensure_ocr_backend_object_locked()
+                    if ocr_backend.exclusive_gpu:
+                        for iid in targets:
+                            s._images[iid].status = "queued_ocr"
+                            s._images[iid].error = ""
+                        s._phase = "switching_to_ocr"
+                        s._phase_message = "正在等待当前题目结束后切回 VLM OCR 补扫..."
+                        s._phase_error = ""
+                        s._persist_locked()
+                        s._ocr_cv.notify_all()
+                        s._solver_cv.notify_all()
+                    else:
+                        for iid in targets:
+                            s._images[iid].status = "queued_ocr"
+                            s._images[iid].error = ""
+                        s._persist_locked()
+                        s._ocr_cv.notify_all()
                 else:
                     for iid in targets:
                         s._images[iid].status = "queued_ocr"
@@ -138,10 +167,16 @@ class ExamScheduler:
                 for iid in targets:
                     s._images[iid].status = "queued_ocr"
                     s._images[iid].error = ""
-                if s._phase != "solving":
-                    s._phase = "ocr_running"
+                s._phase = "ocr_running"
+                if not targets_need_ocr:
+                    s._phase_message = "正在直接解析 PDF 文本页面..."
+                elif targets_have_direct_pdf:
+                    s._phase_message = (
+                        f"正在批量解析 PDF 与执行 {s._ocr_backend_name.upper()} OCR..."
+                    )
+                else:
                     s._phase_message = f"正在使用 {s._ocr_backend_name.upper()} 执行批量 OCR..."
-                    s._phase_error = ""
+                s._phase_error = ""
                 s._persist_locked()
                 s._ocr_cv.notify_all()
 
@@ -160,7 +195,7 @@ class ExamScheduler:
                     for iid in s._image_order
                 )
                 if has_active_ocr:
-                    raise RuntimeError("仍有图片在 OCR 队列中，请等待本批 OCR 完成。")
+                    raise RuntimeError("仍有页面在解析 / OCR 队列中，请等待本批完成。")
             s._phase = "switching_to_solver"
             s._phase_message = "正在切换至纯文本推理后端并预热知识库..."
             s._phase_error = ""
@@ -183,20 +218,41 @@ class ExamScheduler:
                 if s._images[iid].status in ("uploaded", "queued_ocr", "error")
             ]
             if not pending:
-                raise ValueError("没有待补扫的图片。")
+                raise ValueError("没有待解析或待识别的文件页面。")
+            pending_need_ocr = any(
+                self._needs_ocr_backend_locked(s._images[iid]) for iid in pending
+            )
+            pending_have_direct_pdf = any(
+                not self._needs_ocr_backend_locked(s._images[iid]) for iid in pending
+            )
             for iid in pending:
                 s._images[iid].status = "queued_ocr"
                 s._images[iid].error = ""
             if s._phase == "solving":
-                s._phase = "switching_to_ocr"
-                s._phase_message = "等待当前题目完成后暂停推理并切回 OCR..."
+                if pending_need_ocr:
+                    s._phase = "switching_to_ocr"
+                    s._phase_message = "等待当前题目完成后暂停推理并切回 OCR..."
+                    s._phase_error = ""
+                    s._persist_locked()
+                    s._ocr_cv.notify_all()
+                    s._solver_cv.notify_all()
+                else:
+                    s._persist_locked()
+                    s._ocr_cv.notify_all()
             else:
                 s._phase = "ocr_running"
-                s._phase_message = f"正在使用 {s._ocr_backend_name.upper()} 执行 OCR..."
-            s._phase_error = ""
-            s._persist_locked()
-            s._ocr_cv.notify_all()
-            s._solver_cv.notify_all()
+                if not pending_need_ocr:
+                    s._phase_message = "正在直接解析 PDF 文本页面..."
+                elif pending_have_direct_pdf:
+                    s._phase_message = (
+                        f"正在批量解析 PDF 与执行 {s._ocr_backend_name.upper()} OCR..."
+                    )
+                else:
+                    s._phase_message = f"正在使用 {s._ocr_backend_name.upper()} 执行 OCR..."
+                s._phase_error = ""
+                s._persist_locked()
+                s._ocr_cv.notify_all()
+                s._solver_cv.notify_all()
         s._emit_snapshot()
         return s.snapshot()
 
@@ -660,11 +716,15 @@ class ExamScheduler:
     # Background worker loops (OCR & Solver)
     # ------------------------------------------------------------------
 
-    def pick_next_ocr_image_locked(self) -> str | None:
+    def pick_next_ocr_image_locked(self, *, direct_pdf_only: bool = False) -> str | None:
         s = self._session
         for iid in s._image_order:
-            if s._images[iid].status == "queued_ocr":
-                return iid
+            img = s._images[iid]
+            if img.status != "queued_ocr":
+                continue
+            if direct_pdf_only and self._needs_ocr_backend_locked(img):
+                continue
+            return iid
         return None
 
     def ocr_worker_loop(self) -> None:
@@ -672,7 +732,10 @@ class ExamScheduler:
         while not s._stop_event.is_set():
             with s._ocr_cv:
                 while not s._stop_event.is_set():
-                    next_img_id = self.pick_next_ocr_image_locked()
+                    direct_only = s._phase == "solving" and s._ocr_backend_name != "cpu"
+                    next_img_id = self.pick_next_ocr_image_locked(
+                        direct_pdf_only=direct_only
+                    )
                     if next_img_id is not None:
                         if s._phase == "switching_to_ocr":
                             if s._solving_item_id is not None:
@@ -683,7 +746,7 @@ class ExamScheduler:
                             break
                         if s._phase == "ocr_running":
                             break
-                        if s._phase == "solving" and s._ocr_backend_name == "cpu":
+                        if s._phase == "solving":
                             break
                     s._ocr_cv.wait(timeout=0.5)
 
@@ -693,18 +756,62 @@ class ExamScheduler:
                 img = s._images[next_img_id]
                 img.status = "ocr_running"
                 img.error = ""
+                source_kind = img.source_kind
+                pdf_path = img.pdf_path
+                pdf_page_index = img.pdf_page_index
                 img_path = s.store.resolve_image_path(img.stored_path)
-                backend = self.ensure_ocr_backend_object_locked()
-                service_name = backend.service_name
+                pdf_abs_path = (
+                    s.store.resolve_image_path(pdf_path)
+                    if (source_kind == "pdf_page" and pdf_path)
+                    else None
+                )
+                replacements = list(s.kb_profile.ocr_replacements)
                 s._persist_locked()
 
             s._emit_snapshot()
 
-            # Ensure OCR service is running if configured (outside lock).
+            # Try direct PDF text parsing first; fall back to OCR backend only when required.
+            draft: PageDraft | None = None
+            requeued_for_switch = False
             try:
-                if service_name and s.service_manager.has_service(service_name):
-                    s.service_manager.switch_to(service_name)
-                draft = backend.recognize(img_path, image_id=next_img_id)
+                if (
+                    source_kind == "pdf_page"
+                    and pdf_abs_path is not None
+                    and pdf_page_index is not None
+                ):
+                    draft = extract_pdf_page_draft(
+                        pdf_abs_path,
+                        page_index=pdf_page_index,
+                        image_id=next_img_id,
+                        replacements=replacements,
+                    )
+
+                if draft is None:
+                    with s._lock:
+                        backend = self.ensure_ocr_backend_object_locked()
+                        service_name = backend.service_name
+                        exclusive_gpu = backend.exclusive_gpu
+                        if s._phase == "solving" and exclusive_gpu and service_name:
+                            if next_img_id in s._images:
+                                cur_img = s._images[next_img_id]
+                                cur_img.status = "queued_ocr"
+                                if cur_img.source_kind == "pdf_page":
+                                    cur_img.pdf_has_text = False
+                            s._phase = "switching_to_ocr"
+                            s._phase_message = "PDF 页面需回退至 VLM OCR，正在等待当前题目完成后切换..."
+                            s._phase_error = ""
+                            s._persist_locked()
+                            s._ocr_cv.notify_all()
+                            s._solver_cv.notify_all()
+                            requeued_for_switch = True
+
+                    if requeued_for_switch:
+                        s._emit_snapshot()
+                        continue
+
+                    if service_name and s.service_manager.has_service(service_name):
+                        s.service_manager.switch_to(service_name)
+                    draft = backend.recognize(img_path, image_id=next_img_id)
             except (ServiceError, OcrError, Exception) as exc:
                 with s._lock:
                     if next_img_id in s._images:
@@ -717,7 +824,7 @@ class ExamScheduler:
                     elif s._phase == "ocr_running" and self.pick_next_ocr_image_locked() is None:
                         s._phase = "idle"
                         s._phase_error = str(exc)
-                        s._phase_message = "OCR 队列已结束（含失败图片，可重试或手动启动推理）"
+                        s._phase_message = "解析 / OCR 队列已结束（含失败页面，可重试或手动启动推理）"
                     s._persist_locked()
                 s._emit_snapshot()
                 continue
@@ -731,18 +838,20 @@ class ExamScheduler:
                     cur_img.warnings = list(draft.warnings)
                     cur_img.backend = draft.backend
                     cur_img.parser = draft.parser
+                    if cur_img.source_kind == "pdf_page":
+                        cur_img.pdf_has_text = draft.backend == "pdf_text"
                     s._stitcher.ingest_page_draft_locked(draft)
 
                 has_more_ocr = self.pick_next_ocr_image_locked() is not None
                 if not has_more_ocr and s._phase == "ocr_running":
                     if s.exam_cfg.auto_switch_after_ocr:
                         s._phase = "switching_to_solver"
-                        s._phase_message = "全部图片 OCR 完成，正在自动切换并预热纯文本推理后端..."
+                        s._phase_message = "全部页面解析 / OCR 完成，正在自动切换并预热纯文本推理后端..."
                         s._phase_error = ""
                         should_auto_switch = True
                     else:
                         s._phase = "idle"
-                        s._phase_message = "全部图片 OCR 完成，可手动启动推理。"
+                        s._phase_message = "全部页面解析 / OCR 完成，可手动启动推理。"
                 s._persist_locked()
 
             s._emit_snapshot()

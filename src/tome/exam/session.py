@@ -105,6 +105,7 @@ class ExamSession:
         self._active_context_id: str | None = None
 
         self._next_image_num = 1
+        self._next_pdf_num = 1
         self._next_crop_num = 1
         self._next_context_num = 1
         self._next_item_num = 1
@@ -294,6 +295,7 @@ class ExamSession:
             "active_context_id": self._active_context_id,
             "counters": {
                 "image": self._next_image_num,
+                "pdf": self._next_pdf_num,
                 "crop": self._next_crop_num,
                 "context": self._next_context_num,
                 "item": self._next_item_num,
@@ -321,6 +323,7 @@ class ExamSession:
             self._active_context_id = data.get("active_context_id") or None
             counters = data.get("counters") or {}
             self._next_image_num = max(1, int(counters.get("image", 1)))
+            self._next_pdf_num = max(1, int(counters.get("pdf", 1)))
             self._next_crop_num = max(1, int(counters.get("crop", 1)))
             self._next_context_num = max(1, int(counters.get("context", 1)))
             self._next_item_num = max(1, int(counters.get("item", 1)))
@@ -458,6 +461,15 @@ class ExamSession:
     # ------------------------------------------------------------------
     # Image upload, ordering, OCR & phase transitions facade
     # ------------------------------------------------------------------
+
+    def get_max_image_side(self) -> int:
+        if self.global_cfg is not None:
+            raw = (self.global_cfg.ocr or {}).get("max_image_side", 2048)
+            try:
+                return max(512, int(raw))
+            except (TypeError, ValueError):
+                return 2048
+        return 2048
 
     def set_ocr_backend(self, backend_name: str) -> dict[str, Any]:
         return self._scheduler.set_ocr_backend(backend_name)

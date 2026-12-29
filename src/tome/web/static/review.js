@@ -97,7 +97,7 @@
 
     if (d.stream_order.length === 0) {
       container.innerHTML =
-        '<div class="empty-state">上传试卷照片并点击「开始批量 OCR」后，识别出的共享材料与题目会按连续流逐页出现；含图或复杂公式处可在右侧直接框选原图附加或 VLM 精识。</div>';
+        '<div class="empty-state">上传试卷图片或 PDF 文件并点击「开始批量解析 / OCR」后，解析出的共享材料与题目会按连续流逐页出现；含图或复杂公式处可在右侧直接框选原图附加或 VLM 精识。</div>';
       return;
     }
 

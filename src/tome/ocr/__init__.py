@@ -7,6 +7,18 @@ from tome.config import GlobalConfig, KBProfile, resolve_ocr_config, resolve_ser
 from .base import BlockKind, DraftBlock, OCRBackend, OcrError, PageDraft
 from .cpu_rapidocr import RapidOcrBackend, reconstruct_lines_from_boxes
 from .installer import ensure_cpu_ocr_installed, is_cpu_ocr_installed
+from .pdf import (
+    MAX_PDF_BYTES,
+    MAX_PDF_PAGES,
+    SUPPORTED_IMAGE_EXTS,
+    PdfPageProbe,
+    RenderedPdfPage,
+    extract_pdf_page_draft,
+    inspect_pdf_page,
+    is_pdf_upload,
+    is_supported_upload_file,
+    render_and_probe_pdf,
+)
 from .preprocess import PreparedImage, prepare_image
 from .splitter import (
     apply_ocr_replacements,
@@ -56,22 +68,32 @@ def create_ocr_backend(
 __all__ = [
     "BlockKind",
     "DraftBlock",
+    "MAX_PDF_BYTES",
+    "MAX_PDF_PAGES",
     "OCRBackend",
     "OcrError",
     "PageDraft",
+    "PdfPageProbe",
     "PreparedImage",
     "RapidOcrBackend",
+    "RenderedPdfPage",
+    "SUPPORTED_IMAGE_EXTS",
     "VlmOcrBackend",
     "apply_ocr_replacements",
     "create_ocr_backend",
     "ensure_cpu_ocr_installed",
     "extract_context_scope",
     "extract_numeric_label",
+    "extract_pdf_page_draft",
     "has_section_break",
+    "inspect_pdf_page",
     "is_cpu_ocr_installed",
+    "is_pdf_upload",
+    "is_supported_upload_file",
     "parse_vlm_structured_response",
     "prepare_image",
     "reconstruct_lines_from_boxes",
+    "render_and_probe_pdf",
     "split_page_text",
     "validate_question_block",
 ]

@@ -10,6 +10,9 @@ from tome.ocr import (
     PageDraft,
     extract_context_scope,
     extract_numeric_label,
+    is_pdf_upload,
+    is_supported_upload_file,
+    render_and_probe_pdf,
     validate_question_block,
 )
 from tome.ocr.splitter import _line_option_letters, extract_question_label
@@ -87,24 +90,69 @@ class StreamStitcher:
             return []
         s = self._session
         sorted_files = sorted(files, key=lambda pair: natural_sort_key(pair[0]))
+        max_side = s.get_max_image_side()
+
+        prepared: list[tuple[str, str, bytes, list[Any] | None]] = []
+        for filename, raw_bytes in sorted_files:
+            if not raw_bytes:
+                continue
+            if not is_supported_upload_file(filename, raw_bytes):
+                raise ValueError(f"不支持的文件格式: {filename}（仅支持图片与 PDF 文件）")
+            if is_pdf_upload(filename, raw_bytes):
+                rendered_pages = render_and_probe_pdf(raw_bytes, max_side=max_side)
+                prepared.append(("pdf", filename, raw_bytes, rendered_pages))
+            else:
+                prepared.append(("image", filename, raw_bytes, None))
+
+        if not prepared:
+            return []
+
         added: list[dict[str, Any]] = []
         with s._lock:
-            for filename, raw_bytes in sorted_files:
-                if not raw_bytes:
-                    continue
-                image_id = f"img_{s._next_image_num:03d}"
-                s._next_image_num += 1
-                stored_path = s.store.save_image_bytes(image_id, filename, raw_bytes)
-                img = ExamImage(
-                    id=image_id,
-                    filename=filename or f"{image_id}.png",
-                    stored_path=stored_path,
-                    order=len(s._image_order),
-                    status="uploaded",
-                )
-                s._images[image_id] = img
-                s._image_order.append(image_id)
-                added.append(img.to_dict())
+            for kind, filename, raw_bytes, rendered_pages in prepared:
+                if kind == "pdf":
+                    pdf_id = f"pdf_{s._next_pdf_num:03d}"
+                    s._next_pdf_num += 1
+                    orig_name = filename or f"{pdf_id}.pdf"
+                    stem = Path(orig_name).stem or pdf_id
+                    stored_pdf_path = s.store.save_pdf_bytes(pdf_id, orig_name, raw_bytes)
+                    for rp in rendered_pages or []:
+                        image_id = f"img_{s._next_image_num:03d}"
+                        s._next_image_num += 1
+                        stored_path = s.store.save_image_bytes(
+                            image_id,
+                            f"{stem}_p{rp.page_index + 1:03d}.jpg",
+                            rp.image_bytes,
+                        )
+                        img = ExamImage(
+                            id=image_id,
+                            filename=f"{orig_name} [P{rp.page_index + 1}]",
+                            stored_path=stored_path,
+                            order=len(s._image_order),
+                            status="uploaded",
+                            source_kind="pdf_page",
+                            pdf_path=stored_pdf_path,
+                            pdf_page_index=rp.page_index,
+                            pdf_has_text=bool(rp.probe.extractable),
+                        )
+                        s._images[image_id] = img
+                        s._image_order.append(image_id)
+                        added.append(img.to_dict())
+                else:
+                    image_id = f"img_{s._next_image_num:03d}"
+                    s._next_image_num += 1
+                    stored_path = s.store.save_image_bytes(image_id, filename, raw_bytes)
+                    img = ExamImage(
+                        id=image_id,
+                        filename=filename or f"{image_id}.png",
+                        stored_path=stored_path,
+                        order=len(s._image_order),
+                        status="uploaded",
+                        source_kind="image",
+                    )
+                    s._images[image_id] = img
+                    s._image_order.append(image_id)
+                    added.append(img.to_dict())
             self.resequence_images_locked()
             s._persist_locked()
         s._emit_snapshot()
@@ -137,6 +185,10 @@ class StreamStitcher:
             s._image_order = [iid for iid in s._image_order if iid != image_id]
             self.resequence_images_locked()
             s.store.delete_image_file(img.stored_path)
+            if img.pdf_path and not any(
+                other.pdf_path == img.pdf_path for other in s._images.values()
+            ):
+                s.store.delete_image_file(img.pdf_path)
             s._persist_locked()
         s._emit_snapshot()
 

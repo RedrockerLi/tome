@@ -5,6 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pymupdf
+import pytest
+
 from tests.helpers import FakeServiceManager, make_kb_profile, make_png_bytes, wait_until
 from tome.benchmark.schema import load_benchmark
 from tome.config import ExamConfig
@@ -702,3 +705,363 @@ def test_engine_affinity_batches_matching_items_and_switches_back_to_text(tmp_pa
         ]
     finally:
         session.close()
+
+
+def _make_text_pdf_bytes(page_texts: list[str]) -> bytes:
+    doc = pymupdf.open()
+    try:
+        for text in page_texts:
+            page = doc.new_page(width=595, height=842)
+            page.insert_textbox(pymupdf.Rect(50, 50, 545, 760), text, fontsize=12)
+        return doc.tobytes()
+    finally:
+        doc.close()
+
+
+def _make_mixed_pdf_bytes() -> bytes:
+    doc = pymupdf.open()
+    try:
+        p1 = doc.new_page(width=595, height=842)
+        p1.insert_textbox(
+            pymupdf.Rect(50, 50, 545, 760),
+            (
+                "1. In CUDA GPU architecture, how many threads execute in lockstep within a single warp?\n"
+                "A. 16 threads per warp\n"
+                "B. 32 threads per warp\n"
+                "C. 64 threads per warp\n"
+                "D. 128 threads per warp\n"
+            ),
+            fontsize=12,
+        )
+        p2 = doc.new_page(width=595, height=842)
+        p2.insert_image(p2.rect, stream=_png_bytes((400, 300)))
+        return doc.tobytes()
+    finally:
+        doc.close()
+
+
+def test_mixed_pdf_direct_parse_and_ocr_fallback(tmp_path: Path) -> None:
+    store = ExamStore(tmp_path / "run_mixed_pdf")
+    svc = _FakeServiceManager()
+    ocr = _FakeOcrBackend(
+        {
+            "p002": [
+                DraftBlock(
+                    kind="question",
+                    label="2",
+                    text="2. 扫描页回退 OCR 识别题？\nA. 甲\nB. 乙\nC. 丙\nD. 丁",
+                ),
+            ],
+        },
+        service_name="ocr_vlm",
+    )
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=store,
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="vlm",
+        ocr_factory=lambda _k: ocr,
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=svc,
+        solver_text_service="solver_llm",
+    )
+    try:
+        added = session.add_images([("mixed.pdf", _make_mixed_pdf_bytes())])
+        assert len(added) == 2
+        assert added[0]["filename"] == "mixed.pdf [P1]"
+        assert added[0]["source_kind"] == "pdf_page"
+        assert added[0]["pdf_page_index"] == 0
+        assert added[0]["pdf_has_text"] is True
+        assert added[0]["pdf_path"].startswith("pdfs/pdf_001_")
+        assert added[1]["filename"] == "mixed.pdf [P2]"
+        assert added[1]["source_kind"] == "pdf_page"
+        assert added[1]["pdf_page_index"] == 1
+        assert added[1]["pdf_has_text"] is False
+        assert added[1]["pdf_path"] == added[0]["pdf_path"]
+        assert (store.root / added[0]["pdf_path"]).is_file()
+
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["counts"]["images_done"] == 2)
+
+        snap = session.snapshot()
+        by_id = {im["id"]: im for im in snap["images"]}
+        assert by_id["img_001"]["backend"] == "pdf_text"
+        assert by_id["img_001"]["parser"] == "pymupdf_rules"
+        assert by_id["img_001"]["pdf_has_text"] is True
+        assert by_id["img_002"]["backend"] != "pdf_text"
+        assert by_id["img_002"]["pdf_has_text"] is False
+
+        # OCR backend must NOT be called for Page 1, and MUST be called ONLY for Page 2.
+        assert len(ocr.calls) == 1
+        assert "p002" in ocr.calls[0]
+
+        all_q_texts = [it["text"] for it in snap["items"].values()]
+        assert any("warp" in t.lower() for t in all_q_texts)
+        assert any("扫描页回退 OCR 识别题" in t for t in all_q_texts)
+    finally:
+        session.close()
+
+
+def test_pure_text_pdf_vlm_mode_skips_ocr_gpu_and_auto_switches_to_solver(tmp_path: Path) -> None:
+    store = ExamStore(tmp_path / "run_pure_text_pdf")
+    svc = _FakeServiceManager()
+    ocr_factory_calls = 0
+    ocr = _FakeOcrBackend({}, service_name="ocr_vlm")
+
+    def _ocr_factory(_kind: str) -> _FakeOcrBackend:
+        nonlocal ocr_factory_calls
+        ocr_factory_calls += 1
+        return ocr
+
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=store,
+        exam_cfg=ExamConfig(auto_switch_after_ocr=True),
+        ocr_backend_name="vlm",
+        ocr_factory=_ocr_factory,
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=svc,
+        solver_text_service="solver_llm",
+    )
+    try:
+        pdf_bytes = _make_text_pdf_bytes(
+            [
+                (
+                    "1. Which memory space on a CUDA GPU is shared among all threads in the same block?\n"
+                    "A. Local memory\n"
+                    "B. Shared memory\n"
+                    "C. Register file\n"
+                    "D. Constant cache\n"
+                ),
+                (
+                    "2. What is the maximum number of threads per thread block on standard compute capability 8.0 GPUs?\n"
+                    "A. 256\n"
+                    "B. 512\n"
+                    "C. 1024\n"
+                    "D. 2048\n"
+                ),
+            ]
+        )
+        session.add_images([("pure_text.pdf", pdf_bytes)])
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["phase"] == "solving")
+
+        snap = session.snapshot()
+        assert snap["solver_ready"] is True
+        assert snap["counts"]["images_done"] == 2
+        assert all(im["backend"] == "pdf_text" for im in snap["images"])
+        assert ocr_factory_calls == 0
+        assert ocr.calls == []
+        # ocr_vlm GPU service is NEVER started; directly switches to solver_llm.
+        assert svc.actions == [("start", "solver_llm")]
+
+        # Adding another pure-text PDF during solving runs directly without pausing solving or starting ocr_vlm.
+        extra_pdf = _make_text_pdf_bytes(
+            [
+                (
+                    "3. Which synchronization primitive synchronizes all threads within a single CUDA thread block?\n"
+                    "A. __syncthreads()\n"
+                    "B. cudaDeviceSynchronize()\n"
+                    "C. atomicAdd()\n"
+                    "D. __threadfence_system()\n"
+                ),
+            ]
+        )
+        session.add_images([("extra.pdf", extra_pdf)])
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["counts"]["images_done"] == 3)
+
+        snap2 = session.snapshot()
+        assert snap2["phase"] == "solving"
+        assert ocr_factory_calls == 0
+        assert svc.actions == [("start", "solver_llm")]
+    finally:
+        session.close()
+
+
+def test_pdf_crop_delete_lifecycle_and_resume_preserves_metadata(tmp_path: Path) -> None:
+    session_dir = tmp_path / "run_pdf_lifecycle"
+    store = ExamStore(session_dir)
+    pdf_bytes = _make_text_pdf_bytes(
+        [
+            (
+                "1. Consider a CUDA kernel launched with 4 blocks of 256 threads each. How many total threads run?\n"
+                "A. 256\n"
+                "B. 512\n"
+                "C. 1024\n"
+                "D. 2048\n"
+            ),
+            (
+                "2. Which cache on modern GPUs is dedicated per streaming multiprocessor for read-only uniform loads?\n"
+                "A. Constant cache\n"
+                "B. Host page cache\n"
+                "C. L3 victim buffer\n"
+                "D. TLB shootdown queue\n"
+            ),
+        ]
+    )
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=store,
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="vlm",
+        ocr_factory=lambda _k: _FakeOcrBackend({}, service_name="ocr_vlm"),
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+        solver_text_service="solver_llm",
+    )
+    try:
+        with pytest.raises(ValueError, match="不支持的文件格式"):
+            session.add_images([("notes.txt", b"plain text content")])
+
+        added = session.add_images([("exam_doc.pdf", pdf_bytes)])
+        assert len(added) == 2
+        pdf_rel = added[0]["pdf_path"]
+        pdf_abs = store.root / pdf_rel
+        assert pdf_abs.is_file()
+
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["counts"]["images_done"] == 2)
+
+        snap = session.snapshot()
+        first_qid = next(iter(snap["items"]))
+        crop = session.attach_crop(
+            "img_001",
+            [0.1, 0.1, 0.5, 0.4],
+            target_kind="question",
+            target_id=first_qid,
+            label="PDF插图",
+        )
+        assert crop["id"] == "crop_001"
+        assert (store.root / crop["stored_path"]).is_file()
+        assert session.snapshot()["items"][first_qid]["needs_vision"] is True
+    finally:
+        session.close()
+
+    # Resume persisted session and verify all PDF page metadata & crops survive intact.
+    resumed = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(session_dir),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="vlm",
+        ocr_factory=lambda _k: _FakeOcrBackend({}, service_name="ocr_vlm"),
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+        solver_text_service="solver_llm",
+        resumed=True,
+    )
+    try:
+        rsnap = resumed.snapshot()
+        assert len(rsnap["images"]) == 2
+        by_id = {im["id"]: im for im in rsnap["images"]}
+        assert by_id["img_001"]["source_kind"] == "pdf_page"
+        assert by_id["img_001"]["pdf_path"] == pdf_rel
+        assert by_id["img_001"]["pdf_page_index"] == 0
+        assert by_id["img_001"]["pdf_has_text"] is True
+        assert by_id["img_001"]["backend"] == "pdf_text"
+        assert by_id["img_001"]["parser"] == "pymupdf_rules"
+        assert by_id["img_002"]["source_kind"] == "pdf_page"
+        assert by_id["img_002"]["pdf_path"] == pdf_rel
+        assert by_id["img_002"]["pdf_page_index"] == 1
+        assert by_id["img_002"]["pdf_has_text"] is True
+        assert rsnap["items"][first_qid]["needs_vision"] is True
+        assert resumed._next_pdf_num == 2
+
+        img1_abs = resumed.store.resolve_image_path(by_id["img_001"]["stored_path"])
+        img2_abs = resumed.store.resolve_image_path(by_id["img_002"]["stored_path"])
+
+        # Deleting a single page removes its rendered image but keeps the shared pdfs/ file.
+        resumed.remove_image("img_001")
+        assert not img1_abs.exists()
+        assert pdf_abs.is_file()
+
+        # Deleting the last page referencing the PDF removes the pdfs/ file as well.
+        resumed.remove_image("img_002")
+        assert not img2_abs.exists()
+        assert not pdf_abs.exists()
+    finally:
+        resumed.close()
+
+
+def test_direct_pdf_not_blocked_by_leading_queued_ocr_during_solving(tmp_path: Path) -> None:
+    session_dir = tmp_path / "run_pdf_hol"
+    initial = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(session_dir),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="vlm",
+        ocr_factory=lambda _k: _FakeOcrBackend({}, service_name="ocr_vlm"),
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+        solver_text_service="solver_llm",
+    )
+    try:
+        initial.add_images([("scan.png", _png_bytes())])
+    finally:
+        initial.close()
+
+    # Simulate an interrupted OCR page persisted as ocr_running -> resume restores it to queued_ocr.
+    store = ExamStore(session_dir)
+    state = store.load_state()
+    assert state is not None
+    state["images"]["img_001"]["status"] = "ocr_running"
+    store.save_state(state)
+
+    svc = _FakeServiceManager()
+    ocr_factory_calls = 0
+
+    def _ocr_factory(_kind: str) -> _FakeOcrBackend:
+        nonlocal ocr_factory_calls
+        ocr_factory_calls += 1
+        return _FakeOcrBackend({}, service_name="ocr_vlm")
+
+    resumed = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=store,
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="vlm",
+        ocr_factory=_ocr_factory,
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=svc,
+        solver_text_service="solver_llm",
+        resumed=True,
+    )
+    try:
+        resumed.trigger_switch_to_solver()
+        _wait_until(lambda: resumed.snapshot()["phase"] == "solving")
+
+        pdf_bytes = _make_text_pdf_bytes(
+            [
+                (
+                    "1. Which CUDA qualifier declares a kernel function invoked from host and executed on device?\n"
+                    "A. __device__\n"
+                    "B. __global__\n"
+                    "C. __host__\n"
+                    "D. __shared__\n"
+                ),
+            ]
+        )
+        added = resumed.add_images([("later.pdf", pdf_bytes)])
+        assert len(added) == 1
+        pdf_img_id = added[0]["id"]
+
+        # Queue the trailing direct-parse PDF page while leading img_001 remains queued_ocr.
+        resumed.start_ocr_batch()
+        _wait_until(
+            lambda: any(
+                im["id"] == pdf_img_id and im["status"] == "done"
+                for im in resumed.snapshot()["images"]
+            )
+        )
+
+        snap = resumed.snapshot()
+        by_id = {im["id"]: im for im in snap["images"]}
+        assert by_id["img_001"]["status"] == "queued_ocr"
+        assert by_id[pdf_img_id]["status"] == "done"
+        assert by_id[pdf_img_id]["backend"] == "pdf_text"
+        assert by_id[pdf_img_id]["parser"] == "pymupdf_rules"
+        assert snap["phase"] == "solving"
+        assert ocr_factory_calls == 0
+        assert svc.actions == [("start", "solver_llm")]
+    finally:
+        resumed.close()

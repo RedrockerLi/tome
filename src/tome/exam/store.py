@@ -32,6 +32,7 @@ class ExamStore:
     def __init__(self, session_dir: Path) -> None:
         self.root = Path(session_dir).resolve()
         self.images_dir = self.root / "images"
+        self.pdfs_dir = self.root / "pdfs"
         self.crops_dir = self.root / "crops"
         self.ocr_dir = self.root / "ocr"
         self.logs_dir = self.root / "logs"
@@ -39,6 +40,7 @@ class ExamStore:
         self.results_path = self.root / "results.jsonl"
 
         self.images_dir.mkdir(parents=True, exist_ok=True)
+        self.pdfs_dir.mkdir(parents=True, exist_ok=True)
         self.crops_dir.mkdir(parents=True, exist_ok=True)
         self.ocr_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -54,6 +56,18 @@ class ExamStore:
         tmp.write_bytes(raw_bytes)
         os.replace(tmp, dest)
         return f"images/{dest_name}"
+
+    def save_pdf_bytes(self, pdf_id: str, filename: str, raw_bytes: bytes) -> str:
+        stem = (
+            _SAFE_NAME_RE.sub("_", Path(filename or "document").stem).strip("_")[:48]
+            or "document"
+        )
+        dest_name = f"{pdf_id}_{stem}.pdf"
+        dest = self.pdfs_dir / dest_name
+        tmp = dest.with_suffix(".pdf.tmp")
+        tmp.write_bytes(raw_bytes)
+        os.replace(tmp, dest)
+        return f"pdfs/{dest_name}"
 
     def resolve_image_path(self, stored_path: str) -> Path:
         p = (self.root / stored_path).resolve()

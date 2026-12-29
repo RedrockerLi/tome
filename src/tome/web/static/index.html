@@ -16,7 +16,7 @@
     </div>
     <div class="topbar-right">
       <div id="service-pills" class="service-pills"></div>
-      <label class="inline-control" title="选择批量 OCR 引擎（CPU 约 2 秒/页；局部图/公式可随时框选用多模态模型精识）">
+      <label class="inline-control" title="选择图片与扫描版 PDF 的批量 OCR 引擎（可解析文字的 PDF 优先直接提取文本，不触发 OCR）">
         <span>OCR:</span>
         <select id="ocr-backend-select">
           <option value="cpu">CPU 极速扫</option>
@@ -47,17 +47,17 @@
     <div class="upload-header">
       <div class="upload-header-left">
         <button id="btn-toggle-upload" class="btn btn-ghost btn-xs">收起上传区</button>
-        <span id="upload-summary" class="muted">尚未上传试卷照片（支持多选、拖拽或 Ctrl+V 粘贴）</span>
+        <span id="upload-summary" class="muted">尚未上传文件（支持图片 / PDF 多选、拖拽或 Ctrl+V 粘贴截图）</span>
       </div>
       <div class="upload-header-right">
-        <input id="file-input" type="file" accept="image/*" multiple class="hidden" />
-        <button id="btn-pick-files" class="btn btn-secondary btn-sm">选择试卷照片</button>
-        <button id="btn-start-ocr" class="btn btn-primary btn-sm" disabled>开始批量 OCR</button>
+        <input id="file-input" type="file" accept="image/*,.pdf,application/pdf" multiple class="hidden" />
+        <button id="btn-pick-files" class="btn btn-secondary btn-sm">上传文件</button>
+        <button id="btn-start-ocr" class="btn btn-primary btn-sm" disabled>开始批量解析 / OCR</button>
       </div>
     </div>
     <div id="upload-body" class="upload-body">
       <div id="drop-zone" class="drop-zone">
-        将多张试卷照片拖到此处，点击“选择试卷照片”，或直接按 <code>Ctrl+V</code> 粘贴截图；传完后可拖动缩略图微调页序，再点“开始批量 OCR”
+        将试卷图片或 PDF 文件拖到此处，点击“上传文件”，或直接按 <code>Ctrl+V</code> 粘贴截图；PDF 将自动按页展开（可解析文字页优先直接解析，扫描页自动回退 OCR），传完后可拖动缩略图微调页序，再点“开始批量解析 / OCR”
       </div>
       <div id="thumb-strip" class="thumb-strip"></div>
     </div>
@@ -83,7 +83,7 @@
         </div>
       </div>
       <div id="stream-list" class="stream-list">
-        <div class="empty-state">上传试卷照片并点击「开始批量 OCR」后，识别出的共享材料与题目会按连续流逐页出现；含图或复杂公式处可在右侧直接框选原图附加或 VLM 精识。</div>
+        <div class="empty-state">上传试卷图片或 PDF 文件并点击「开始批量解析 / OCR」后，解析出的共享材料与题目会按连续流逐页出现；含图或复杂公式处可在右侧直接框选原图附加或 VLM 精识。</div>
       </div>
     </section>
 

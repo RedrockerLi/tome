@@ -76,6 +76,10 @@ class ExamImage:
     warnings: list[str] = field(default_factory=list)
     backend: str = ""
     parser: str = ""
+    source_kind: str = "image"  # "image" | "pdf_page"
+    pdf_path: str = ""  # relative path inside session dir, e.g. "pdfs/pdf_001_exam.pdf"
+    pdf_page_index: int | None = None
+    pdf_has_text: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -88,10 +92,27 @@ class ExamImage:
             "warnings": list(self.warnings),
             "backend": self.backend,
             "parser": self.parser,
+            "source_kind": self.source_kind,
+            "pdf_path": self.pdf_path,
+            "pdf_page_index": self.pdf_page_index,
+            "pdf_has_text": self.pdf_has_text,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ExamImage:
+        raw_kind = str(data.get("source_kind") or "image").strip().lower()
+        source_kind = "pdf_page" if raw_kind == "pdf_page" else "image"
+        raw_page_index = data.get("pdf_page_index")
+        pdf_page_index: int | None = None
+        if raw_page_index is not None:
+            try:
+                val = int(raw_page_index)
+                if val >= 0:
+                    pdf_page_index = val
+            except (TypeError, ValueError):
+                pass
+        raw_has_text = data.get("pdf_has_text")
+        pdf_has_text = bool(raw_has_text) if raw_has_text is not None else None
         return cls(
             id=str(data["id"]),
             filename=str(data.get("filename") or ""),
@@ -102,6 +123,10 @@ class ExamImage:
             warnings=[str(w) for w in (data.get("warnings") or []) if str(w).strip()],
             backend=str(data.get("backend") or ""),
             parser=str(data.get("parser") or ""),
+            source_kind=source_kind,
+            pdf_path=str(data.get("pdf_path") or ""),
+            pdf_page_index=pdf_page_index,
+            pdf_has_text=pdf_has_text,
         )
 
 

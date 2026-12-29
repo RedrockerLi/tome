@@ -114,14 +114,14 @@ def create_exam_app(
             },
         )
 
-    @app.get("/api/images/{image_id}")
-    async def get_image(image_id: str) -> FileResponse:
+    @app.get("/api/files/{file_id}")
+    async def get_file(file_id: str) -> FileResponse:
         try:
-            path = session.get_image_path(image_id)
+            path = session.get_image_path(file_id)
         except Exception as exc:
             raise _handle_session_error(exc) from exc
         if not path.is_file():
-            raise HTTPException(status_code=404, detail="图片文件不存在")
+            raise HTTPException(status_code=404, detail="文件不存在")
         return FileResponse(path)
 
     @app.get("/api/crops/{crop_id}")
@@ -239,30 +239,33 @@ def create_exam_app(
         except Exception as exc:
             raise _handle_session_error(exc) from exc
 
-    @app.post("/api/images")
-    async def upload_images(files: list[UploadFile] = File(...)) -> dict[str, Any]:
+    @app.post("/api/files")
+    async def upload_files(files: list[UploadFile] = File(...)) -> dict[str, Any]:
         loaded: list[tuple[str, bytes]] = []
         for uf in files:
             data = await uf.read()
             if data:
                 loaded.append((uf.filename or "page.png", data))
         if not loaded:
-            raise HTTPException(status_code=400, detail="未接收到有效图片文件")
-        added = session.add_images(loaded)
+            raise HTTPException(status_code=400, detail="未接收到有效文件")
+        try:
+            added = await asyncio.to_thread(session.add_images, loaded)
+        except Exception as exc:
+            raise _handle_session_error(exc) from exc
         return {"added": added, "state": session.snapshot()}
 
-    @app.put("/api/images/order")
-    async def reorder_images(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    @app.put("/api/files/order")
+    async def reorder_files(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         ordered_ids = payload.get("ordered_ids")
         if not isinstance(ordered_ids, list):
             raise HTTPException(status_code=400, detail="ordered_ids 必须为数组")
         images = session.reorder_images([str(x) for x in ordered_ids])
         return {"images": images, "state": session.snapshot()}
 
-    @app.delete("/api/images/{image_id}")
-    async def delete_image(image_id: str) -> dict[str, Any]:
+    @app.delete("/api/files/{file_id}")
+    async def delete_file(file_id: str) -> dict[str, Any]:
         try:
-            session.remove_image(image_id)
+            session.remove_image(file_id)
         except Exception as exc:
             raise _handle_session_error(exc) from exc
         return {"ok": True, "state": session.snapshot()}

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pymupdf
 from fastapi.testclient import TestClient
 
-from tests.helpers import FakeServiceManager, StubOcr, StubSolver, make_kb_profile, make_png_bytes
+from tests.helpers import FakeServiceManager, StubOcr, StubSolver, make_kb_profile, make_png_bytes, wait_until
 from tome.cli import build_parser
 from tome.config import ExamConfig
 from tome.exam import ExamSession, ExamStore
@@ -28,19 +29,34 @@ def test_web_api_end_to_end(tmp_path: Path) -> None:
         r_idx = client.get("/")
         assert r_idx.status_code == 200
         assert "tome exam" in r_idx.text
+        assert "上传文件" in r_idx.text
+        assert 'accept="image/*,.pdf,application/pdf"' in r_idx.text
+
+        r_empty = client.post("/api/files", files=[("files", ("empty.png", b"", "image/png"))])
+        assert r_empty.status_code == 400
+        assert "未接收到有效文件" in r_empty.json()["detail"]
 
         png = make_png_bytes()
         r_up = client.post(
-            "/api/images",
+            "/api/files",
             files=[("files", ("page_2.png", png, "image/png")), ("files", ("page_1.png", png, "image/png"))],
         )
         assert r_up.status_code == 200
         imgs = r_up.json()["state"]["images"]
         assert [i["filename"] for i in imgs] == ["page_1.png", "page_2.png"]
 
-        r_ord = client.put("/api/images/order", json={"ordered_ids": [imgs[1]["id"], imgs[0]["id"]]})
+        r_get = client.get(f"/api/files/{imgs[0]['id']}")
+        assert r_get.status_code == 200
+        assert client.get("/api/files/nonexistent").status_code == 404
+
+        r_ord = client.put("/api/files/order", json={"ordered_ids": [imgs[1]["id"], imgs[0]["id"]]})
         assert r_ord.status_code == 200
         assert [i["filename"] for i in r_ord.json()["images"]] == ["page_2.png", "page_1.png"]
+
+        r_del = client.delete(f"/api/files/{imgs[1]['id']}")
+        assert r_del.status_code == 200
+        assert r_del.json()["ok"] is True
+        assert [i["filename"] for i in r_del.json()["state"]["images"]] == ["page_1.png"]
 
         # Context binding, forward cascade unbind, and 1-click undo.
         c = client.post("/api/contexts", json={"title": "代码A", "content": "x = 1"}).json()["context"]
@@ -87,7 +103,7 @@ def test_web_api_crops_global_context_and_logs(tmp_path: Path) -> None:
         solver_text_service="solver_llm",
     )
     with TestClient(create_exam_app(session, close_on_shutdown=True)) as client:
-        up = client.post("/api/images", files=[("files", ("p1.png", make_png_bytes(), "image/png"))]).json()
+        up = client.post("/api/files", files=[("files", ("p1.png", make_png_bytes(), "image/png"))]).json()
         img_id = up["state"]["images"][0]["id"]
 
         c = client.post("/api/contexts", json={"title": "考生须知", "content": "Warp=32", "is_global": True}).json()["context"]
@@ -147,3 +163,96 @@ def test_web_api_confirm_includes_preceding_drafts_by_default(tmp_path: Path) ->
         assert data2["confirmed"] == [q4]
         assert data2["state"]["items"][q3]["status"] == "draft"
         assert data2["state"]["items"][q4]["status"] == "queued"
+
+
+def _make_mixed_pdf_bytes() -> bytes:
+    doc = pymupdf.open()
+    try:
+        p1 = doc.new_page(width=595, height=842)
+        p1.insert_text(
+            (72, 72),
+            "1. Which statement about GPU warp execution is correct?\n"
+            "A. 16 threads\n"
+            "B. 32 threads\n"
+            "C. 64 threads\n"
+            "D. 128 threads",
+            fontsize=12,
+        )
+        p2 = doc.new_page(width=595, height=842)
+        p2.insert_image(p2.rect, stream=make_png_bytes((400, 300)))
+        return doc.tobytes()
+    finally:
+        doc.close()
+
+
+def test_web_api_files_pdf_mixed_upload_and_validation(tmp_path: Path) -> None:
+    called_ids: list[str] = []
+
+    class RecordingOcr(StubOcr):
+        def recognize(self, path: Path, *, image_id: str):
+            called_ids.append(image_id)
+            return super().recognize(path, image_id=image_id)
+
+    session = ExamSession(
+        kb_profile=make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_web_pdf"),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: RecordingOcr(),
+        solver_factory=lambda: (StubSolver(), lambda: None),
+        service_manager=FakeServiceManager(),
+        solver_text_service="solver_llm",
+    )
+    with TestClient(create_exam_app(session, close_on_shutdown=True)) as client:
+        r_corrupt = client.post(
+            "/api/files",
+            files=[("files", ("broken.pdf", b"%PDF-broken", "application/pdf"))],
+        )
+        assert r_corrupt.status_code == 400
+
+        r_txt = client.post(
+            "/api/files",
+            files=[("files", ("notes.txt", b"plain text file", "text/plain"))],
+        )
+        assert r_txt.status_code == 400
+
+        pdf_bytes = _make_mixed_pdf_bytes()
+        png_bytes = make_png_bytes()
+        r_up = client.post(
+            "/api/files",
+            files=[
+                ("files", ("01_mixed.pdf", pdf_bytes, "application/pdf")),
+                ("files", ("02_extra.png", png_bytes, "image/png")),
+            ],
+        )
+        assert r_up.status_code == 200
+        body = r_up.json()
+        assert len(body["added"]) == 3
+        imgs = body["state"]["images"]
+        assert [im["filename"] for im in imgs] == [
+            "01_mixed.pdf [P1]",
+            "01_mixed.pdf [P2]",
+            "02_extra.png",
+        ]
+        assert imgs[0]["source_kind"] == "pdf_page"
+        assert imgs[0]["pdf_has_text"] is True
+        assert imgs[1]["source_kind"] == "pdf_page"
+        assert imgs[1]["pdf_has_text"] is False
+        assert imgs[2]["source_kind"] == "image"
+
+        r_p1 = client.get(f"/api/files/{imgs[0]['id']}")
+        assert r_p1.status_code == 200
+        assert len(r_p1.content) > 0
+
+        r_start = client.post("/api/ocr/start", json={})
+        assert r_start.status_code == 200
+        wait_until(lambda: client.get("/api/state").json()["counts"]["images_done"] == 3)
+
+        final_state = client.get("/api/state").json()
+        by_id = {im["id"]: im for im in final_state["images"]}
+        assert by_id[imgs[0]["id"]]["backend"] == "pdf_text"
+        assert by_id[imgs[1]["id"]]["backend"] != "pdf_text"
+        assert by_id[imgs[2]["id"]]["backend"] != "pdf_text"
+        assert imgs[0]["id"] not in called_ids
+        assert set(called_ids) == {imgs[1]["id"], imgs[2]["id"]}
+        assert any("GPU warp execution" in it["text"] for it in final_state["items"].values())

@@ -2,22 +2,35 @@
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 
 import httpx
+import pymupdf
+import pytest
 from PIL import Image
 
 from tome.config import GlobalConfig, LLMProfileConfig
 from tome.ocr import (
+    MAX_PDF_BYTES,
+    MAX_PDF_PAGES,
+    SUPPORTED_IMAGE_EXTS,
+    PdfPageProbe,
     RapidOcrBackend,
+    RenderedPdfPage,
     VlmOcrBackend,
     ensure_cpu_ocr_installed,
     extract_context_scope,
+    extract_pdf_page_draft,
     has_section_break,
+    inspect_pdf_page,
+    is_pdf_upload,
+    is_supported_upload_file,
     parse_vlm_structured_response,
     prepare_image,
     reconstruct_lines_from_boxes,
+    render_and_probe_pdf,
     split_page_text,
 )
 
@@ -400,3 +413,374 @@ def test_vlm_backend_recognize_crop_streams_sse_and_disables_thinking(tmp_path: 
     assert captured["body"]["chat_template_kwargs"]["enable_thinking"] is False
     assert "\\begin{pmatrix}" in out
     assert "A. 1" in out
+
+
+def _make_jpeg_bytes(size: tuple[int, int] = (400, 560), color: tuple[int, int, int] = (230, 230, 230)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def test_pdf_upload_detection_and_constants() -> None:
+    assert MAX_PDF_BYTES == 100 * 1024 * 1024
+    assert MAX_PDF_PAGES == 200
+    assert {".png", ".jpg", ".jpeg", ".webp"}.issubset(SUPPORTED_IMAGE_EXTS)
+
+    assert is_pdf_upload("exam.PDF", b"") is True
+    assert is_pdf_upload("upload.bin", b"  %PDF-1.7\n...") is True
+    assert is_pdf_upload("photo.jpg", b"\xff\xd8\xff\xe0") is False
+
+    assert is_supported_upload_file("exam.pdf", b"") is True
+    assert is_supported_upload_file("scan.bin", b"%PDF-1.4\n") is True
+    assert is_supported_upload_file("page.PNG", b"") is True
+    assert is_supported_upload_file("blob_without_ext", b"raw") is True
+    assert is_supported_upload_file("notes.docx", b"PK\x03\x04") is False
+
+
+def test_pdf_pure_text_render_probe_and_direct_draft(tmp_path: Path) -> None:
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    lines = [
+        (50, 60, "《GPU架构与编程》考试模拟试卷  不定项选择题（共50题，满分100分）"),
+        (50, 100, "1. 下列关于 CUDA 线程索引 threadldx.x 的说法正确的是？"),
+        (50, 120, "A. 表示当前线程在块内的 X 坐标"),
+        (50, 134, "B. 表示当前线程块的编号"),
+        (50, 148, "C. 表示网格的总宽度"),
+        (50, 162, "D. 恒等于 0"),
+        (50, 200, "2. 下列两列选项测试哪一项正确？"),
+        (50, 218, "A. 1024"),
+        (260, 218, "B. 2048"),
+        (50, 232, "C. 4096"),
+        (260, 232, "D. 8192"),
+        (250, 815, "第 1 页 / 共 2 页"),
+    ]
+    for x, y, txt in lines:
+        page.insert_text((x, y), txt, fontname="china-s", fontsize=9)
+    raw_pdf = doc.tobytes()
+    doc.close()
+
+    pages = render_and_probe_pdf(raw_pdf, max_side=1024)
+    assert len(pages) == 1
+    p0 = pages[0]
+    assert isinstance(p0, RenderedPdfPage)
+    assert p0.page_index == 0
+    assert p0.image_bytes[:2] == b"\xff\xd8"
+    assert max(p0.width, p0.height) == 1024
+    assert isinstance(p0.probe, PdfPageProbe)
+    assert p0.probe.extractable is True
+    assert p0.probe.reason == "ok"
+    assert p0.probe.has_images is False
+    assert p0.probe.image_coverage == 0.0
+    assert "A. 1024  B. 2048" in p0.probe.text
+
+    pdf_path = tmp_path / "pure_text.pdf"
+    pdf_path.write_bytes(raw_pdf)
+    draft = extract_pdf_page_draft(
+        pdf_path,
+        page_index=0,
+        image_id="img_001",
+        replacements=[("threadldx", "threadIdx")],
+    )
+    assert draft is not None
+    assert draft.backend == "pdf_text"
+    assert draft.parser == "pymupdf_rules"
+    assert len(draft.blocks) == 2
+    assert draft.blocks[0].kind == "question"
+    assert draft.blocks[0].label == "1"
+    assert "threadIdx.x" in draft.blocks[0].text
+    assert draft.blocks[0].warnings == []
+    assert draft.blocks[1].kind == "question"
+    assert draft.blocks[1].label == "2"
+    assert draft.blocks[1].warnings == []
+
+
+def test_pdf_two_column_and_indentation_reconstruction() -> None:
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    # Spanning running header & footer + clean two-column body
+    page.insert_text((80, 36), "University Exam Paper  Section A  Two-Column Layout", fontname="helv", fontsize=9)
+    left_lines = [
+        (40, 80, "1. Left column question one?"),
+        (40, 96, "A. Left alpha"),
+        (40, 112, "B. Left beta"),
+        (40, 128, "C. Left gamma"),
+        (40, 144, "D. Left delta"),
+    ]
+    right_lines = [
+        (320, 80, "2. Right column question two?"),
+        (320, 96, "A. Right one"),
+        (320, 112, "B. Right two"),
+        (320, 128, "C. Right three"),
+        (320, 144, "D. Right four"),
+    ]
+    for x, y, txt in left_lines + right_lines:
+        page.insert_text((x, y), txt, fontname="helv", fontsize=10)
+    page.insert_text((260, 815), "Page 1 of 4", fontname="helv", fontsize=9)
+
+    probe = inspect_pdf_page(page, page_index=0)
+    doc.close()
+    assert probe.extractable is True
+    assert probe.reason == "ok"
+    pos_left_end = probe.text.index("D. Left delta")
+    pos_right_start = probe.text.index("2. Right column question two?")
+    assert pos_left_end < pos_right_start
+
+    # Dense 8pt code lines with indentation must not merge rows and must preserve indentation
+    doc2 = pymupdf.open()
+    p2 = doc2.new_page(width=595, height=842)
+    code_lines = [
+        (50, 80, "int compute_sum(int n) {"),
+        (74, 90, "int total = 0;"),
+        (74, 100, "for (int i = 0; i < n; ++i) {"),
+        (98, 110, "total += i;"),
+        (74, 120, "}"),
+        (74, 130, "return total;"),
+        (50, 140, "}"),
+    ]
+    for x, y, txt in code_lines:
+        p2.insert_text((x, y), txt, fontname="cour", fontsize=8)
+    probe2 = inspect_pdf_page(p2, page_index=0)
+    doc2.close()
+    assert probe2.extractable is True
+    out_lines = probe2.text.splitlines()
+    assert len(out_lines) == len(code_lines)
+    assert out_lines[1].startswith("   ")
+    assert len(out_lines[3]) - len(out_lines[3].lstrip()) > len(out_lines[1]) - len(out_lines[1].lstrip())
+
+
+def test_pdf_scanned_image_only_and_footer_watermark_fallback(tmp_path: Path) -> None:
+    img_bytes = _make_jpeg_bytes()
+
+    # Case 1: Pure scanned image page (no text layer at all)
+    doc1 = pymupdf.open()
+    p1 = doc1.new_page(width=595, height=842)
+    p1.insert_image(pymupdf.Rect(0, 0, 595, 842), stream=img_bytes)
+    raw1 = doc1.tobytes()
+    doc1.close()
+
+    res1 = render_and_probe_pdf(raw1, max_side=800)
+    assert len(res1) == 1
+    assert res1[0].probe.extractable is False
+    assert res1[0].probe.reason == "empty_text"
+    assert res1[0].probe.has_images is True
+    assert res1[0].probe.image_coverage >= 0.45
+
+    pdf1 = tmp_path / "scanned.pdf"
+    pdf1.write_bytes(raw1)
+    assert extract_pdf_page_draft(pdf1, page_index=0, image_id="img_scan") is None
+
+    # Case 2: Scanned full-page image + running footer only -> stripped to empty_text
+    doc2 = pymupdf.open()
+    p2 = doc2.new_page(width=595, height=842)
+    p2.insert_image(pymupdf.Rect(0, 0, 595, 842), stream=img_bytes)
+    p2.insert_text((250, 820), "第 1 页 / 共 10 页", fontname="china-s", fontsize=10)
+    raw2 = doc2.tobytes()
+    doc2.close()
+
+    res2 = render_and_probe_pdf(raw2, max_side=800)
+    assert res2[0].probe.extractable is False
+    assert res2[0].probe.reason == "empty_text"
+
+    # Case 3: Scanned full-page image + watermark text (15 <= meaningful_chars < 80)
+    doc3 = pymupdf.open()
+    p3 = doc3.new_page(width=595, height=842)
+    p3.insert_image(pymupdf.Rect(0, 0, 595, 842), stream=img_bytes)
+    p3.insert_text((100, 420), "CONFIDENTIAL EXAM WATERMARK DO NOT COPY", fontname="helv", fontsize=12)
+    raw3 = doc3.tobytes()
+    doc3.close()
+
+    res3 = render_and_probe_pdf(raw3, max_side=800)
+    assert res3[0].probe.extractable is False
+    assert res3[0].probe.reason == "scanned_image_dominant"
+    assert res3[0].probe.image_coverage >= 0.45
+
+    # Case 4: Scanned image + very short watermark (< 15 meaningful chars) -> too_short
+    doc_short = pymupdf.open()
+    p_short = doc_short.new_page(width=595, height=842)
+    p_short.insert_image(pymupdf.Rect(0, 0, 595, 842), stream=img_bytes)
+    p_short.insert_text((100, 420), "DRAFT COPY", fontname="helv", fontsize=12)
+    raw_short = doc_short.tobytes()
+    doc_short.close()
+
+    res_short = render_and_probe_pdf(raw_short, max_side=800)
+    assert res_short[0].probe.extractable is False
+    assert res_short[0].probe.reason == "too_short"
+
+    # Case 5: Truly blank page (no text, no visuals) -> extractable blank_page (skip OCR)
+    doc4 = pymupdf.open()
+    doc4.new_page(width=595, height=842)
+    raw4 = doc4.tobytes()
+    doc4.close()
+
+    res4 = render_and_probe_pdf(raw4, max_side=800)
+    assert res4[0].probe.extractable is True
+    assert res4[0].probe.reason == "blank_page"
+    assert res4[0].probe.text == ""
+
+
+def test_pdf_garbled_encoding_detection() -> None:
+    # 1. Direct probe on U+FFFD replacement characters
+    class _StubGarbledPage:
+        number = 0
+        rect = pymupdf.Rect(0, 0, 595, 842)
+
+        def get_text(self, mode: str) -> dict:
+            assert mode == "dict"
+            return {
+                "blocks": [
+                    {
+                        "type": 0,
+                        "lines": [
+                            {
+                                "bbox": (50.0, 80.0, 300.0, 92.0),
+                                "spans": [{"text": "1. Question \ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd broken text"}],
+                            }
+                        ],
+                    }
+                ]
+            }
+
+        def get_image_info(self, xrefs: bool = True) -> list:
+            return []
+
+        def get_images(self, full: bool = True) -> list:
+            return []
+
+        def get_drawings(self) -> list:
+            return []
+
+        def get_xobjects(self) -> list:
+            return []
+
+    probe = inspect_pdf_page(_StubGarbledPage())
+    assert probe.extractable is False
+    assert probe.reason == "garbled_encoding"
+    assert probe.text == ""
+
+    # 2. Real PDF with corrupted ToUnicode CMap mapping glyphs into PUA (0xE001)
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    font = pymupdf.Font("cjk")
+    tw = pymupdf.TextWriter(page.rect)
+    tw.append((50, 80), "Question ABCDEFGHIJKLMNOPQRSTUVWXYZ", font=font, fontsize=11)
+    tw.write_text(page)
+    bfchars = "\n".join(f"<{cid:04x}> <E001>" for cid in range(0x0002, 0x0060))
+    cmap = (
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+        "/CIDSystemInfo <</Registry(Adobe)/Ordering(UCS)/Supplement 0>> def\n"
+        "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n"
+        "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+        f"{0x0060 - 0x0002} beginbfchar\n{bfchars}\nendbfchar\n"
+        "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+    )
+    for f in page.get_fonts():
+        tu_val = doc.xref_get_key(f[0], "ToUnicode")
+        if tu_val[0] == "xref":
+            doc.update_stream(int(tu_val[1].split()[0]), cmap.encode("latin1"))
+    raw_garbled = doc.tobytes()
+    doc.close()
+
+    res = render_and_probe_pdf(raw_garbled, max_side=800)
+    assert len(res) == 1
+    assert res[0].probe.extractable is False
+    assert res[0].probe.reason == "garbled_encoding"
+
+
+def test_pdf_mixed_two_page_direct_and_ocr_fallback(tmp_path: Path) -> None:
+    img_bytes = _make_jpeg_bytes()
+    doc = pymupdf.open()
+
+    # Page 0: extractable text question
+    p0 = doc.new_page(width=595, height=842)
+    p0.insert_text((50, 80), "1. Which statement about GPU warps is correct?", fontname="helv", fontsize=11)
+    p0.insert_text((50, 100), "A. 32 threads per warp", fontname="helv", fontsize=11)
+    p0.insert_text((50, 116), "B. 16 threads per warp", fontname="helv", fontsize=11)
+    p0.insert_text((50, 132), "C. 64 threads per warp on NVIDIA", fontname="helv", fontsize=11)
+    p0.insert_text((50, 148), "D. 8 threads per warp", fontname="helv", fontsize=11)
+
+    # Page 1: scanned image only
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_image(pymupdf.Rect(0, 0, 595, 842), stream=img_bytes)
+
+    raw_pdf = doc.tobytes()
+    doc.close()
+
+    rendered = render_and_probe_pdf(raw_pdf, max_side=1024)
+    assert len(rendered) == 2
+    assert rendered[0].probe.extractable is True
+    assert rendered[0].probe.reason == "ok"
+    assert rendered[1].probe.extractable is False
+    assert rendered[1].probe.reason == "empty_text"
+
+    pdf_path = tmp_path / "mixed.pdf"
+    pdf_path.write_bytes(raw_pdf)
+
+    draft0 = extract_pdf_page_draft(pdf_path, page_index=0, image_id="img_001")
+    assert draft0 is not None
+    assert draft0.backend == "pdf_text"
+    assert len(draft0.blocks) == 1
+    assert draft0.blocks[0].kind == "question"
+    assert draft0.blocks[0].warnings == []
+
+    draft1 = extract_pdf_page_draft(pdf_path, page_index=1, image_id="img_002")
+    assert draft1 is None
+
+    with pytest.raises(ValueError, match="页码越界"):
+        extract_pdf_page_draft(pdf_path, page_index=2, image_id="img_003")
+
+
+def test_pdf_encrypted_corrupt_and_limits() -> None:
+    # Encrypted PDF
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((50, 80), "Secret exam question content here", fontname="helv", fontsize=11)
+    enc_bytes = doc.tobytes(
+        encryption=pymupdf.PDF_ENCRYPT_AES_256,
+        user_pw="secret",
+        owner_pw="owner",
+    )
+    doc.close()
+
+    with pytest.raises(ValueError, match="加密"):
+        render_and_probe_pdf(enc_bytes)
+
+    # Corrupt PDF
+    with pytest.raises(ValueError, match="无法解析 PDF 文件"):
+        render_and_probe_pdf(b"%PDF-1.7\nnot valid pdf data")
+
+    # Empty bytes
+    with pytest.raises(ValueError):
+        render_and_probe_pdf(b"")
+
+    # Max pages limit
+    doc2 = pymupdf.open()
+    for i in range(3):
+        p = doc2.new_page(width=595, height=842)
+        p.insert_text((50, 80), f"Page {i + 1} with enough content to be valid", fontname="helv", fontsize=11)
+    raw3 = doc2.tobytes()
+    doc2.close()
+
+    with pytest.raises(ValueError, match="页数超过上限"):
+        render_and_probe_pdf(raw3, max_pages=2)
+
+
+def test_pdf_gpu_mock_exam_reference_if_present() -> None:
+    ref_pdf = Path(__file__).resolve().parents[1] / "ref" / "gpu_mock_exam.pdf"
+    if not ref_pdf.exists():
+        pytest.skip("ref/gpu_mock_exam.pdf not present in workspace")
+
+    raw_bytes = ref_pdf.read_bytes()
+    rendered = render_and_probe_pdf(raw_bytes, max_side=1024)
+    assert len(rendered) > 0
+    assert all(p.probe.extractable for p in rendered)
+
+    draft1 = extract_pdf_page_draft(ref_pdf, page_index=0, image_id="img_001")
+    assert draft1 is not None
+    assert draft1.backend == "pdf_text"
+    assert draft1.parser == "pymupdf_rules"
+    assert any(b.kind == "context" and b.is_global for b in draft1.blocks)
+    assert any(b.kind == "question" for b in draft1.blocks)
+    assert any(
+        b.kind == "context" and ("CFG" in b.text or "控制流图" in b.text)
+        for b in draft1.blocks
+    )

@@ -3,7 +3,7 @@
 
   const PHASE_LABELS = {
     idle: "待命",
-    ocr_running: "批量 OCR 中",
+    ocr_running: "批量解析 / OCR 中",
     switching_to_solver: "切换预热推理后端",
     solving: "逐题推理中",
     switching_to_ocr: "切回 OCR 中",

@@ -172,7 +172,7 @@
     $("btn-img-next").disabled = idx >= d.images.length - 1;
 
     const existingImg = document.getElementById("viewer-img");
-    const wantSrc = `/api/images/${encodeURIComponent(im.id)}`;
+    const wantSrc = `/api/files/${encodeURIComponent(im.id)}`;
     const stageEl = document.getElementById("crop-stage");
     if (existingImg && existingImg.dataset.imgId === im.id && stageEl) {
       // Update zoom & crop mode in-place without flashing or breaking pointer drag.

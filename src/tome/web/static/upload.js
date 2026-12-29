@@ -60,20 +60,22 @@
     }
   }
 
+  let isUploading = false;
+
   function renderUploadSection() {
     const d = state.data;
     const c = d.counts;
     const summary =
       c.images_total === 0
-        ? "尚未上传试卷照片（支持多选、拖拽或 Ctrl+V 粘贴）"
-        : `共 ${c.images_total} 张 | 待识别 ${c.images_uploaded} | OCR中/排队 ${c.images_pending_ocr} | 完成 ${c.images_done}${c.images_error ? ` | 失败 ${c.images_error}` : ""}`;
+        ? "尚未上传文件（支持图片 / PDF 多选、拖拽或 Ctrl+V 粘贴截图）"
+        : `共 ${c.images_total} 页 | 待处理 ${c.images_uploaded} | 处理中/排队 ${c.images_pending_ocr} | 完成 ${c.images_done}${c.images_error ? ` | 失败 ${c.images_error}` : ""}`;
     $("upload-summary").textContent = summary;
 
     const btnStart = $("btn-start-ocr");
     const runnable = c.images_uploaded + c.images_error;
     btnStart.disabled =
       runnable === 0 || d.phase === "switching_to_solver" || d.phase === "switching_to_ocr";
-    btnStart.textContent = runnable > 0 ? `开始批量 OCR (${runnable})` : "开始批量 OCR";
+    btnStart.textContent = runnable > 0 ? `开始批量解析 / OCR (${runnable})` : "开始批量解析 / OCR";
 
     $("upload-body").classList.toggle("hidden", state.uploadCollapsed);
     $("btn-toggle-upload").textContent = state.uploadCollapsed ? "展开上传区" : "收起上传区";
@@ -81,18 +83,24 @@
     const strip = $("thumb-strip");
     strip.innerHTML = d.images
       .map((im, idx) => {
-        const stText =
-          im.status === "uploaded"
-            ? "待扫"
-            : im.status === "queued_ocr"
-            ? "排队"
-            : im.status === "ocr_running"
-            ? "识别中"
-            : im.status === "done"
-            ? "完成"
-            : "失败";
+        let stText = "失败";
+        if (im.status === "uploaded") {
+          if (im.source_kind === "pdf_page" && im.pdf_has_text === true) {
+            stText = "PDF解析";
+          } else if (im.source_kind === "pdf_page" && im.pdf_has_text === false) {
+            stText = "PDF→OCR";
+          } else {
+            stText = "待扫";
+          }
+        } else if (im.status === "queued_ocr") {
+          stText = "排队";
+        } else if (im.status === "ocr_running") {
+          stText = "处理中";
+        } else if (im.status === "done") {
+          stText = im.backend === "pdf_text" ? "已解析" : "完成";
+        }
         return `<div class="thumb-card ${escapeHtml(im.status)}" draggable="true" data-img-id="${escapeHtml(im.id)}" title="${escapeHtml(im.filename)}${im.error ? "\n错误: " + im.error : ""}">
-          <img src="/api/images/${encodeURIComponent(im.id)}" alt="${escapeHtml(im.filename)}" />
+          <img src="/api/files/${encodeURIComponent(im.id)}" alt="${escapeHtml(im.filename)}" />
           <button class="thumb-del" data-del-img="${escapeHtml(im.id)}" title="删除">×</button>
           <div class="thumb-meta">
             <span class="thumb-name">#${idx + 1} ${escapeHtml(im.filename)}</span>
@@ -104,17 +112,37 @@
   }
 
   async function uploadFiles(fileList) {
+    if (isUploading) return;
     const files = Array.from(fileList || []).filter((f) => f && f.size > 0);
     if (!files.length) return;
     const fd = new FormData();
-    files.forEach((f) => fd.append("files", f, f.name || "paste.png"));
+    files.forEach((f) =>
+      fd.append("files", f, f.name || (f.type === "application/pdf" ? "paste.pdf" : "paste.png"))
+    );
+    const pickBtn = $("btn-pick-files");
+    const hasPdf = files.some(
+      (f) => f.type === "application/pdf" || (f.name && f.name.toLowerCase().endsWith(".pdf"))
+    );
+    isUploading = true;
+    if (pickBtn) pickBtn.disabled = true;
+    if (hasPdf) {
+      showToast("正在上传并展开 PDF 页面...");
+    }
     try {
-      const resp = await api("POST", "/api/images", fd);
+      const resp = await api("POST", "/api/files", fd);
       state.uploadCollapsed = false;
       applyState(resp.state);
-      showToast(`已添加 ${files.length} 张图片，可调整顺序后开始 OCR`);
+      const pageCount = (resp.added && resp.added.length) || files.length;
+      showToast(
+        pageCount !== files.length
+          ? `已添加 ${pageCount} 页（来自 ${files.length} 个文件），可调整顺序后开始解析 / OCR`
+          : `已添加 ${pageCount} 个文件，可调整顺序后开始解析 / OCR`
+      );
     } catch (err) {
       showToast(`上传失败: ${err.message}`);
+    } finally {
+      isUploading = false;
+      if (pickBtn) pickBtn.disabled = false;
     }
   }
 
@@ -148,7 +176,7 @@
       const items = (e.clipboardData && e.clipboardData.items) || [];
       const imgs = [];
       for (const item of items) {
-        if (item.kind === "file" && item.type.startsWith("image/")) {
+        if (item.kind === "file" && (item.type.startsWith("image/") || item.type === "application/pdf")) {
           const f = item.getAsFile();
           if (f) imgs.push(f);
         }
@@ -168,7 +196,7 @@
       try {
         const resp = await api("POST", "/api/ocr/start", {});
         applyState(resp.state);
-        showToast("批量 OCR 已启动");
+        showToast("批量解析 / OCR 已启动");
       } catch (err) {
         showToast(err.message);
       }
@@ -232,7 +260,7 @@
       if (del) {
         e.stopPropagation();
         try {
-          const resp = await api("DELETE", `/api/images/${encodeURIComponent(del.dataset.delImg)}`);
+          const resp = await api("DELETE", `/api/files/${encodeURIComponent(del.dataset.delImg)}`);
           applyState(resp.state);
         } catch (err) {
           showToast(err.message);
@@ -273,7 +301,7 @@
       ids.splice(fromIdx, 1);
       ids.splice(toIdx, 0, state.dragImageId);
       try {
-        const resp = await api("PUT", "/api/images/order", { ordered_ids: ids });
+        const resp = await api("PUT", "/api/files/order", { ordered_ids: ids });
         applyState(resp.state);
       } catch (err) {
         showToast(err.message);
