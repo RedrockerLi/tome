@@ -108,10 +108,18 @@ class RapidOcrBackend:
         try:
             from rapidocr import RapidOCR
             # Exam photos are already EXIF-transposed upright by prepare_image().
-            # Disabling the 180-degree line angle classifier prevents false flips on
-            # short ASCII code lines (e.g. `for (...)`, `#pragma unroll`).
+            # - Disabling the 180-degree line angle classifier prevents false flips on
+            #   short ASCII code lines (e.g. `for (...)`, `#pragma unroll`).
+            # - Polygon contour scoring (`Det.score_mode="slow"`) prevents DBNet from
+            #   dropping long curved/slanted lines near page-corner curls where the
+            #   min-area rectangle (`fast`) dilutes the box mean below `box_thresh`.
             try:
-                self._engine = RapidOCR(params={"Global.use_cls": False})
+                self._engine = RapidOCR(
+                    params={
+                        "Global.use_cls": False,
+                        "Det.score_mode": "slow",
+                    }
+                )
             except TypeError:
                 self._engine = RapidOCR()
             return self._engine
@@ -124,9 +132,12 @@ class RapidOcrBackend:
                     "请运行 `tome init --skip-model` 或 `pip install rapidocr`。"
                 ) from exc
             try:
-                self._engine = RapidOCR(use_cls=False)
+                self._engine = RapidOCR(use_cls=False, det_score_mode="slow")
             except TypeError:
-                self._engine = RapidOCR()
+                try:
+                    self._engine = RapidOCR(use_cls=False)
+                except TypeError:
+                    self._engine = RapidOCR()
             return self._engine
 
     def recognize(self, image_path: Path, *, image_id: str) -> PageDraft:

@@ -1218,3 +1218,60 @@ def test_margin_bleed_footer_option_whitespace_and_section_label() -> None:
     for ln in sblk.text.splitlines():
         if ln.strip():
             assert ln == ln.lstrip(), f"Unexpected leading whitespace: {ln!r}"
+
+
+def test_rapidocr_backend_initializes_with_slow_det_score_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    v3_calls: list[tuple[tuple, dict]] = []
+
+    class _FakeV3RapidOCR:
+        def __init__(self, *args, **kwargs):
+            v3_calls.append((args, kwargs))
+
+    fake_v3_mod = types.ModuleType("rapidocr")
+    fake_v3_mod.RapidOCR = _FakeV3RapidOCR  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "rapidocr", fake_v3_mod)
+
+    backend_v3 = RapidOcrBackend()
+    eng_v3 = backend_v3._get_engine()
+    assert isinstance(eng_v3, _FakeV3RapidOCR)
+    assert v3_calls == [
+        ((), {"params": {"Global.use_cls": False, "Det.score_mode": "slow"}})
+    ]
+
+    # Legacy rapidocr_onnxruntime: supports use_cls + det_score_mode directly.
+    legacy_calls: list[tuple[tuple, dict]] = []
+
+    class _FakeLegacyRapidOCR:
+        def __init__(self, *args, **kwargs):
+            legacy_calls.append((args, kwargs))
+
+    fake_legacy_mod = types.ModuleType("rapidocr_onnxruntime")
+    fake_legacy_mod.RapidOCR = _FakeLegacyRapidOCR  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "rapidocr", None)
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", fake_legacy_mod)
+
+    backend_legacy = RapidOcrBackend()
+    eng_legacy = backend_legacy._get_engine()
+    assert isinstance(eng_legacy, _FakeLegacyRapidOCR)
+    assert legacy_calls == [((), {"use_cls": False, "det_score_mode": "slow"})]
+
+    # Legacy rapidocr_onnxruntime fallback: rejects det_score_mode -> falls back to use_cls=False.
+    fallback_calls: list[tuple[tuple, dict]] = []
+
+    class _FakeLegacyNoScoreMode:
+        def __init__(self, *args, **kwargs):
+            fallback_calls.append((args, kwargs))
+            if "det_score_mode" in kwargs:
+                raise TypeError("unexpected keyword argument 'det_score_mode'")
+
+    fake_legacy_mod.RapidOCR = _FakeLegacyNoScoreMode  # type: ignore[attr-defined]
+    backend_fb = RapidOcrBackend()
+    eng_fb = backend_fb._get_engine()
+    assert isinstance(eng_fb, _FakeLegacyNoScoreMode)
+    assert fallback_calls == [
+        ((), {"use_cls": False, "det_score_mode": "slow"}),
+        ((), {"use_cls": False}),
+    ]
