@@ -77,9 +77,14 @@ class ExamSession:
 
         self._lock = threading.RLock()
         self._inference_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._closed = False
         self._ocr_cv = threading.Condition(self._lock)
         self._solver_cv = threading.Condition(self._lock)
         self._stop_event = threading.Event()
+        self._ocr_thread: threading.Thread | None = None
+        self._solver_thread: threading.Thread | None = None
+        self._transition_thread: threading.Thread | None = None
 
         self._phase: str = "idle"
         self._phase_message: str = ""
@@ -311,6 +316,7 @@ class ExamSession:
         }
 
     def _persist_locked(self) -> None:
+        self._stitcher.refresh_question_review_locked()
         self.store.save_state(self._serialize_state_locked())
 
     def _load_persisted_state(self) -> None:
@@ -711,4 +717,8 @@ class ExamSession:
             return export_benchmark_jsonl(self._stream_order, self._items, self._contexts)
 
     def close(self) -> None:
-        self._scheduler.close()
+        with self._close_lock:
+            if self._closed:
+                return
+            self._scheduler.close()
+            self._closed = True

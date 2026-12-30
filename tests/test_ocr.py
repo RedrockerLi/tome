@@ -33,6 +33,7 @@ from tome.ocr import (
     is_supported_upload_file,
     parse_vlm_structured_response,
     prepare_image,
+    reconcile_question_warnings,
     reconstruct_lines_from_boxes,
     reconstruct_visual_rows,
     render_and_probe_pdf,
@@ -1118,3 +1119,37 @@ D. (3, 4, 1), 1322
         )
         assert has_math_matrix_cue(latex_q28) is False
         assert validate_question_block(latex_q28) == []
+
+
+def test_question_warning_reconciliation_respects_expected_type() -> None:
+    open_text = "1. 请证明该结论。"
+    missing = "未检测到完整选择题选项（A/B/...），可能跨页截断或需人工补充"
+    specific = "题目选项不完整（可能跨页截断），请与下一页页首合并"
+    structural = "页尾题目不完整（可能跨页截断），请与下一页页首合并"
+    existing = [missing, specific, structural, "CUSTOM_WARNING"]
+
+    assert validate_question_block(open_text, expect_choice=False) == []
+    assert validate_question_block(open_text, expect_choice=True) == [missing]
+    assert reconcile_question_warnings(open_text, existing, expect_choice=False) == [
+        structural,
+        "CUSTOM_WARNING",
+    ]
+
+    choice_warnings = reconcile_question_warnings(open_text, existing, expect_choice=True)
+    assert structural in choice_warnings
+    assert "CUSTOM_WARNING" in choice_warnings
+    assert specific in choice_warnings
+    assert missing not in choice_warnings
+    assert len(choice_warnings) == len(set(choice_warnings))
+    assert reconcile_question_warnings(open_text, choice_warnings, expect_choice=True) == choice_warnings
+
+    complete = "1. 哪项正确？\nA. 一\nB. 二\nC. 三\nD. 四"
+    assert reconcile_question_warnings(complete, existing, expect_choice=True) == [structural, "CUSTOM_WARNING"]
+    two_options = "1. 哪项正确？\nA. 对\nB. 错"
+    few = validate_question_block(two_options, expect_choice=False)
+    assert len(few) == 1 and "仅检测到 2 个选项" in few[0]
+
+    matrix_text = "1. 请推导矩阵结果：\n 1 2 "
+    matrix_warnings = reconcile_question_warnings(matrix_text, [missing], expect_choice=False)
+    assert len(matrix_warnings) == 1 and "矩阵" in matrix_warnings[0]
+    assert reconcile_question_warnings("", existing, expect_choice=True) == []

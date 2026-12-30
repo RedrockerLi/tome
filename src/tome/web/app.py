@@ -98,13 +98,14 @@ def _register_core_routes(
     @app.get("/api/events")
     async def stream_events() -> StreamingResponse:
         sub_q = session.subscribe()
+        shutdown_event = app.state.shutdown_event
 
         async def _gen():
             try:
                 init_payload = {"event": "snapshot", "state": session.snapshot(probe_services=False)}
                 yield f"data: {json.dumps(init_payload, ensure_ascii=False)}\n\n"
                 idle_ticks = 0
-                while True:
+                while not shutdown_event.is_set():
                     try:
                         ev = sub_q.get_nowait()
                         idle_ticks = 0
@@ -469,10 +470,15 @@ def create_exam_app(
         try:
             yield
         finally:
+            _app.state.shutdown_event.set()
+            browser_timer = getattr(_app.state, "browser_timer", None)
+            if browser_timer is not None:
+                browser_timer.cancel()
             if close_on_shutdown:
                 session.close()
 
     app = FastAPI(title="tome exam", lifespan=_lifespan)
+    app.state.shutdown_event = threading.Event()
     if _STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
@@ -498,28 +504,52 @@ def run_exam_server(
     open_browser: bool = True,
 ) -> None:
     """Start local uvicorn server for the exam workbench and clean up session on exit."""
+    app: FastAPI | None = None
+    browser_timer: threading.Timer | None = None
     try:
-        import uvicorn
-    except ImportError as exc:
-        raise RuntimeError(
-            "缺少 uvicorn 依赖，请安装: pip install -e '.[exam]'"
-        ) from exc
+        try:
+            import uvicorn
+        except ImportError as exc:
+            raise RuntimeError(
+                "缺少 uvicorn 依赖，请安装: pip install -e '.[exam]'"
+            ) from exc
 
-    app = create_exam_app(session, close_on_shutdown=True, web_port=port)
-    url = f"http://{host}:{port}"
-    print(f"[exam] Session directory: {session.store.root}")
-    print(f"[exam] Workbench URL: {url}")
+        app = create_exam_app(session, close_on_shutdown=True, web_port=port)
+        shutdown_event = app.state.shutdown_event
+        url = f"http://{host}:{port}"
+        print(f"[exam] Session directory: {session.store.root}")
+        print(f"[exam] Workbench URL: {url}")
 
-    if open_browser:
-        def _open() -> None:
-            try:
-                webbrowser.open(url)
-            except Exception:
-                pass
+        if open_browser:
+            def _open() -> None:
+                if shutdown_event.is_set():
+                    return
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    pass
 
-        threading.Timer(0.8, _open).start()
+            browser_timer = threading.Timer(0.8, _open)
+            browser_timer.daemon = True
+            app.state.browser_timer = browser_timer
+            browser_timer.start()
 
-    try:
-        uvicorn.run(app, host=host, port=port, log_level="warning")
+        class _ExamServer(uvicorn.Server):
+            async def shutdown(self, sockets=None) -> None:
+                shutdown_event.set()
+                await super().shutdown(sockets=sockets)
+
+        config = uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            log_level="warning",
+            timeout_graceful_shutdown=5,
+        )
+        _ExamServer(config).run()
     finally:
+        if app is not None:
+            app.state.shutdown_event.set()
+        if browser_timer is not None:
+            browser_timer.cancel()
         session.close()

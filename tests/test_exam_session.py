@@ -64,6 +64,33 @@ class _FakeSolver:
         )
 
 
+def _make_review_session(
+    tmp_path: Path,
+    name: str,
+    ocr: _FakeOcrBackend | None = None,
+    *,
+    resumed: bool = False,
+) -> ExamSession:
+    backend = ocr or _FakeOcrBackend({}, service_name="")
+    return ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / name),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: backend,
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+        resumed=resumed,
+    )
+
+
+def _has_missing_option_warning(item: dict[str, Any]) -> bool:
+    return any(
+        "完整选择题选项" in warning or "完整选项" in warning or "选项不完整" in warning
+        for warning in item["parse_warnings"]
+    )
+
+
 def test_full_exam_pipeline_auto_switch_clean_context_stale_and_resume(tmp_path: Path) -> None:
     store = ExamStore(tmp_path / "run_1")
     svc = _FakeServiceManager()
@@ -257,6 +284,171 @@ def test_stream_merge_split_and_convert(tmp_path: Path) -> None:
         assert "Second?" in snap["items"][created["id"]]["text"]
     finally:
         session.close()
+
+
+def test_question_review_warns_only_for_non_choice_runs_inside_choice_sections(tmp_path: Path) -> None:
+    session = _make_review_session(tmp_path, "run_review_sequence")
+    choice = lambda n: f"{n}. 哪项正确？\nA. 一\nB. 二\nC. 三\nD. 四"
+    try:
+        ids = [
+            session.create_item(text=text)["id"]
+            for text in [
+                choice(1),
+                "2. 请简述概念。",
+                "3. 请证明结论。",
+                choice(4),
+                "5. 问答题",
+                choice(6),
+            ]
+        ]
+
+        def flagged() -> set[str]:
+            snap = session.snapshot()
+            return {qid for qid in ids if _has_missing_option_warning(snap["items"][qid])}
+
+        assert flagged() == {ids[1], ids[2], ids[4]}
+
+        session.update_item(ids[3], text="4. 另一道问答题")
+        assert flagged() == {ids[1], ids[2], ids[3], ids[4]}
+
+        session.update_item(ids[5], text="6. 问答题区结束")
+        assert flagged() == set()
+
+        session.update_item(ids[0], text="1. 问答题区开始")
+        assert flagged() == set()
+
+        session.update_item(ids[1], text=choice(2))
+        assert flagged() == set()
+
+        for qid, text in zip(
+            ids,
+            [choice(1), "2. 请简述仍位于选择题中间", choice(3), "4. 问答题", "5. 问答题", "6. 问答题"],
+        ):
+            session.update_item(qid, text=text)
+        assert flagged() == {ids[1]}
+
+        session.update_item(ids[0], text="1. 问答题")
+        session.update_item(ids[1], text="B. 残缺选项")
+        session.update_item(ids[2], text="3. 问答题")
+        assert flagged() == {ids[1]}
+    finally:
+        session.close()
+
+
+def test_question_review_ocr_later_page_refreshes_previous_open_item(tmp_path: Path) -> None:
+    ocr = _FakeOcrBackend(
+        {
+            "p1": [DraftBlock(kind="question", label="1", text="1. 哪项正确？\nA. 一\nB. 二\nC. 三\nD. 四")],
+            "p2": [
+                DraftBlock(
+                    kind="question",
+                    label="2",
+                    text="2. 暂时无法确定题型",
+                    warnings=["CUSTOM_OCR_WARNING", "未检测到完整选项，可能为跨页片段（可向上合并或转为共享材料）"],
+                )
+            ],
+            "p3": [
+                DraftBlock(kind="context", label="材料", text="共享材料不打断题目邻接"),
+                DraftBlock(kind="question", label="3", text="3. 哪项正确？\nA. 一\nB. 二\nC. 三\nD. 四"),
+            ],
+        },
+        service_name="",
+    )
+    session = _make_review_session(tmp_path, "run_review_ocr", ocr)
+    try:
+        session.add_images([("p1.png", _png_bytes()), ("p2.png", _png_bytes())])
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["counts"]["images_done"] == 2)
+        snap = session.snapshot()
+        assert not _has_missing_option_warning(snap["items"]["Q2"])
+        assert "CUSTOM_OCR_WARNING" in snap["items"]["Q2"]["parse_warnings"]
+
+        session.add_images([("p3.png", _png_bytes())])
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["counts"]["images_done"] == 3)
+        snap = session.snapshot()
+        assert _has_missing_option_warning(snap["items"]["Q2"])
+        assert "CUSTOM_OCR_WARNING" in snap["items"]["Q2"]["parse_warnings"]
+
+        before = snap["items"]["Q2"]["parse_warnings"]
+        session.update_item("Q2", label="2")
+        assert session.snapshot()["items"]["Q2"]["parse_warnings"] == before
+    finally:
+        session.close()
+
+
+def test_question_review_structural_edits_and_legacy_resume(tmp_path: Path) -> None:
+    session = _make_review_session(tmp_path, "run_review_structural")
+    choice = lambda n: f"{n}. 哪项正确？\nA. 一\nB. 二\nC. 三\nD. 四"
+    current_id = ""
+    try:
+        q1 = session.create_item(text=choice(1))["id"]
+        q2 = session.create_item(text="2. 中间问答题")["id"]
+        q3 = session.create_item(text=choice(3))["id"]
+        assert _has_missing_option_warning(session.snapshot()["items"][q2])
+
+        current_id = session.create_item(text="插入问答题", after_entry=("question", q1))["id"]
+        snap = session.snapshot()
+        assert _has_missing_option_warning(snap["items"][current_id])
+        assert _has_missing_option_warning(snap["items"][q2])
+
+        session.delete_item(q2)
+        assert _has_missing_option_warning(session.snapshot()["items"][current_id])
+
+        converted = session.convert_entry_kind("question", current_id)
+        assert not _has_missing_option_warning(session.snapshot()["items"][q1])
+        restored = session.convert_entry_kind("context", converted["id"])
+        current_id = restored["id"]
+        assert _has_missing_option_warning(session.snapshot()["items"][current_id])
+
+        text = "插入题左半\n插入题右半"
+        session.update_item(current_id, text=text)
+        right_id = session.split_item(current_id, text.index("插入题右半"))["id"]
+        snap = session.snapshot()
+        assert _has_missing_option_warning(snap["items"][current_id])
+        assert _has_missing_option_warning(snap["items"][right_id])
+        session.merge_with_previous("question", right_id)
+        assert _has_missing_option_warning(session.snapshot()["items"][current_id])
+
+        session.update_item(current_id, text=choice(2))
+        assert not _has_missing_option_warning(session.snapshot()["items"][current_id])
+        session.update_item(current_id, text="2. 进入问答题区")
+        session.update_item(q3, text="3. 问答题")
+        assert not _has_missing_option_warning(session.snapshot()["items"][current_id])
+    finally:
+        session.close()
+
+    store = ExamStore(tmp_path / "run_review_structural")
+    state = store.load_state()
+    assert state is not None
+    legacy = state["items"][current_id]
+    legacy["parse_warnings"] = [
+        "未检测到完整选择题选项（A/B/...），可能跨页截断或需人工补充",
+        "未检测到完整选项，可能为跨页片段（可向上合并或转为共享材料）",
+        "仅检测到 2 个选项（AB），请核对是否漏识别",
+        "题干缺失（可能承接上一页末尾，可一键向上合并）",
+        "CUSTOM_WARNING",
+    ]
+    legacy["status"] = "done"
+    legacy["result"] = {"answer": "保留答案", "pick": ""}
+    store.save_state(state)
+
+    resumed = _make_review_session(tmp_path, "run_review_structural", resumed=True)
+    try:
+        snap = resumed.snapshot()
+        assert snap["items"][current_id]["status"] == "done"
+        assert snap["items"][current_id]["result"]["answer"] == "保留答案"
+        assert snap["items"][current_id]["parse_warnings"] == [
+            "题干缺失（可能承接上一页末尾，可一键向上合并）",
+            "CUSTOM_WARNING",
+        ]
+        resumed.update_item(current_id, label="updated")
+        assert resumed.snapshot()["items"][current_id]["parse_warnings"] == [
+            "题干缺失（可能承接上一页末尾，可一键向上合并）",
+            "CUSTOM_WARNING",
+        ]
+    finally:
+        resumed.close()
 
 
 def test_pre_binding_scope_range_count_section_break_and_vlm_none(tmp_path: Path) -> None:
@@ -513,6 +705,17 @@ def test_global_context_cross_page_stitching_crops_and_vision_service_switch(tmp
         assert res_ocr["attached"] is True
         assert "VLM_CROP_TEXT" in session.snapshot()["items"]["Q1"]["text"]
         assert session.snapshot()["items"]["Q1"]["stale"] is True
+        assert not _has_missing_option_warning(session.snapshot()["items"]["Q1"])
+
+        session.ocr_crop_region(
+            "img_001",
+            [0.05, 0.05, 0.8, 0.4],
+            target_kind="question",
+            target_id="Q1",
+            mode="append",
+            attach_crop=False,
+        )
+        assert not _has_missing_option_warning(session.snapshot()["items"]["Q1"])
     finally:
         session.close()
 

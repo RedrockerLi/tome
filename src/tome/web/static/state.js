@@ -32,6 +32,7 @@
     answerRawMode: false,
     dirtyContexts: new Map(), // context_id -> { title, content }
     dirtyItems: new Map(), // item_id -> { label, text }
+    itemSaveStates: new Map(), // item_id -> { phase, message }
     dragImageId: null,
     // Interactive region cropper state
     cropMode: false,
@@ -45,6 +46,12 @@
   };
 
   const ui = {};
+  const itemRevisions = new Map();
+  const itemSaveTimers = new Map();
+  const itemSaveRuns = new Map();
+  const itemSavedTimers = new Map();
+  const ITEM_AUTOSAVE_DELAY_MS = 800;
+  const ITEM_SAVED_DISPLAY_MS = 1500;
 
   const $ = (id) => document.getElementById(id);
 
@@ -113,14 +120,108 @@
     return json;
   }
 
-  async function saveDirtyItemIfNeeded(itemId) {
-    const dirty = state.dirtyItems.get(itemId);
-    if (!dirty) return;
-    await api("PATCH", `/api/items/${encodeURIComponent(itemId)}`, {
-      label: dirty.label,
-      text: dirty.text,
+  function clearItemSaveTimer(itemId) {
+    clearTimeout(itemSaveTimers.get(itemId));
+    itemSaveTimers.delete(itemId);
+  }
+
+  function clearItemSavedTimer(itemId) {
+    clearTimeout(itemSavedTimers.get(itemId));
+    itemSavedTimers.delete(itemId);
+  }
+
+  function setItemSaveState(itemId, phase, message = "") {
+    state.itemSaveStates.set(itemId, { phase, message });
+    if (ui.renderItemSaveState) ui.renderItemSaveState(itemId);
+  }
+
+  function reportItemAutoSaveError(itemId, err) {
+    showToast(`${itemId} 自动保存失败: ${err.message}`, {
+      actionLabel: "重试",
+      onAction: async () => {
+        try {
+          await saveDirtyItemIfNeeded(itemId);
+        } catch (retryErr) {
+          reportItemAutoSaveError(itemId, retryErr);
+        }
+      },
     });
-    state.dirtyItems.delete(itemId);
+  }
+
+  function updateDirtyItem(itemId, changes) {
+    const base = state.data.items[itemId];
+    const prev = state.dirtyItems.get(itemId) || { label: base.label, text: base.text };
+    state.dirtyItems.set(itemId, {
+      label: changes.label !== undefined ? changes.label : prev.label,
+      text: changes.text !== undefined ? changes.text : prev.text,
+    });
+    itemRevisions.set(itemId, (itemRevisions.get(itemId) || 0) + 1);
+    clearItemSavedTimer(itemId);
+    clearItemSaveTimer(itemId);
+    setItemSaveState(itemId, itemSaveRuns.has(itemId) ? "saving" : "pending");
+    if (itemSaveRuns.has(itemId)) return;
+    itemSaveTimers.set(
+      itemId,
+      setTimeout(() => {
+        itemSaveTimers.delete(itemId);
+        saveDirtyItemIfNeeded(itemId).catch((err) => reportItemAutoSaveError(itemId, err));
+      }, ITEM_AUTOSAVE_DELAY_MS)
+    );
+  }
+
+  async function drainDirtyItem(itemId) {
+    while (state.dirtyItems.has(itemId)) {
+      clearItemSaveTimer(itemId);
+      const revision = itemRevisions.get(itemId) || 0;
+      const dirty = state.dirtyItems.get(itemId);
+      const snapshot = { label: dirty.label, text: dirty.text };
+      setItemSaveState(itemId, "saving");
+
+      let resp;
+      try {
+        resp = await api("PATCH", `/api/items/${encodeURIComponent(itemId)}`, snapshot);
+      } catch (err) {
+        setItemSaveState(itemId, "error", err.message);
+        throw err;
+      }
+
+      const base = state.data && state.data.items[itemId];
+      if (base && resp && resp.item) {
+        base.label = resp.item.label;
+        base.text = resp.item.text;
+        base.parse_warnings = resp.item.parse_warnings || [];
+      }
+      if ((itemRevisions.get(itemId) || 0) !== revision) continue;
+
+      state.dirtyItems.delete(itemId);
+      setItemSaveState(itemId, "saved");
+      clearItemSavedTimer(itemId);
+      itemSavedTimers.set(
+        itemId,
+        setTimeout(() => {
+          itemSavedTimers.delete(itemId);
+          const current = state.itemSaveStates.get(itemId);
+          if (current && current.phase === "saved" && !state.dirtyItems.has(itemId)) {
+            state.itemSaveStates.delete(itemId);
+            if (ui.renderItemSaveState) ui.renderItemSaveState(itemId);
+          }
+        }, ITEM_SAVED_DISPLAY_MS)
+      );
+      return resp;
+    }
+  }
+
+  function saveDirtyItemIfNeeded(itemId) {
+    clearItemSaveTimer(itemId);
+    const existing = itemSaveRuns.get(itemId);
+    if (existing) return existing;
+    if (!state.dirtyItems.has(itemId)) return Promise.resolve();
+
+    const run = drainDirtyItem(itemId).finally(() => {
+      if (itemSaveRuns.get(itemId) === run) itemSaveRuns.delete(itemId);
+    });
+    itemSaveRuns.set(itemId, run);
+    return run;
   }
 
   async function saveDirtyContextIfNeeded(ctxId) {
@@ -218,6 +319,7 @@
     escapeHtml,
     showToast,
     api,
+    updateDirtyItem,
     saveDirtyItemIfNeeded,
     saveDirtyContextIfNeeded,
     saveDirtyContext,

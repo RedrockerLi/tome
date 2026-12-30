@@ -9,6 +9,7 @@
     escapeHtml,
     showToast,
     api,
+    updateDirtyItem,
     saveDirtyItemIfNeeded,
     saveDirtyContextIfNeeded,
     saveDirtyContext,
@@ -74,9 +75,189 @@
     return `<div class="card-crops">${thumbs}</div>`;
   }
 
+  function autoSizeEditor(textarea) {
+    textarea.style.height = "0px";
+    const borderHeight = textarea.offsetHeight - textarea.clientHeight;
+    textarea.style.height = `${textarea.scrollHeight + borderHeight}px`;
+  }
+
+  function getItemSavePresentation(qid, solving) {
+    const current = state.itemSaveStates.get(qid);
+    const phase = current ? current.phase : state.dirtyItems.has(qid) ? "pending" : "clean";
+    const presentation = {
+      phase,
+      badgeClass: "hidden",
+      badgeText: "",
+      badgeTitle: "",
+      buttonText: "立即保存",
+      buttonHidden: true,
+      buttonDisabled: false,
+    };
+    if (phase === "pending") {
+      presentation.badgeClass = "badge-warn";
+      presentation.badgeText = "待自动保存";
+      presentation.buttonHidden = solving;
+    } else if (phase === "saving") {
+      presentation.badgeClass = "badge-info";
+      presentation.badgeText = "保存中…";
+      presentation.buttonText = "保存中…";
+      presentation.buttonHidden = solving;
+      presentation.buttonDisabled = true;
+    } else if (phase === "saved") {
+      presentation.badgeClass = "badge-success";
+      presentation.badgeText = "已保存";
+    } else if (phase === "error") {
+      presentation.badgeClass = "badge-danger";
+      presentation.badgeText = "保存失败";
+      presentation.badgeTitle = current.message || "";
+      presentation.buttonText = "重试保存";
+      presentation.buttonHidden = solving;
+    }
+    return presentation;
+  }
+
+  function renderItemSaveStatus(qid) {
+    const p = getItemSavePresentation(qid, false);
+    return `<span class="badge ${p.badgeClass}" data-item-save-status="${escapeHtml(qid)}" title="${escapeHtml(p.badgeTitle)}">${p.badgeText}</span>`;
+  }
+
+  function renderItemSaveButton(qid, solving) {
+    if (solving) return "";
+    const p = getItemSavePresentation(qid, solving);
+    return `<button class="btn btn-primary btn-xs ${p.buttonHidden ? "hidden" : ""}" data-save-item="${escapeHtml(qid)}" ${p.buttonDisabled ? "disabled" : ""}>${p.buttonText}</button>`;
+  }
+
+  function renderItemSaveState(qid) {
+    const container = $("stream-list");
+    const item = state.data && state.data.items[qid];
+    const p = getItemSavePresentation(qid, Boolean(item && item.status === "solving"));
+    container.querySelectorAll(`[data-item-save-status="${CSS.escape(qid)}"]`).forEach((badge) => {
+      badge.className = `badge ${p.badgeClass}`;
+      badge.textContent = p.badgeText;
+      badge.title = p.badgeTitle;
+    });
+    container.querySelectorAll(`[data-save-item="${CSS.escape(qid)}"]`).forEach((button) => {
+      button.textContent = p.buttonText;
+      button.classList.toggle("hidden", p.buttonHidden);
+      button.disabled = p.buttonDisabled;
+    });
+  }
+
+  function getDonePerformance(it) {
+    if (it.status !== "done" || !it.result) return null;
+    const elapsedValue = Number(it.result.elapsed_sec);
+    const completionValue = Number(it.result.usage && it.result.usage.completion_tokens);
+    const totalValue = Number(it.result.usage && it.result.usage.total_tokens);
+    const elapsedSec = Number.isFinite(elapsedValue) && elapsedValue > 0 ? elapsedValue : null;
+    const completionTokens =
+      Number.isInteger(completionValue) && completionValue > 0 ? completionValue : null;
+    const totalTokens = Number.isInteger(totalValue) && totalValue > 0 ? totalValue : null;
+    const speed = elapsedSec !== null && completionTokens !== null ? completionTokens / elapsedSec : null;
+    return {
+      elapsedSec,
+      completionTokens,
+      totalTokens,
+      tokensPerSec: speed !== null && Number.isFinite(speed) && speed > 0 ? speed : null,
+    };
+  }
+
+  function renderPerformanceCard(it, common) {
+    const {
+      labelVal,
+      solving,
+      statusClass,
+      statusBadgeClass,
+      statusText,
+      riskClass,
+      riskHeaderBadge,
+    } = common;
+    const speedTitle =
+      "平均输出速度 = 输出 tokens ÷ 整题 Solver 墙钟耗时；耗时包含检索、工具调用和多轮 LLM，不是纯解码速度";
+    const formatDecimal = (value, digits, lowerBound) => {
+      if (value === null) return "—";
+      if (value < 10 ** -digits) return lowerBound;
+      return String(Number(value.toFixed(digits)));
+    };
+
+    let metrics;
+    let pendingNote = "";
+    if (it.status === "done") {
+      const perf = getDonePerformance(it);
+      const elapsed = perf ? formatDecimal(perf.elapsedSec, 3, "<0.001") : "—";
+      const speed = perf ? formatDecimal(perf.tokensPerSec, 2, "<0.01") : "—";
+      metrics = [
+        {
+          label: "平均输出速度",
+          value: speed === "—" ? "—" : `${speed} tok/s`,
+          note: perf && perf.tokensPerSec !== null ? "" : "暂无统计",
+          title: speedTitle,
+          primary: true,
+        },
+        { label: "整题耗时", value: elapsed === "—" ? "—" : `${elapsed} s` },
+        {
+          label: "输出 tokens",
+          value: perf && perf.completionTokens !== null ? String(perf.completionTokens) : "—",
+        },
+        {
+          label: "总 tokens",
+          value: perf && perf.totalTokens !== null ? String(perf.totalTokens) : "—",
+        },
+      ];
+    } else {
+      const queueValue = Number(it.queue_seq);
+      const queueSeq = Number.isInteger(queueValue) && queueValue > 0 ? `#${queueValue}` : "—";
+      metrics = [
+        { label: "平均输出速度", value: "—", note: "完成后统计", title: speedTitle, primary: true },
+        it.status === "queued"
+          ? {
+              label: "入队序号",
+              value: queueSeq,
+              title: "仅表示入队顺序，不是可靠队列位置；置顶和调度策略会改变实际执行顺序",
+            }
+          : { label: "当前状态", value: "求解中" },
+        { label: it.status === "queued" ? "当前状态" : "输出 tokens", value: it.status === "queued" ? "等待求解" : "—" },
+      ];
+      pendingNote = "本次求解完成后生成耗时与速度统计。";
+    }
+
+    const metricsHtml = metrics
+      .map(
+        (metric) => `
+          <div class="perf-metric ${metric.primary ? "perf-metric-primary" : ""}" title="${escapeHtml(metric.title || "")}">
+            <span class="perf-label">${escapeHtml(metric.label)}</span>
+            <strong class="perf-value">${escapeHtml(metric.value)}</strong>
+            ${metric.note ? `<span class="perf-note">${escapeHtml(metric.note)}</span>` : ""}
+          </div>`
+      )
+      .join("");
+
+    return `
+      <article class="card card-question card-performance ${statusClass} ${riskClass} ${state.selectedItemId === it.id ? "selected" : ""}" data-entry-kind="question" data-entry-id="${escapeHtml(it.id)}" data-select-item="${escapeHtml(it.id)}">
+        <div class="card-header">
+          <div class="card-header-left">
+            <span class="card-id">${escapeHtml(it.id)}</span>
+            ${labelVal ? `<span class="muted">原题号 ${escapeHtml(labelVal)}</span>` : ""}
+            <span class="badge ${statusBadgeClass}">${statusText}</span>
+            ${riskHeaderBadge}
+            ${renderItemSaveStatus(it.id)}
+          </div>
+        </div>
+        <div class="perf-metrics">${metricsHtml}</div>
+        ${pendingNote ? `<div class="muted">${pendingNote}</div>` : ""}
+        <div class="card-actions perf-actions">
+          ${renderItemSaveButton(it.id, solving)}
+          ${it.status === "queued" ? `<button class="btn btn-secondary btn-xs" data-prioritize-item="${escapeHtml(it.id)}">置顶优先</button>` : ""}
+          ${it.status === "done" ? `<button class="btn btn-secondary btn-xs" data-rerun-item="${escapeHtml(it.id)}">重算本题</button>` : ""}
+          <button class="btn btn-ghost btn-xs" data-inspect-item="${escapeHtml(it.id)}">查看详情</button>
+        </div>
+      </article>
+    `;
+  }
+
   function renderStream() {
     const d = state.data;
     const container = $("stream-list");
+    const previousScrollTop = container.scrollTop;
 
     const riskTab = $("filter-tab-risk");
     if (riskTab) {
@@ -98,6 +279,7 @@
     if (d.stream_order.length === 0) {
       container.innerHTML =
         '<div class="empty-state">上传试卷图片或 PDF 文件并点击「开始批量解析 / OCR」后，解析出的共享材料与题目会按连续流逐页出现；含图或复杂公式处可在右侧直接框选原图附加或 VLM 精识。</div>';
+      container.scrollTop = previousScrollTop;
       return;
     }
 
@@ -111,6 +293,7 @@
       if (entry.kind === "context") {
         const ctx = d.contexts[entry.id];
         if (!ctx) return;
+        if (state.filter === "queued" || state.filter === "done") return;
         const { total, stale, risky } = countBoundItems(ctx.id);
         if (state.filter === "stale" && stale === 0) return;
         if (state.filter === "risk" && risky === 0) return;
@@ -198,7 +381,6 @@
         if (!itemMatchesFilter(it)) return;
 
         const labelVal = dirty ? dirty.label : it.label;
-        const isDirty = Boolean(dirty);
         const solving = it.status === "solving";
 
         const statusClass = it.stale ? "status-stale" : `status-${it.status}`;
@@ -212,6 +394,29 @@
           ? "badge-danger"
           : "badge-neutral";
         const statusText = it.stale ? "材料已变更" : STATUS_LABELS[it.status] || it.status;
+        const riskClass = it.needs_review
+          ? it.risk_level === "high"
+            ? "risk-high"
+            : "risk-medium"
+          : "";
+        const riskHeaderBadge = it.needs_review
+          ? `<span class="badge ${it.risk_level === "high" ? "badge-danger" : "badge-warn"}" title="风险分 ${it.risk_score || 0}">${it.risk_level === "high" ? "高风险复核" : "建议复核"}</span>`
+          : "";
+
+        if (state.filter === "queued" || state.filter === "done") {
+          htmlParts.push(
+            renderPerformanceCard(it, {
+              labelVal,
+              solving,
+              statusClass,
+              statusBadgeClass,
+              statusText,
+              riskClass,
+              riskHeaderBadge,
+            })
+          );
+          return;
+        }
 
         const ctxOptions = [
           `<option value="" ${!it.context_id ? "selected" : ""}>独立题（无共享材料）</option>`,
@@ -255,14 +460,6 @@
 
         const defaultImgId =
           (it.source_image_ids && it.source_image_ids[0]) || state.selectedImageId || "";
-        const riskClass = it.needs_review
-          ? it.risk_level === "high"
-            ? "risk-high"
-            : "risk-medium"
-          : "";
-        const riskHeaderBadge = it.needs_review
-          ? `<span class="badge ${it.risk_level === "high" ? "badge-danger" : "badge-warn"}" title="风险分 ${it.risk_score || 0}">${it.risk_level === "high" ? "高风险复核" : "建议复核"}</span>`
-          : "";
 
         htmlParts.push(`
           <article class="card card-question ${statusClass} ${riskClass} ${state.selectedItemId === it.id ? "selected" : ""}" data-entry-kind="question" data-entry-id="${escapeHtml(it.id)}" data-select-item="${escapeHtml(it.id)}">
@@ -284,7 +481,7 @@
               <div class="card-header-right">
                 ${ansInline}
                 ${!solving ? `<button class="btn btn-secondary btn-xs" data-crop-for="question:${escapeHtml(it.id)}:${escapeHtml(defaultImgId)}" title="框选本题矩阵/小图附加或 VLM 精识">✂ 框选附图</button>` : ""}
-                ${isDirty ? '<span class="badge badge-warn">未保存</span>' : ""}
+                ${renderItemSaveStatus(it.id)}
               </div>
             </div>
             ${renderRiskFlagsBar(it)}
@@ -306,11 +503,7 @@
                       }</button>`
                     : ""
                 }
-                ${
-                  isDirty && !solving
-                    ? `<button class="btn btn-primary btn-xs" data-save-item="${escapeHtml(it.id)}">保存修改</button>`
-                    : ""
-                }
+                ${renderItemSaveButton(it.id, solving)}
                 ${
                   it.status === "queued" || it.status === "draft"
                     ? `<button class="btn btn-secondary btn-xs" data-prioritize-item="${escapeHtml(it.id)}">置顶优先</button>`
@@ -339,10 +532,12 @@
       ? htmlParts.join("")
       : '<div class="empty-state">当前筛选条件下暂无题目。</div>';
 
+    container.querySelectorAll("textarea.card-editor").forEach(autoSizeEditor);
+
     if (activeKey) {
       const target = container.querySelector(`[data-edit-key="${CSS.escape(activeKey)}"]`);
       if (target) {
-        target.focus();
+        target.focus({ preventScroll: true });
         if (selStart !== null && typeof target.setSelectionRange === "function") {
           try {
             target.setSelectionRange(selStart, selEnd ?? selStart);
@@ -350,6 +545,8 @@
         }
       }
     }
+
+    container.scrollTop = previousScrollTop;
   }
 
   function wireReviewEvents() {
@@ -431,6 +628,7 @@
     const streamList = $("stream-list");
     streamList.addEventListener("input", (e) => {
       const t = e.target;
+      if (t.matches("textarea.card-editor")) autoSizeEditor(t);
       if (t.dataset.ctxTitle || t.dataset.ctxContent) {
         const cid = t.dataset.ctxTitle || t.dataset.ctxContent;
         const base = state.data.contexts[cid];
@@ -440,11 +638,7 @@
         state.dirtyContexts.set(cid, prev);
       } else if (t.dataset.itemLabel || t.dataset.itemText) {
         const qid = t.dataset.itemLabel || t.dataset.itemText;
-        const base = state.data.items[qid];
-        const prev = state.dirtyItems.get(qid) || { label: base.label, text: base.text };
-        if (t.dataset.itemLabel) prev.label = t.value;
-        if (t.dataset.itemText) prev.text = t.value;
-        state.dirtyItems.set(qid, prev);
+        updateDirtyItem(qid, t.dataset.itemLabel ? { label: t.value } : { text: t.value });
       }
     });
 
@@ -603,8 +797,6 @@
           }
           if (btn.dataset.saveItem) {
             await saveDirtyItemIfNeeded(btn.dataset.saveItem);
-            const st = await api("GET", "/api/state");
-            applyState(st);
             showToast(`已保存 ${btn.dataset.saveItem}`);
             return;
           }
@@ -637,6 +829,7 @@
             return;
           }
           if (btn.dataset.delItem) {
+            await saveDirtyItemIfNeeded(btn.dataset.delItem);
             const resp = await api("DELETE", `/api/items/${encodeURIComponent(btn.dataset.delItem)}`);
             state.dirtyItems.delete(btn.dataset.delItem);
             applyState(resp.state);
@@ -694,8 +887,15 @@
         if (ui.renderInspector) ui.renderInspector();
       }
     });
+
+    window.addEventListener("pagehide", () => {
+      for (const qid of state.dirtyItems.keys()) {
+        saveDirtyItemIfNeeded(qid).catch(() => {});
+      }
+    });
   }
 
+  ui.renderItemSaveState = renderItemSaveState;
   ui.renderStream = renderStream;
   ui.wireReviewEvents = wireReviewEvents;
 })();

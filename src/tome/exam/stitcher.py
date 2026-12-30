@@ -14,6 +14,7 @@ from tome.ocr import (
     extract_numeric_label,
     is_pdf_upload,
     is_supported_upload_file,
+    reconcile_question_warnings,
     validate_question_block,
 )
 from tome.ocr.splitter import (
@@ -110,6 +111,51 @@ class StreamStitcher:
 
     def __init__(self, session: ExamSession) -> None:
         self._session = session
+
+    def refresh_question_review_locked(self) -> None:
+        """Refresh option warnings from the current question sequence."""
+        s = self._session
+        items: list[QuestionItem] = []
+        seen: set[str] = set()
+        for entry in s._stream_order:
+            if entry.kind != "question" or entry.id in seen:
+                continue
+            item = s._items.get(entry.id)
+            if item is not None:
+                items.append(item)
+                seen.add(entry.id)
+        for qid, item in s._items.items():
+            if qid not in seen:
+                items.append(item)
+                seen.add(qid)
+
+        observed_choice = [
+            bool(
+                parse_question(item.text).is_choice
+                or leading_option_letter(item.text)
+                or trailing_option_letters(item.text)
+            )
+            for item in items
+        ]
+        expect_choice = list(observed_choice)
+        start = 0
+        while start < len(items):
+            if observed_choice[start]:
+                start += 1
+                continue
+            end = start + 1
+            while end < len(items) and not observed_choice[end]:
+                end += 1
+            if start > 0 and end < len(items) and observed_choice[start - 1] and observed_choice[end]:
+                expect_choice[start:end] = [True] * (end - start)
+            start = end
+
+        for item, expected in zip(items, expect_choice):
+            item.parse_warnings = reconcile_question_warnings(
+                item.text,
+                item.parse_warnings,
+                expect_choice=expected,
+            )
 
     # ------------------------------------------------------------------
     # Image batch management

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
+import pytest
 
 from tests.helpers import (
     FakeServiceManager,
@@ -328,3 +329,615 @@ def test_integrated_web_api_doctor_state_and_static_assets(tmp_path: Path) -> No
             for js_path in sorted(_STATIC_DIR.glob("*.js")):
                 proc = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True)
                 assert proc.returncode == 0, f"node --check failed for {js_path.name}: {proc.stderr}"
+
+
+def test_review_stream_performance_cards_with_node() -> None:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("Node.js is not available for frontend rendering tests")
+
+    script = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+const [statePath, reviewPath] = process.argv.slice(1);
+const stream = {
+  innerHTML: "",
+  scrollTop: 41,
+  querySelectorAll() { return []; },
+  querySelector() { return null; },
+};
+const riskTab = { textContent: "", classList: { toggle() {} } };
+const document = {
+  activeElement: null,
+  getElementById(id) {
+    if (id === "stream-list") return stream;
+    if (id === "filter-tab-risk") return riskTab;
+    return null;
+  },
+};
+const sandbox = { window: {}, document, console, CSS: { escape: (s) => s } };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(statePath, "utf8"), sandbox);
+vm.runInContext(fs.readFileSync(reviewPath, "utf8"), sandbox);
+const { state, ui } = sandbox.window.TomeApp;
+
+function makeResult(elapsedSec, completionTokens, totalTokens, prefix = "SECRET_DONE") {
+  return {
+    pick: `${prefix}_PICK`,
+    answer: `${prefix}_ANSWER`,
+    reasoning: `${prefix}_REASONING`,
+    error: "",
+    elapsed_sec: elapsedSec,
+    usage: { completion_tokens: completionTokens, total_tokens: totalTokens },
+  };
+}
+
+function makeItem(id, status, extra = {}) {
+  return Object.assign({
+    id,
+    label: `LABEL_${id}`,
+    text: `SECRET_TEXT_${id}`,
+    status,
+    context_id: "C1",
+    binding_source: "auto",
+    source_image_ids: ["IMG1"],
+    parse_warnings: ["SECRET_PARSE_WARNING"],
+    crops: [],
+    needs_vision: false,
+    effective_crop_count: 0,
+    needs_review: false,
+    risk_level: "none",
+    risk_score: 0,
+    risk_flags: [],
+    stale: false,
+    result: null,
+    queue_seq: 0,
+  }, extra);
+}
+
+const oldResult = makeResult(99, 900, 1000, "SECRET_OLD");
+const items = {
+  Q1: makeItem("Q1", "queued", { queue_seq: 7, result: oldResult }),
+  Q2: makeItem("Q2", "solving", { queue_seq: 8, result: oldResult }),
+  Q3: makeItem("Q3", "done", {
+    result: makeResult(0.15, 20, 100),
+    needs_review: true,
+    risk_level: "high",
+    risk_score: 80,
+    risk_flags: [{ label: "SECRET_RISK_FLAG", detail: "SECRET_RISK_DETAIL", severity: "high" }],
+    stale: true,
+  }),
+  Q4: makeItem("Q4", "draft"),
+};
+const context = {
+  id: "C1",
+  title: "SECRET_CONTEXT_TITLE",
+  content: "SECRET_CONTEXT_BODY",
+  version: 1,
+  source_image_ids: ["IMG1"],
+  scope_range: null,
+  scope_count: 4,
+  is_global: false,
+  has_figure: false,
+  crops: [],
+};
+const baseData = { contexts: { C1: context }, risk_summary: { needs_review: 1, high: 1, medium: 0 } };
+
+function render(filter, itemSet = items, dirty = {}) {
+  state.filter = filter;
+  state.data = {
+    ...baseData,
+    items: itemSet,
+    stream_order: [
+      { kind: "context", id: "C1" },
+      ...Object.keys(itemSet).map((id) => ({ kind: "question", id })),
+    ],
+  };
+  state.selectedItemId = "Q3";
+  state.selectedTarget = null;
+  state.selectedImageId = null;
+  state.dirtyItems.clear();
+  state.itemSaveStates.clear();
+  for (const [id, value] of Object.entries(dirty)) state.dirtyItems.set(id, value);
+  state.dirtyContexts.clear();
+  stream.innerHTML = "";
+  stream.scrollTop = 41;
+  ui.renderStream();
+  assert.strictEqual(stream.scrollTop, 41, `${filter} should preserve scrollTop`);
+  return stream.innerHTML;
+}
+
+function card(html, id) {
+  const result = html.split("<article").find((part) => part.includes(`data-entry-id="${id}"`));
+  assert(result, `missing card ${id}`);
+  return result;
+}
+
+const queuedHtml = render("queued");
+assert(queuedHtml.includes('data-entry-id="Q1"'));
+assert(queuedHtml.includes('data-entry-id="Q2"'));
+assert(!queuedHtml.includes('data-entry-id="Q3"'));
+assert(!queuedHtml.includes('data-entry-id="Q4"'));
+assert(queuedHtml.includes("card-performance"));
+assert(queuedHtml.includes("#7"));
+assert(queuedHtml.includes("等待求解"));
+assert(queuedHtml.includes("求解中"));
+assert(queuedHtml.includes("完成后统计"));
+assert(queuedHtml.includes('data-prioritize-item="Q1"'));
+assert(!queuedHtml.includes('data-prioritize-item="Q2"'));
+assert(queuedHtml.includes('data-inspect-item="Q1"'));
+assert(queuedHtml.includes('data-inspect-item="Q2"'));
+assert(!queuedHtml.includes("data-rerun-item"));
+assert(!queuedHtml.includes("SECRET_"));
+assert(!queuedHtml.includes('data-entry-kind="context"'));
+assert(!queuedHtml.includes("card-editor"));
+assert(!queuedHtml.includes("data-item-ctx"));
+assert(!queuedHtml.includes("data-view-img"));
+assert(!queuedHtml.includes("data-crop-for"));
+assert(!queuedHtml.includes("data-split-item"));
+assert(!queuedHtml.includes("data-merge-up"));
+assert(!queuedHtml.includes("data-convert"));
+assert(!queuedHtml.includes("data-del-item"));
+
+const doneHtml = render("done");
+assert(doneHtml.includes('data-entry-id="Q3"'));
+assert(!doneHtml.includes('data-entry-id="Q1"'));
+assert(doneHtml.includes("133.33 tok/s"));
+assert(doneHtml.includes("0.15 s"));
+assert(doneHtml.includes(">20</strong>"));
+assert(doneHtml.includes(">100</strong>"));
+assert(doneHtml.includes("材料已变更"));
+assert(doneHtml.includes("高风险复核"));
+assert(doneHtml.includes('data-rerun-item="Q3"'));
+assert(doneHtml.includes('data-inspect-item="Q3"'));
+assert(doneHtml.includes('data-select-item="Q3"'));
+assert(!doneHtml.includes("data-prioritize-item"));
+assert(!doneHtml.includes("SECRET_"));
+assert(!doneHtml.includes("card-editor"));
+assert(!doneHtml.includes("data-item-ctx"));
+assert(!doneHtml.includes("data-crop-for"));
+
+const dirtyQueuedHtml = render("queued", items, {
+  Q1: { label: "DIRTY_Q1", text: "SECRET_DIRTY_Q1" },
+  Q2: { label: "DIRTY_Q2", text: "SECRET_DIRTY_Q2" },
+});
+assert(dirtyQueuedHtml.includes('data-save-item="Q1"'));
+assert(card(dirtyQueuedHtml, "Q1").includes("待自动保存"));
+assert(card(dirtyQueuedHtml, "Q1").includes("立即保存"));
+assert(card(dirtyQueuedHtml, "Q1").includes('data-item-save-status="Q1"'));
+assert(!dirtyQueuedHtml.includes('data-save-item="Q2"'));
+assert(!dirtyQueuedHtml.includes("SECRET_"));
+const dirtyDoneHtml = render("done", items, {
+  Q3: { label: "DIRTY_Q3", text: "SECRET_DIRTY_Q3" },
+});
+assert(dirtyDoneHtml.includes('data-save-item="Q3"'));
+assert(!dirtyDoneHtml.includes("SECRET_"));
+
+const edgeItems = {
+  E1: makeItem("E1", "done"),
+  E2: makeItem("E2", "done", { result: makeResult(2, 0, 15) }),
+  E3: makeItem("E3", "done", { result: makeResult(0, 10, 30) }),
+  E4: makeItem("E4", "done", { result: makeResult(-1, 10, 30) }),
+  E5: makeItem("E5", "done", { result: makeResult("bad", 10, 30) }),
+  E6: makeItem("E6", "done", { result: { elapsed_sec: 2, usage: { completion_tokens: 10 } } }),
+  E7: makeItem("E7", "done", { result: makeResult(0.0005, 1, 1) }),
+  E8: makeItem("E8", "done", { result: makeResult(200, 1, 1) }),
+  E9: makeItem("E9", "done", { result: makeResult(Infinity, 10, 30) }),
+  E10: makeItem("E10", "done", { result: { elapsed_sec: 2 } }),
+};
+const edgeHtml = render("done", edgeItems);
+assert(!edgeHtml.includes("NaN"));
+assert(!edgeHtml.includes("Infinity"));
+assert(!edgeHtml.includes("SECRET_"));
+assert(card(edgeHtml, "E1").includes("暂无统计"));
+assert(card(edgeHtml, "E2").includes(">2 s</strong>"));
+assert(card(edgeHtml, "E2").includes(">15</strong>"));
+assert(!card(edgeHtml, "E2").includes("tok/s</strong>"));
+assert(!card(edgeHtml, "E3").includes(">0 s</strong>"));
+assert(!card(edgeHtml, "E4").includes("-1"));
+assert(card(edgeHtml, "E6").includes("5 tok/s"));
+assert(card(edgeHtml, "E7").includes("&lt;0.001 s"));
+assert(card(edgeHtml, "E7").includes("2000 tok/s"));
+assert(card(edgeHtml, "E8").includes("&lt;0.01 tok/s"));
+assert(card(edgeHtml, "E10").includes(">2 s</strong>"));
+
+const allHtml = render("all");
+assert(!allHtml.includes("card-performance"));
+assert(allHtml.includes("SECRET_CONTEXT_TITLE"));
+assert(allHtml.includes("SECRET_TEXT_Q1"));
+assert(allHtml.includes("SECRET_DONE_PICK"));
+assert(allHtml.includes("SECRET_RISK_FLAG"));
+assert(allHtml.includes("card-editor"));
+assert(allHtml.includes("data-item-ctx"));
+assert(allHtml.includes("data-del-item"));
+
+const draftHtml = render("draft");
+assert(draftHtml.includes('data-entry-id="Q4"'));
+assert(draftHtml.includes('data-entry-kind="context"'));
+assert(draftHtml.includes('data-confirm-item="Q4"'));
+assert(!draftHtml.includes("card-performance"));
+const riskHtml = render("risk");
+assert(riskHtml.includes('data-entry-id="Q3"'));
+assert(riskHtml.includes("SECRET_RISK_DETAIL"));
+assert(!riskHtml.includes("card-performance"));
+const staleHtml = render("stale");
+assert(staleHtml.includes('data-entry-id="Q3"'));
+assert(staleHtml.includes('data-rerun-ctx="C1"'));
+assert(!staleHtml.includes("card-performance"));
+
+for (const filter of ["queued", "done"]) {
+  const emptyHtml = render(filter, { Q4: items.Q4 });
+  assert(emptyHtml.includes("当前筛选条件下暂无题目"));
+  assert(!emptyHtml.includes("card-performance"));
+  assert(!emptyHtml.includes("SECRET_CONTEXT_TITLE"));
+}
+state.filter = "done";
+state.data = { ...baseData, contexts: {}, items: {}, stream_order: [] };
+stream.scrollTop = 41;
+ui.renderStream();
+assert(stream.innerHTML.includes("上传试卷图片或 PDF 文件"));
+assert.strictEqual(stream.scrollTop, 41);
+"""
+
+    proc = subprocess.run(
+        [node_bin, "-e", script, str(_STATIC_DIR / "state.js"), str(_STATIC_DIR / "review.js")],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"review stream rendering failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_review_item_autosave_with_node() -> None:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("Node.js is not available for frontend autosave tests")
+
+    script = r"""
+(async () => {
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+const [statePath, reviewPath] = process.argv.slice(1);
+let now = 0;
+let nextTimerId = 1;
+const timers = new Map();
+function setTimeoutFake(fn, delay) {
+  const id = nextTimerId++;
+  timers.set(id, { fn, at: now + delay });
+  return id;
+}
+function clearTimeoutFake(id) {
+  timers.delete(id);
+}
+function tick(ms) {
+  const target = now + ms;
+  while (true) {
+    let selectedId = null;
+    let selectedAt = Infinity;
+    for (const [id, timer] of timers) {
+      if (timer.at <= target && timer.at < selectedAt) {
+        selectedId = id;
+        selectedAt = timer.at;
+      }
+    }
+    if (selectedId === null) break;
+    const timer = timers.get(selectedId);
+    timers.delete(selectedId);
+    now = selectedAt;
+    timer.fn();
+  }
+  now = target;
+}
+async function settle() {
+  for (let i = 0; i < 12; i += 1) await Promise.resolve();
+}
+
+class ClassList {
+  constructor(initial = "") { this.values = new Set(initial.split(/\s+/).filter(Boolean)); }
+  add(name) { this.values.add(name); }
+  remove(name) { this.values.delete(name); }
+  toggle(name, force) {
+    const enabled = force === undefined ? !this.values.has(name) : force;
+    if (enabled) this.values.add(name); else this.values.delete(name);
+  }
+  contains(name) { return this.values.has(name); }
+}
+function element(id) {
+  return {
+    id,
+    dataset: {},
+    listeners: {},
+    classList: new ClassList(),
+    innerHTML: "",
+    textContent: "",
+    title: "",
+    disabled: false,
+    scrollTop: 0,
+    addEventListener(type, fn) { this.listeners[type] = fn; },
+    appendChild() {},
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+  };
+}
+
+const stream = element("stream-list");
+const badges = new Map();
+const saveButtons = new Map();
+function badge(id) {
+  if (!badges.has(id)) badges.set(id, element(`badge-${id}`));
+  return badges.get(id);
+}
+function saveButton(id) {
+  if (!saveButtons.has(id)) {
+    const button = element(`save-${id}`);
+    button.classList.add("hidden");
+    saveButtons.set(id, button);
+  }
+  return saveButtons.get(id);
+}
+stream.querySelectorAll = (selector) => {
+  let match = selector.match(/^\[data-item-save-status="(.*)"\]$/);
+  if (match) return [badge(match[1])];
+  match = selector.match(/^\[data-save-item="(.*)"\]$/);
+  if (match) return [saveButton(match[1])];
+  return [];
+};
+const elements = new Map();
+const toast = element("toast");
+const document = {
+  activeElement: null,
+  getElementById(id) {
+    if (id === "stream-list") return stream;
+    if (id === "toast") return toast;
+    if (!elements.has(id)) elements.set(id, element(id));
+    return elements.get(id);
+  },
+  createElement() { return element("created"); },
+};
+const windowListeners = {};
+const window = { addEventListener(type, fn) { windowListeners[type] = fn; } };
+const requests = [];
+function fetchFake(path, opts) {
+  const request = {
+    path,
+    method: opts.method,
+    body: opts.body ? JSON.parse(opts.body) : null,
+  };
+  request.response = new Promise((resolve) => { request.resolve = resolve; });
+  requests.push(request);
+  return request.response;
+}
+function resolveJson(request, payload, ok = true, status = 200) {
+  request.resolve({ ok, status, text: async () => JSON.stringify(payload) });
+}
+function saveResponse(request, warnings = ["saved-warning"]) {
+  resolveJson(request, {
+    item: {
+      label: request.body.label.trim(),
+      text: request.body.text,
+      parse_warnings: warnings,
+    },
+    state: { items: { Q1: { text: "STALE_STATE_MUST_NOT_APPLY" } } },
+  });
+}
+
+const sandbox = {
+  window,
+  document,
+  console,
+  CSS: { escape: (s) => s },
+  FormData,
+  setTimeout: setTimeoutFake,
+  clearTimeout: clearTimeoutFake,
+  fetch: fetchFake,
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(statePath, "utf8"), sandbox);
+vm.runInContext(fs.readFileSync(reviewPath, "utf8"), sandbox);
+const app = window.TomeApp;
+const { state, ui } = app;
+
+function makeItem(id) {
+  return {
+    id,
+    label: `LABEL_${id}`,
+    text: `ORIGINAL_${id}`,
+    status: "draft",
+    context_id: null,
+    binding_source: "auto",
+    source_image_ids: [],
+    parse_warnings: [],
+    crops: [],
+    needs_vision: false,
+    effective_crop_count: 0,
+    needs_review: false,
+    risk_level: "none",
+    risk_score: 0,
+    risk_flags: [],
+    stale: false,
+    result: { pick: `PICK_${id}` },
+    queue_seq: 0,
+  };
+}
+const itemIds = ["Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8"];
+const items = Object.fromEntries(itemIds.map((id) => [id, makeItem(id)]));
+function snapshot() {
+  return {
+    phase: "idle",
+    solving_item_id: null,
+    items,
+    contexts: {},
+    images: [],
+    stream_order: itemIds.map((id) => ({ kind: "question", id })),
+    risk_summary: { needs_review: 0, high: 0, medium: 0 },
+  };
+}
+state.data = snapshot();
+ui.wireReviewEvents();
+
+function input(id, field, value) {
+  const target = {
+    dataset: field === "label" ? { itemLabel: id } : { itemText: id },
+    value,
+    style: {},
+    offsetHeight: 20,
+    clientHeight: 18,
+    scrollHeight: 40,
+    matches(selector) { return field === "text" && selector === "textarea.card-editor"; },
+  };
+  stream.listeners.input({ target });
+}
+function click(dataset) {
+  const button = {
+    dataset,
+    closest(selector) { return selector === "button" ? this : null; },
+  };
+  return stream.listeners.click({ target: button, stopPropagation() {} });
+}
+
+// First input updates the local controls without renderAll/renderStream; debounce sends latest values.
+input("Q1", "text", "v1");
+input("Q1", "label", "  01  ");
+input("Q1", "text", "v2");
+assert.strictEqual(state.dirtyItems.get("Q1").text, "v2");
+assert.strictEqual(badge("Q1").textContent, "待自动保存");
+assert.strictEqual(saveButton("Q1").classList.contains("hidden"), false);
+tick(799);
+assert.strictEqual(requests.length, 0);
+tick(1);
+assert.strictEqual(requests.length, 1);
+assert.strictEqual(requests[0].method, "PATCH");
+assert.strictEqual(requests[0].body.text, "v2");
+assert.strictEqual(requests[0].body.label, "  01  ");
+assert.strictEqual(badge("Q1").textContent, "保存中…");
+assert.strictEqual(saveButton("Q1").disabled, true);
+saveResponse(requests[0]);
+await settle();
+assert.strictEqual(state.dirtyItems.has("Q1"), false);
+assert.strictEqual(items.Q1.label, "01");
+assert.strictEqual(items.Q1.text, "v2");
+assert.strictEqual(items.Q1.parse_warnings[0], "saved-warning");
+assert.strictEqual(items.Q1.status, "draft");
+assert.strictEqual(items.Q1.result.pick, "PICK_Q1");
+assert.strictEqual(items.Q2.text, "ORIGINAL_Q2");
+assert.strictEqual(badge("Q1").textContent, "已保存");
+assert.strictEqual(saveButton("Q1").classList.contains("hidden"), true);
+tick(1500);
+assert.strictEqual(badge("Q1").className.includes("hidden"), true);
+
+// Manual save cancels the pending timer and does not issue the legacy GET /api/state.
+input("Q2", "text", "manual-save");
+const manualClick = click({ saveItem: "Q2" });
+assert.strictEqual(requests.length, 2);
+tick(800);
+assert.strictEqual(requests.length, 2);
+saveResponse(requests[1]);
+await manualClick;
+await settle();
+assert.strictEqual(requests.some((req) => req.method === "GET"), false);
+assert.strictEqual(state.dirtyItems.has("Q2"), false);
+
+// Edits made during a request are retained and drained serially; duplicate flush calls share one run.
+input("Q3", "text", "rev1");
+tick(800);
+const rev1Request = requests[2];
+input("Q3", "text", "rev2");
+tick(800);
+assert.strictEqual(requests.length, 3);
+const flush1 = app.saveDirtyItemIfNeeded("Q3");
+const flush2 = app.saveDirtyItemIfNeeded("Q3");
+assert.strictEqual(flush1, flush2);
+saveResponse(rev1Request);
+await settle();
+assert.strictEqual(requests.length, 4);
+assert.strictEqual(rev1Request.body.text, "rev1");
+assert.strictEqual(requests[3].body.text, "rev2");
+assert.strictEqual(state.dirtyItems.get("Q3").text, "rev2");
+saveResponse(requests[3]);
+await Promise.all([flush1, flush2]);
+assert.strictEqual(state.dirtyItems.has("Q3"), false);
+assert.strictEqual(items.Q3.text, "rev2");
+
+// A 409 preserves edits made while the failed request was in flight; retry sends the latest values.
+input("Q4", "text", "will-fail-1");
+tick(800);
+input("Q4", "text", "will-fail-2");
+resolveJson(requests[4], { detail: "题目正在求解中，暂不可编辑。" }, false, 409);
+await settle();
+assert.strictEqual(state.dirtyItems.get("Q4").text, "will-fail-2");
+assert.strictEqual(state.itemSaveStates.get("Q4").phase, "error");
+assert.strictEqual(badge("Q4").textContent, "保存失败");
+assert.strictEqual(saveButton("Q4").textContent, "重试保存");
+const retry = app.saveDirtyItemIfNeeded("Q4");
+assert.strictEqual(requests.length, 6);
+assert.strictEqual(requests[5].body.text, "will-fail-2");
+saveResponse(requests[5]);
+await retry;
+assert.strictEqual(state.dirtyItems.has("Q4"), false);
+
+// Different items have independent queues and failures.
+input("Q5", "text", "Q5-pending");
+tick(800);
+input("Q6", "text", "Q6-success");
+tick(800);
+assert.strictEqual(requests.length, 8);
+saveResponse(requests[7]);
+await settle();
+assert.strictEqual(state.dirtyItems.has("Q6"), false);
+assert.strictEqual(state.dirtyItems.get("Q5").text, "Q5-pending");
+resolveJson(requests[6], { detail: "offline" }, false, 409);
+await settle();
+assert.strictEqual(state.itemSaveStates.get("Q5").phase, "error");
+assert.strictEqual(state.dirtyItems.get("Q5").text, "Q5-pending");
+assert.strictEqual(state.dirtyItems.has("Q6"), false);
+
+// A structural action waits for the trailing save before issuing its POST.
+input("Q7", "text", "prioritize-rev1");
+tick(800);
+input("Q7", "text", "prioritize-rev2");
+const prioritizeClick = click({ prioritizeItem: "Q7" });
+await settle();
+assert.strictEqual(requests.length, 9);
+saveResponse(requests[8]);
+await settle();
+assert.strictEqual(requests.length, 10);
+assert.strictEqual(requests[9].body.text, "prioritize-rev2");
+saveResponse(requests[9]);
+await settle();
+assert.strictEqual(requests.length, 11);
+assert.strictEqual(requests[10].method, "POST");
+assert.strictEqual(requests[10].path, "/api/items/Q7/prioritize");
+resolveJson(requests[10], { state: snapshot() });
+await prioritizeClick;
+
+// pagehide flushes every remaining dirty item and reuses each queue without duplicate requests.
+const beforePagehide = requests.length;
+input("Q8", "text", "pagehide-save");
+windowListeners.pagehide();
+windowListeners.pagehide();
+assert.strictEqual(requests.length, beforePagehide + 2);
+const pagehideRequests = requests.slice(beforePagehide);
+assert.strictEqual(pagehideRequests.filter((req) => req.path === "/api/items/Q5").length, 1);
+assert.strictEqual(pagehideRequests.filter((req) => req.path === "/api/items/Q8").length, 1);
+for (const request of pagehideRequests) saveResponse(request);
+await settle();
+assert.strictEqual(state.dirtyItems.has("Q5"), false);
+assert.strictEqual(state.dirtyItems.has("Q8"), false);
+tick(5000);
+})().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});
+"""
+
+    proc = subprocess.run(
+        [node_bin, "-e", script, str(_STATIC_DIR / "state.js"), str(_STATIC_DIR / "review.js")],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"review item autosave failed:\n{proc.stdout}\n{proc.stderr}"

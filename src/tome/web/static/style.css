@@ -430,6 +430,7 @@ body {
 .stream-list {
   flex: 1;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 12px 14px 40px;
   display: flex;
   flex-direction: column;
@@ -500,6 +501,43 @@ body {
   font-size: 13px;
 }
 
+.card-performance {
+  gap: 10px;
+}
+.perf-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+.perf-metric {
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-alt);
+}
+.perf-metric-primary {
+  background: #f0f5ff;
+}
+.perf-label,
+.perf-note {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+}
+.perf-value {
+  display: block;
+  margin: 3px 0 2px;
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.perf-metric-primary .perf-value {
+  color: var(--primary);
+}
+.perf-actions {
+  justify-content: flex-end;
+}
+
 .label-input {
   width: 72px;
   padding: 2px 6px;
@@ -541,6 +579,7 @@ body {
   background: var(--surface);
   resize: vertical;
   tab-size: 4;
+  overflow-y: hidden;
 }
 .card-editor:focus {
   outline: none;

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sys
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Sequence
@@ -17,6 +19,8 @@ from tome.ocr import (
 from tome.services import ServiceError
 
 _RULE_STREAM_PARSERS = frozenset({"pymupdf_rules", "rapidocr_rules", "vlm_fallback_rules"})
+_WORKER_INITIAL_SHUTDOWN_SEC = 3.0
+_WORKER_FINAL_SHUTDOWN_SEC = 3.0
 
 from .exporter import compose_question_prompt
 from .models import ExamImage, QuestionItem, QuestionResultRecord
@@ -57,35 +61,88 @@ class ExamScheduler:
             name="tome-exam-solver",
             daemon=True,
         )
-        s._ocr_thread.start()
-        s._solver_thread.start()
+        try:
+            s._ocr_thread.start()
+            s._solver_thread.start()
+        except Exception:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
+
+    @staticmethod
+    def _close_quietly(close_fn: Callable[[], None] | None) -> None:
+        if close_fn is None:
+            return
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+    def _tracked_threads(self) -> list[threading.Thread]:
+        s = self._session
+        threads: list[threading.Thread] = []
+        for thread in (s._ocr_thread, s._solver_thread, s._transition_thread):
+            if (
+                thread is not None
+                and thread.ident is not None
+                and thread is not threading.current_thread()
+                and thread not in threads
+            ):
+                threads.append(thread)
+        return threads
+
+    def _join_tracked_threads(self, deadline: float) -> bool:
+        threads = self._tracked_threads()
+        for thread in threads:
+            if not thread.is_alive():
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                thread.join(timeout=remaining)
+        return not any(thread.is_alive() for thread in threads)
 
     def close(self) -> None:
         s = self._session
         s._stop_event.set()
+        if s._lock.acquire(timeout=0.5):
+            try:
+                s._ocr_cv.notify_all()
+                s._solver_cv.notify_all()
+            finally:
+                s._lock.release()
+
+        all_exited = self._join_tracked_threads(
+            time.monotonic() + _WORKER_INITIAL_SHUTDOWN_SEC
+        )
+        s.service_manager.stop_all_managed()
+        if not all_exited:
+            all_exited = self._join_tracked_threads(
+                time.monotonic() + _WORKER_FINAL_SHUTDOWN_SEC
+            )
+
+        if not all_exited:
+            alive = [thread.name for thread in self._tracked_threads() if thread.is_alive()]
+            print(
+                "[exam] warning: shutdown timed out; leaving in-process resources "
+                f"for active worker(s): {', '.join(alive)}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+
         with s._lock:
-            s._ocr_cv.notify_all()
-            s._solver_cv.notify_all()
-        s._ocr_thread.join(timeout=3.0)
-        s._solver_thread.join(timeout=3.0)
-        with s._lock:
-            for b in (s._ocr_backend, s._vlm_crop_backend):
-                if b is not None:
-                    try:
-                        b.close()
-                    except Exception:
-                        pass
+            for backend in (s._ocr_backend, s._vlm_crop_backend):
+                if backend is not None:
+                    self._close_quietly(backend.close)
             s._ocr_backend = None
             s._vlm_crop_backend = None
             if s._solver_close is not None:
-                try:
-                    s._solver_close()
-                except Exception:
-                    pass
+                self._close_quietly(s._solver_close)
                 s._solver_close = None
                 s._solver = None
                 s._solver_ready = False
-        s.service_manager.stop_all_managed()
 
     # ------------------------------------------------------------------
     # OCR backend selection & phase switching
@@ -198,6 +255,8 @@ class ExamScheduler:
         """Manually initiate transition to Solver phase (stops OCR GPU service, starts pure-text solver)."""
         s = self._session
         with s._lock:
+            if s._stop_event.is_set():
+                return s.snapshot()
             if s._phase in ("solving", "switching_to_solver"):
                 return s.snapshot()
             if s._phase == "ocr_running":
@@ -211,18 +270,24 @@ class ExamScheduler:
             s._phase_message = "正在切换至纯文本推理后端并预热知识库..."
             s._phase_error = ""
             s._persist_locked()
+            transition_thread = s._transition_thread
+            if transition_thread is None or not transition_thread.is_alive():
+                transition_thread = threading.Thread(
+                    target=self.run_transition_to_solver,
+                    name="tome-exam-switch-solver",
+                    daemon=True,
+                )
+                s._transition_thread = transition_thread
+                transition_thread.start()
         s._emit_snapshot()
-        threading.Thread(
-            target=self.run_transition_to_solver,
-            name="tome-exam-switch-solver",
-            daemon=True,
-        ).start()
         return s.snapshot()
 
     def trigger_switch_to_ocr(self) -> dict[str, Any]:
         """Explicitly pause solving (after current question completes) to run queued VLM OCR."""
         s = self._session
         with s._lock:
+            if s._stop_event.is_set():
+                return s.snapshot()
             pending = [
                 iid
                 for iid in s._image_order
@@ -472,19 +537,20 @@ class ExamScheduler:
             s._inference_lock.acquire()
         try:
             with s._lock:
-                if not s._solver_reload_pending:
+                if s._stop_event.is_set() or not s._solver_reload_pending:
                     return False
                 old_close = s._solver_close
                 s._solver_close = None
-            if old_close is not None:
-                try:
-                    old_close()
-                except Exception:
-                    pass
+            self._close_quietly(old_close)
+            if s._stop_event.is_set():
+                return False
             new_text_solver, new_vision_solver, new_close = self.unpack_solver_factory_result(
                 s._solver_factory()
             )
             with s._lock:
+                if s._stop_event.is_set():
+                    self._close_quietly(new_close)
+                    return False
                 s._solver = new_text_solver
                 s._vision_solver = new_vision_solver
                 s._solver_close = new_close
@@ -492,6 +558,8 @@ class ExamScheduler:
                 s._solver_reload_pending = False
             return True
         except Exception as exc:
+            if s._stop_event.is_set():
+                return False
             with s._lock:
                 s._solver = None
                 s._vision_solver = None
@@ -510,6 +578,8 @@ class ExamScheduler:
 
     def ensure_ocr_backend_object_locked(self) -> OCRBackend:
         s = self._session
+        if s._stop_event.is_set():
+            raise RuntimeError("会话正在关闭，无法创建 OCR 后端。")
         if (
             not s._ocr_reload_pending
             and s._ocr_backend is not None
@@ -517,11 +587,11 @@ class ExamScheduler:
         ):
             return s._ocr_backend
         if s._ocr_backend is not None:
-            try:
-                s._ocr_backend.close()
-            except Exception:
-                pass
+            self._close_quietly(s._ocr_backend.close)
         backend = s._ocr_factory(s._ocr_backend_name)
+        if s._stop_event.is_set():
+            self._close_quietly(backend.close)
+            raise RuntimeError("会话正在关闭，无法创建 OCR 后端。")
         s._ocr_backend = backend
         s._ocr_backend_kind = s._ocr_backend_name
         s._ocr_reload_pending = False
@@ -529,18 +599,21 @@ class ExamScheduler:
 
     def ensure_vlm_crop_backend_locked(self) -> OCRBackend:
         s = self._session
+        if s._stop_event.is_set():
+            raise RuntimeError("会话正在关闭，无法创建 OCR 后端。")
         if s._vlm_crop_reload_pending:
             if s._vlm_crop_backend is not None:
-                try:
-                    s._vlm_crop_backend.close()
-                except Exception:
-                    pass
+                self._close_quietly(s._vlm_crop_backend.close)
                 s._vlm_crop_backend = None
             s._vlm_crop_reload_pending = False
         if not s._ocr_reload_pending and s._ocr_backend is not None and s._ocr_backend_kind == "vlm":
             return s._ocr_backend
         if s._vlm_crop_backend is None:
-            s._vlm_crop_backend = s._ocr_factory("vlm")
+            backend = s._ocr_factory("vlm")
+            if s._stop_event.is_set():
+                self._close_quietly(backend.close)
+                raise RuntimeError("会话正在关闭，无法创建 OCR 后端。")
+            s._vlm_crop_backend = backend
         return s._vlm_crop_backend
 
     def ocr_crop_region(
@@ -632,8 +705,12 @@ class ExamScheduler:
     def run_transition_to_solver(self) -> None:
         """Stop conflicting GPU OCR service, start text or vision solver service, and warm up TomeSolver."""
         s = self._session
+        if s._stop_event.is_set():
+            return
         try:
             with s._lock:
+                if s._stop_event.is_set():
+                    return
                 queued = [it for it in s._items.values() if it.status == "queued"]
                 if queued:
                     initial_needs_vision = all(it.needs_vision(s._contexts) for it in queued)
@@ -644,9 +721,13 @@ class ExamScheduler:
                 ocr_excl = s._ocr_backend.exclusive_gpu if s._ocr_backend is not None else False
             if ocr_svc and ocr_excl and ocr_svc != target_svc and s.service_manager.has_service(ocr_svc):
                 s.service_manager.stop_service(ocr_svc)
+            if s._stop_event.is_set():
+                return
 
             if target_svc and s.service_manager.has_service(target_svc):
                 s.service_manager.switch_to(target_svc)
+                if s._stop_event.is_set():
+                    return
                 with s._lock:
                     s._active_solver_service = target_svc
 
@@ -654,16 +735,23 @@ class ExamScheduler:
             with s._lock:
                 need_solver = s._solver is None
             if need_solver:
+                if s._stop_event.is_set():
+                    return
                 text_solver, vision_solver, close_fn = self.unpack_solver_factory_result(
                     s._solver_factory()
                 )
                 with s._lock:
+                    if s._stop_event.is_set():
+                        self._close_quietly(close_fn)
+                        return
                     s._solver = text_solver
                     s._vision_solver = vision_solver
                     s._solver_close = close_fn
                     s._solver_ready = True
 
             with s._lock:
+                if s._stop_event.is_set():
+                    return
                 s._solver_ready = True
                 if s._phase == "switching_to_solver":
                     s._phase = "solving"
@@ -677,12 +765,15 @@ class ExamScheduler:
                 s._persist_locked()
                 s._solver_cv.notify_all()
         except Exception as exc:
+            if s._stop_event.is_set():
+                return
             with s._lock:
                 s._phase = "error"
                 s._phase_error = str(exc)
                 s._phase_message = "切换推理后端失败，请检查配置或日志后重试。"
                 s._persist_locked()
-        s._emit_snapshot()
+        if not s._stop_event.is_set():
+            s._emit_snapshot()
 
     # ------------------------------------------------------------------
     # Background worker loops (OCR & Solver)
@@ -740,6 +831,12 @@ class ExamScheduler:
                 )
                 idx += 1
 
+    def _flush_pending_drafts_for_shutdown_locked(self, pending_drafts: list[PageDraft]) -> None:
+        s = self._session
+        if pending_drafts:
+            self._flush_pending_drafts_locked(pending_drafts)
+        s._persist_locked()
+
     def ocr_worker_loop(self) -> None:
         s = self._session
         pending_drafts: list[PageDraft] = []
@@ -769,9 +866,7 @@ class ExamScheduler:
                     s._ocr_cv.wait(timeout=0.5)
 
                 if s._stop_event.is_set():
-                    if pending_drafts:
-                        self._flush_pending_drafts_locked(pending_drafts)
-                        s._persist_locked()
+                    self._flush_pending_drafts_for_shutdown_locked(pending_drafts)
                     return
 
                 img = s._images[next_img_id]
@@ -809,6 +904,9 @@ class ExamScheduler:
 
                 if draft is None:
                     with s._lock:
+                        if s._stop_event.is_set():
+                            self._flush_pending_drafts_for_shutdown_locked(pending_drafts)
+                            return
                         backend = self.ensure_ocr_backend_object_locked()
                         service_name = backend.service_name
                         exclusive_gpu = backend.exclusive_gpu
@@ -831,11 +929,23 @@ class ExamScheduler:
                     if requeued_for_switch:
                         s._emit_snapshot()
                         continue
+                    if s._stop_event.is_set():
+                        with s._lock:
+                            self._flush_pending_drafts_for_shutdown_locked(pending_drafts)
+                        return
 
                     if service_name and s.service_manager.has_service(service_name):
                         s.service_manager.switch_to(service_name)
+                    if s._stop_event.is_set():
+                        with s._lock:
+                            self._flush_pending_drafts_for_shutdown_locked(pending_drafts)
+                        return
                     draft = backend.recognize(img_path, image_id=next_img_id)
             except (ServiceError, OcrError, Exception) as exc:
+                if s._stop_event.is_set():
+                    with s._lock:
+                        self._flush_pending_drafts_for_shutdown_locked(pending_drafts)
+                    return
                 with s._lock:
                     if pending_drafts:
                         self._flush_pending_drafts_locked(pending_drafts)
@@ -885,11 +995,14 @@ class ExamScheduler:
                     else:
                         s._phase = "idle"
                         s._phase_message = "全部页面解析 / OCR 完成，可手动启动推理。"
+                if s._stop_event.is_set():
+                    self._flush_pending_drafts_for_shutdown_locked(pending_drafts)
+                    return
                 s._persist_locked()
 
             s._emit_snapshot()
 
-            if should_auto_switch:
+            if should_auto_switch and not s._stop_event.is_set():
                 self.run_transition_to_solver()
 
     def pick_next_queued_item_locked(self) -> str | None:
@@ -1091,6 +1204,8 @@ class ExamScheduler:
 
             if need_reload:
                 self.reload_solver_if_pending(non_blocking=False)
+                if s._stop_event.is_set():
+                    return
 
             with s._solver_cv:
                 if s._stop_event.is_set():
@@ -1108,6 +1223,8 @@ class ExamScheduler:
 
             try:
                 with s._inference_lock:
+                    if s._stop_event.is_set():
+                        return
                     if target_svc and target_svc != current_svc and s.service_manager.has_service(target_svc):
                         with s._lock:
                             s._phase_message = (
@@ -1117,10 +1234,14 @@ class ExamScheduler:
                             )
                         s._emit_snapshot()
                         s.service_manager.switch_to(target_svc)
+                        if s._stop_event.is_set():
+                            return
                         with s._lock:
                             s._active_solver_service = target_svc
                             s._phase_message = f"正在使用 {target_svc} 逐题推理..."
                         s._emit_snapshot()
+                    if s._stop_event.is_set():
+                        return
 
                     send_images = crop_paths if item_needs_vision else []
                     solve_kwargs: dict[str, Any] = {
@@ -1151,6 +1272,8 @@ class ExamScheduler:
                 record.apply_risk_assessment(assessment, diagnostics=diagnostics)
                 status_after = "done"
             except Exception as exc:
+                if s._stop_event.is_set():
+                    return
                 err_msg = f"{type(exc).__name__}: {exc}"
                 err_payload = {"status": "error", "error": err_msg}
                 diagnostics = extract_solve_diagnostics(err_payload)
@@ -1171,6 +1294,8 @@ class ExamScheduler:
                     crop_ids_snapshot=turn["crop_ids_snapshot"],
                 )
 
+            if s._stop_event.is_set():
+                return
             if item_snapshot is not None:
                 s._broadcast(
                     {

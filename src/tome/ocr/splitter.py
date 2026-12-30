@@ -54,6 +54,13 @@ _MATH_MATRIX_WARNING = (
     "检测到多行数学矩阵或复杂公式排版，纯文本提取可能存在行列错位，"
     "建议在右侧「原图对照」核对并框选附图或执行局部 VLM 精识"
 )
+_MISSING_CHOICE_OPTIONS_WARNING = "未检测到完整选择题选项（A/B/...），可能跨页截断或需人工补充"
+_MISSING_OPTION_WARNING_PREFIXES = (
+    "未检测到完整选择题选项",
+    "未检测到完整选项",
+    "题目选项不完整",
+    "页尾片段未含完整选项",
+)
 _CONTEXT_LEADIN_RE = re.compile(
     r"^\s*(?:请?阅读(?:以下|下面|下列|如下)|根据(?:以下|下面|下列|如下)|"
     r"(?:以下|下面|下列|如下)(?:代码|材料|资料|片段|核函数|程序|图表)|"
@@ -282,17 +289,56 @@ def extract_question_label(text: str) -> str:
     return (m.group(1) or m.group(2) or m.group(3) or "").strip()
 
 
-def validate_question_block(text: str) -> list[str]:
+def _is_missing_option_warning(warning: str) -> bool:
+    return warning.startswith(_MISSING_OPTION_WARNING_PREFIXES)
+
+
+def _is_question_validation_warning(warning: str) -> bool:
+    return (
+        _is_missing_option_warning(warning)
+        or warning.startswith("仅检测到 ")
+        or warning == _MATH_MATRIX_WARNING
+    )
+
+
+def validate_question_block(text: str, *, expect_choice: bool = True) -> list[str]:
     """Return non-fatal UI warnings for a question draft block."""
     warnings: list[str] = []
     parsed = parse_question(text)
     if not parsed.is_choice:
-        warnings.append("未检测到完整选择题选项（A/B/...），可能跨页截断或需人工补充")
+        if expect_choice:
+            warnings.append(_MISSING_CHOICE_OPTIONS_WARNING)
     elif len(parsed.options) < 3:
         warnings.append(f"仅检测到 {len(parsed.options)} 个选项（{parsed.labels}），请核对是否漏识别")
     if has_math_matrix_cue(text):
         warnings.append(_MATH_MATRIX_WARNING)
     return warnings
+
+
+def reconcile_question_warnings(
+    text: str,
+    existing_warnings: Sequence[str],
+    *,
+    expect_choice: bool,
+) -> list[str]:
+    """Rebuild content-derived warnings while preserving structural and custom warnings."""
+    if not text.strip():
+        return []
+    existing = [str(w) for w in existing_warnings if str(w).strip()]
+    preserved = [w for w in existing if not _is_question_validation_warning(w)]
+    parsed = parse_question(text)
+    fresh = validate_question_block(text, expect_choice=expect_choice)
+    if expect_choice and not parsed.is_choice:
+        specific = [
+            w
+            for w in existing
+            if _is_missing_option_warning(w) and w != _MISSING_CHOICE_OPTIONS_WARNING
+        ]
+        if specific:
+            preserved.extend(specific)
+            fresh = [w for w in fresh if w != _MISSING_CHOICE_OPTIONS_WARNING]
+    preserved.extend(fresh)
+    return list(dict.fromkeys(preserved))
 
 
 @dataclass
