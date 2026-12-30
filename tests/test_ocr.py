@@ -25,6 +25,7 @@ from tome.ocr import (
     ensure_cpu_ocr_installed,
     extract_context_scope,
     extract_pdf_page_draft,
+    has_math_matrix_cue,
     has_section_break,
     inspect_pdf_page,
     is_pdf_upload,
@@ -34,6 +35,7 @@ from tome.ocr import (
     reconstruct_lines_from_boxes,
     render_and_probe_pdf,
     split_page_text,
+    split_pages_text,
 )
 
 
@@ -821,3 +823,192 @@ def test_pdf_gpu_mock_exam_reference_if_present() -> None:
         b.kind == "context" and ("CFG" in b.text or "控制流图" in b.text)
         for b in draft1.blocks
     )
+
+    # Continuous split across the 12 question pages yields all 50 numbered questions without truncation.
+    pages = [(f"img_{p.page_index + 1:03d}", p.probe.text) for p in rendered[:12]]
+    blocks = split_pages_text(pages)
+    qs = [b for b in blocks if b.kind == "question"]
+    ctxs = [b for b in blocks if b.kind == "context"]
+    assert len(ctxs) == 7
+    assert [q.label for q in qs] == [str(n) for n in range(1, 51)]
+    q9 = qs[8]
+    assert "for (int iter" in q9.text and "51.56%" in q9.text
+    assert q9.warnings == []
+    q27 = qs[26]
+    assert "D." in q27.text and q27.warnings == []
+    q28 = qs[27]
+    assert q28.has_figure is True
+    assert any("矩阵" in w for w in q28.warnings)
+
+
+def test_split_pages_text_cross_page_continuations_and_source_tracking() -> None:
+    p1 = """\
+《测试试卷》模拟试卷  共50题
+
+【参考材料一】控制流图（CFG）（适用于第4–5 题）
+某核函数经基本块划分后得到如下有向控制流图。
+
+4. 统计该控制流图的边总数，正确的是（ ）。
+A. 共13 条边
+
+第1 页/ 共4 页
+"""
+    p2 = """\
+《测试试卷》模拟试卷  共50题
+
+B. 共12 条边
+C. 共11 条边
+D. 共10 条边
+
+5. 题干在页尾被中途截断（此处 x =
+
+第2 页/ 共4 页
+"""
+    p3 = """\
+《测试试卷》模拟试卷  共50题
+
+blockIdx.x * 32 + tx）进行对比，结果为（ ）。
+A. 1 次事务
+B. 4 次事务
+C. 8 次事务
+D. 32 次事务
+
+6. 题干完全在页尾，四个选项全部在下一页，说法准确的是（ ）。
+
+第3 页/ 共4 页
+"""
+    p4 = """\
+《测试试卷》模拟试卷  共50题
+
+A. 选项一
+B. 选项二
+C. 选项三
+D. 选项四
+
+第4 页/ 共4 页
+"""
+    blocks = split_pages_text(
+        [("img_001", p1), ("img_002", p2), ("img_003", p3), ("img_004", p4)]
+    )
+    assert [(b.kind, b.label) for b in blocks] == [
+        ("context", "【参考材料一】控制流图（CFG）（适用于第4–5 题）"),
+        ("question", "4"),
+        ("question", "5"),
+        ("question", "6"),
+    ]
+    assert blocks[0].source_image_ids == ["img_001"]
+    assert "4. 统计" not in blocks[0].text
+    assert blocks[1].source_image_ids == ["img_001", "img_002"]
+    assert "A. 共13" in blocks[1].text and "D. 共10" in blocks[1].text
+    assert blocks[1].warnings == []
+    assert blocks[2].source_image_ids == ["img_002", "img_003"]
+    assert "blockIdx.x * 32 + tx" in blocks[2].text and "D. 32 次事务" in blocks[2].text
+    assert blocks[2].warnings == []
+    assert blocks[3].source_image_ids == ["img_003", "img_004"]
+    assert "A. 选项一" in blocks[3].text and "D. 选项四" in blocks[3].text
+    assert blocks[3].warnings == []
+
+
+def test_rule_splitter_keeps_embedded_code_inside_numbered_question() -> None:
+    raw_plain = """\
+9. 一个包含32 个线程的Warp 执行如下循环片段，且线程k 执行k + 1 次迭代：
+for (int iter = 0; iter <= (threadIdx.x & 31); ++iter) {
+    val = fmaf(val, a, b);
+}
+
+在标准SIMT 锁步执行模式下，执行完该循环体时该Warp 的SIMD 利用率约为（ ）。
+A. 25.00%
+B. 50.00%
+C. 51.56%
+D. 62.50%
+"""
+    draft = split_page_text(raw_plain, image_id="img_002")
+    assert len(draft.blocks) == 1
+    assert draft.blocks[0].kind == "question"
+    assert draft.blocks[0].label == "9"
+    assert "for (int iter = 0;" in draft.blocks[0].text
+    assert "D. 62.50%" in draft.blocks[0].text
+    assert draft.blocks[0].warnings == []
+
+    raw_fenced = """\
+10. 考察如下代码片段：
+```c
+for (int i = 0; i < 32; ++i) {
+    acc += a[i];
+}
+```
+
+该循环的访存模式为（ ）。
+A. 合并访存
+B. 跨步访存
+C. 广播访存
+D. 随机访存
+"""
+    draft2 = split_page_text(raw_fenced, image_id="img_002")
+    assert len(draft2.blocks) == 1
+    assert draft2.blocks[0].kind == "question"
+    assert draft2.blocks[0].label == "10"
+
+
+def test_rule_splitter_option_continuation_starting_with_else_or_type_keyword() -> None:
+    raw = """\
+27. 考察右下角线程块的控制流发散情况，下列判断准确的是（ ）。
+A. 全部8 个Warp 均发生控制流发散
+B. 仅Warp 0 发生控制流发散（16 线程走if、16 线程走else），其余Warp 1–7 全部32 个线程一致走
+else 分支，不发散
+C. Warp 0 与Warp 1 发生发散，且使用
+int 型变量保存结果
+D. 全部8 个Warp 均不发生发散
+"""
+    draft = split_page_text(raw, image_id="img_006")
+    assert len(draft.blocks) == 1
+    assert draft.blocks[0].kind == "question"
+    assert draft.blocks[0].label == "27"
+    assert "else 分支，不发散" in draft.blocks[0].text
+    assert "D. 全部8 个Warp 均不发生发散" in draft.blocks[0].text
+    assert draft.blocks[0].warnings == []
+
+
+def test_context_scope_enumerated_and_prefixed_ranges() -> None:
+    assert extract_context_scope(
+        "注：以上分块矩阵乘法核函数及调用参数供第22、23、24、25、26、27 题共用。"
+    ) == ((22, 27), None)
+    assert extract_context_scope(
+        "根据上述分块矩阵转置代码，回答下面4 道小题（题39–42）："
+    ) == ((39, 42), 4)
+    # Non-consecutive list should not fabricate a continuous range.
+    assert extract_context_scope("参考第1、3、5 题") == (None, None)
+
+
+def test_pdf_inline_matrix_row_ordering_and_matrix_warning() -> None:
+    from tome.ocr.pdf import _PdfLine, _reconstruct_rows
+
+    items = [
+        _PdfLine(58.0, 629.0, 210.0, 640.0, "D. 全部8 个Warp 均不发生发散"),
+        _PdfLine(246.0, 644.5, 255.0, 654.5, "\uf8eb"),
+        _PdfLine(290.0, 644.5, 299.0, 654.5, "\uf8f6"),
+        _PdfLine(142.0, 650.5, 150.0, 660.4, "("),
+        _PdfLine(200.0, 650.5, 208.0, 660.4, ")"),
+        _PdfLine(259.0, 655.1, 286.0, 663.9, "1  5"),
+        _PdfLine(56.7, 666.7, 139.6, 677.9, "28. 已知矩阵A ="),
+        _PdfLine(211.8, 666.7, 243.6, 677.4, "与B ="),
+        _PdfLine(290.6, 666.7, 540.0, 678.4, "\uf8f8，计算矩阵乘积P = AB。"),
+        _PdfLine(58.0, 700.0, 200.0, 711.0, "A. 11"),
+        _PdfLine(58.0, 714.0, 200.0, 725.0, "B. 17"),
+        _PdfLine(58.0, 728.0, 200.0, 739.0, "C. 19"),
+        _PdfLine(58.0, 742.0, 200.0, 753.0, "D. 22"),
+    ]
+    reconstructed = _reconstruct_rows(items)
+    idx_d = reconstructed.index("D. 全部8 个Warp")
+    idx_28 = reconstructed.index("28. 已知矩阵A =")
+    idx_pua = reconstructed.index("\uf8eb")
+    assert idx_d < idx_28 < idx_pua
+    assert has_math_matrix_cue(reconstructed) is True
+
+    draft = split_page_text("27. 前一题？\nA. 1\nB. 2\nC. 3\n" + reconstructed, image_id="img_006")
+    assert len(draft.blocks) == 2
+    assert draft.blocks[0].label == "27"
+    assert "\uf8eb" not in draft.blocks[0].text
+    assert draft.blocks[1].label == "28"
+    assert draft.blocks[1].has_figure is True
+    assert any("矩阵" in w for w in draft.blocks[1].warnings)

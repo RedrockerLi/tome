@@ -1146,3 +1146,248 @@ def test_encrypted_pdf_decrypted_persisted_and_resumed_without_password(tmp_path
         assert rsnap["images"][0]["backend"] == "pdf_text"
     finally:
         resumed.close()
+
+
+def test_continuous_multi_page_pdf_and_ocr_batch_splitting(tmp_path: Path) -> None:
+    """Multi-page PDF + scanned OCR page in one batch splits continuously across page breaks."""
+    from tome.ocr import split_page_text
+
+    # Page 1: text PDF ending mid-question with stem + option A only.
+    # Page 2: scanned image (falls back to CPU OCR) continuing B/C/D and ending mid-stem of Q2.
+    # Page 3: text PDF continuing Q2 stem + A/B/C/D and full stem of Q3.
+    # Page 4: text PDF containing Q3 options A/B/C/D.
+    doc = pymupdf.open()
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_text(
+        (50, 72),
+        "Material 1: Shared GPU hardware assumptions for Questions 1 to 2.\n"
+        "Warp size is 32 threads and each shared memory bank is 4 bytes wide.\n\n"
+        "1. First cross-page question stem starting on page 1?\n"
+        "A. Option A on page 1\n",
+        fontsize=11,
+    )
+    p2 = doc.new_page(width=595, height=842)
+    # Full-page opaque raster image with no text -> triggers OCR fallback.
+    p2.insert_image(p2.rect, stream=_png_bytes(size=(300, 400)))
+    p3 = doc.new_page(width=595, height=842)
+    p3.insert_text(
+        (50, 72),
+        "continued stem on page 3, what is the bank conflict degree?\n"
+        "A. 1-way\n"
+        "B. 2-way\n"
+        "C. 4-way\n"
+        "D. 8-way\n\n"
+        "3. Standalone question whose stem ends at page 3 bottom?\n",
+        fontsize=11,
+    )
+    p4 = doc.new_page(width=595, height=842)
+    p4.insert_text(
+        (50, 72),
+        "A. First choice on page 4\n"
+        "B. Second choice on page 4\n"
+        "C. Third choice on page 4\n"
+        "D. Fourth choice on page 4\n",
+        fontsize=11,
+    )
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    class _RuleCpuFallbackOcr:
+        name = "cpu"
+        service_name = ""
+        exclusive_gpu = False
+
+        def recognize(self, _image_path: Path, *, image_id: str) -> PageDraft:
+            return split_page_text(
+                "B. Option B from OCR page 2\n"
+                "C. Option C from OCR page 2\n"
+                "D. Option D from OCR page 2\n\n"
+                "2. Second question stem starting on OCR page 2 and",
+                image_id=image_id,
+                backend="cpu",
+                parser="rapidocr_rules",
+            )
+
+        def close(self) -> None:
+            pass
+
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_continuous"),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: _RuleCpuFallbackOcr(),
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+    )
+    try:
+        added = session.add_images([("continuous.pdf", pdf_bytes)])
+        assert len(added) == 4
+        assert [im["pdf_has_text"] for im in added] == [True, False, True, True]
+
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["counts"]["images_done"] == 4)
+
+        snap = session.snapshot()
+        assert [(e["kind"], e["id"]) for e in snap["stream_order"]] == [
+            ("context", "C1"),
+            ("question", "Q1"),
+            ("question", "Q2"),
+            ("question", "Q3"),
+        ]
+        items = snap["items"]
+        assert items["Q1"]["label"] == "1"
+        assert items["Q1"]["context_id"] == "C1"
+        assert items["Q1"]["source_image_ids"] == ["img_001", "img_002"]
+        assert "Option A on page 1" in items["Q1"]["text"]
+        assert "Option D from OCR page 2" in items["Q1"]["text"]
+        assert items["Q1"]["parse_warnings"] == []
+
+        assert items["Q2"]["label"] == "2"
+        assert items["Q2"]["context_id"] == "C1"
+        assert items["Q2"]["source_image_ids"] == ["img_002", "img_003"]
+        assert "continued stem on page 3" in items["Q2"]["text"]
+        assert "D. 8-way" in items["Q2"]["text"]
+        assert items["Q2"]["parse_warnings"] == []
+
+        assert items["Q3"]["label"] == "3"
+        assert items["Q3"]["context_id"] is None
+        assert items["Q3"]["source_image_ids"] == ["img_003", "img_004"]
+        assert "D. Fourth choice on page 4" in items["Q3"]["text"]
+        assert items["Q3"]["parse_warnings"] == []
+    finally:
+        session.close()
+
+
+def test_incremental_batch_and_vlm_cross_page_stitching(tmp_path: Path) -> None:
+    """Separately uploaded batches and VLM structured blocks stitch stem-only & context continuations."""
+    ocr = _FakeOcrBackend(
+        {
+            "p1": [
+                DraftBlock(kind="context", label="代码一", text="int a = 1;"),
+            ],
+            "p2": [
+                DraftBlock(kind="context", label="", text="int b = 2;"),
+                DraftBlock(kind="question", label="41", text="41. 题干前半段（此处 x ="),
+            ],
+            "p3": [
+                DraftBlock(
+                    kind="question",
+                    label="",
+                    text="blockIdx.x * 32 + tx）结论是？\nA. 1\nB. 2\nC. 3\nD. 4",
+                ),
+                DraftBlock(kind="question", label="48", text="48. 题干在页尾，选项全在下一页？"),
+            ],
+            "p4": [
+                DraftBlock(kind="question", label="", text="A. 一\nB. 二\nC. 三\nD. 四"),
+            ],
+        },
+        service_name="",
+    )
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_inc_stitch"),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: ocr,
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+    )
+    try:
+        raw = _png_bytes()
+        session.add_images([("p1.png", raw), ("p2.png", raw)])
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["counts"]["images_done"] == 2)
+
+        session.add_images([("p3.png", raw), ("p4.png", raw)])
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["counts"]["images_done"] == 4)
+
+        snap = session.snapshot()
+        assert [(e["kind"], e["id"]) for e in snap["stream_order"]] == [
+            ("context", "C1"),
+            ("question", "Q1"),
+            ("question", "Q2"),
+        ]
+        assert "int a = 1;" in snap["contexts"]["C1"]["content"]
+        assert "int b = 2;" in snap["contexts"]["C1"]["content"]
+        assert snap["contexts"]["C1"]["source_image_ids"] == ["img_001", "img_002"]
+
+        q1 = snap["items"]["Q1"]
+        assert q1["label"] == "41"
+        assert "blockIdx.x * 32 + tx" in q1["text"] and "D. 4" in q1["text"]
+        assert q1["source_image_ids"] == ["img_002", "img_003"]
+        assert q1["parse_warnings"] == []
+
+        q2 = snap["items"]["Q2"]
+        assert q2["label"] == "48"
+        assert "D. 四" in q2["text"]
+        assert q2["source_image_ids"] == ["img_003", "img_004"]
+        assert q2["parse_warnings"] == []
+    finally:
+        session.close()
+
+
+def test_batch_error_page_flushes_preceding_contiguous_run_without_bridging_gap(tmp_path: Path) -> None:
+    """When a middle page errors, earlier pages flush cleanly without bridging across the missing page."""
+    from tome.ocr import OcrError, split_page_text
+
+    class _FlakyCpuOcr:
+        name = "cpu"
+        service_name = ""
+        exclusive_gpu = False
+
+        def recognize(self, image_path: Path, *, image_id: str) -> PageDraft:
+            if "p1" in image_path.name:
+                return split_page_text(
+                    "1. Cross page one?\nA. 1\nB. 2",
+                    image_id=image_id,
+                    backend="cpu",
+                    parser="rapidocr_rules",
+                )
+            if "p2" in image_path.name:
+                return split_page_text(
+                    "C. 3\nD. 4\n\n2. Trailing incomplete stem?",
+                    image_id=image_id,
+                    backend="cpu",
+                    parser="rapidocr_rules",
+                )
+            if "p3" in image_path.name:
+                raise OcrError("corrupt page 3")
+            return split_page_text(
+                "5. Later page after gap?\nA. 1\nB. 2\nC. 3\nD. 4",
+                image_id=image_id,
+                backend="cpu",
+                parser="rapidocr_rules",
+            )
+
+        def close(self) -> None:
+            pass
+
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_err_gap"),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: _FlakyCpuOcr(),
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+    )
+    try:
+        raw = _png_bytes()
+        session.add_images([("p1.png", raw), ("p2.png", raw), ("p3.png", raw), ("p4.png", raw)])
+        session.start_ocr_batch()
+        _wait_until(
+            lambda: session.snapshot()["counts"]["images_done"] == 3
+            and session.snapshot()["counts"]["images_error"] == 1
+        )
+
+        snap = session.snapshot()
+        assert len(snap["items"]) == 3
+        labels = [snap["items"][e["id"]]["label"] for e in snap["stream_order"] if e["kind"] == "question"]
+        assert labels == ["1", "2", "5"]
+        q1 = snap["items"]["Q1"]
+        assert q1["source_image_ids"] == ["img_001", "img_002"]
+        assert "D. 4" in q1["text"]
+    finally:
+        session.close()

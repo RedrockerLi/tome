@@ -26,8 +26,10 @@ from .splitter import (
     apply_ocr_replacements,
     extract_context_scope,
     extract_numeric_label,
+    has_math_matrix_cue,
     has_section_break,
     split_page_text,
+    split_pages_text,
     validate_question_block,
 )
 from .vlm import VlmOcrBackend, parse_vlm_structured_response
@@ -89,6 +91,7 @@ __all__ = [
     "extract_context_scope",
     "extract_numeric_label",
     "extract_pdf_page_draft",
+    "has_math_matrix_cue",
     "has_section_break",
     "inspect_pdf_page",
     "is_cpu_ocr_installed",
@@ -99,5 +102,6 @@ __all__ = [
     "reconstruct_lines_from_boxes",
     "render_and_probe_pdf",
     "split_page_text",
+    "split_pages_text",
     "validate_question_block",
 ]

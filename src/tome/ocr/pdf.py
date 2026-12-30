@@ -11,7 +11,13 @@ from typing import Any, Sequence
 import pymupdf
 
 from .base import PageDraft
-from .splitter import split_page_text, strip_page_chrome
+from .splitter import (
+    _QUESTION_LABEL_RE,
+    _line_option_letters,
+    has_math_matrix_cue,
+    split_page_text,
+    strip_page_chrome,
+)
 
 MAX_PDF_BYTES = 100 * 1024 * 1024
 MAX_PDF_PAGES = 200
@@ -111,6 +117,57 @@ class _PdfLine:
         return max(1.0, self.y1 - self.y0)
 
 
+_CJK_PROSE_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+
+
+def _reorder_inline_matrix_rows(
+    rows: list[list[_PdfLine]],
+    *,
+    min_x: float,
+    char_w: float,
+    med_h: float,
+) -> list[list[_PdfLine]]:
+    """Keep upper rows of tall inline math matrices anchored below their numbered question line."""
+    ordered_rows = [sorted(r, key=lambda it: it.x0) for r in rows]
+    idx = 1
+    while idx < len(ordered_rows):
+        anchor = ordered_rows[idx]
+        first_item = anchor[0]
+        if (
+            first_item.x0 <= min_x + char_w * 3.0
+            and _QUESTION_LABEL_RE.match(first_item.text)
+        ):
+            anchor_top = min(it.y0 for it in anchor)
+            anchor_text = " ".join(it.text for it in anchor)
+            first_j = idx
+            for j in range(idx - 1, max(-1, idx - 5), -1):
+                cand = ordered_rows[j]
+                cand_bottom = max(it.y1 for it in cand)
+                if (anchor_top - cand_bottom) > med_h * 2.5:
+                    break
+                if cand[0].x0 < first_item.x1 - 2.0:
+                    break
+                cand_text = " ".join(it.text for it in cand)
+                if _CJK_PROSE_RE.search(cand_text) or _line_option_letters(cand_text):
+                    break
+                first_j = j
+
+            if first_j < idx:
+                lifted = ordered_rows[first_j:idx]
+                combined_text = anchor_text + " " + " ".join(
+                    it.text for r in lifted for it in r
+                )
+                if (
+                    "=" in anchor_text
+                    or has_math_matrix_cue(combined_text)
+                    or ("(" in combined_text and ")" in combined_text)
+                    or ("[" in combined_text and "]" in combined_text)
+                ):
+                    ordered_rows[first_j : idx + 1] = [anchor, *lifted]
+        idx += 1
+    return ordered_rows
+
+
 def _reconstruct_rows(items: list[_PdfLine]) -> str:
     """Cluster PDF text lines into visual rows preserving indentation and paragraph spacing."""
     if not items:
@@ -133,10 +190,11 @@ def _reconstruct_rows(items: list[_PdfLine]) -> str:
         else:
             rows.append([it])
 
+    rows = _reorder_inline_matrix_rows(rows, min_x=min_x, char_w=char_w, med_h=med_h)
+
     out_lines: list[str] = []
     prev_bottom: float | None = None
     for row in rows:
-        row.sort(key=lambda it: it.x0)
         row_top = min(it.y0 for it in row)
         row_bottom = max(it.y1 for it in row)
         if prev_bottom is not None and (row_top - prev_bottom) > med_h * 1.1:

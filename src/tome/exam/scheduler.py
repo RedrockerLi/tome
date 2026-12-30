@@ -7,8 +7,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
-from tome.ocr import OCRBackend, OcrError, PageDraft, extract_pdf_page_draft
+from tome.ocr import (
+    OCRBackend,
+    OcrError,
+    PageDraft,
+    extract_pdf_page_draft,
+    split_pages_text,
+)
 from tome.services import ServiceError
+
+_RULE_STREAM_PARSERS = frozenset({"pymupdf_rules", "rapidocr_rules", "vlm_fallback_rules"})
 
 from .exporter import compose_question_prompt
 from .models import ExamImage, QuestionItem, QuestionResultRecord
@@ -727,8 +735,50 @@ class ExamScheduler:
             return iid
         return None
 
+    def _flush_pending_drafts_locked(self, pending_drafts: list[PageDraft]) -> None:
+        """Split contiguous rule-based pages as one continuous text stream and ingest into session."""
+        if not pending_drafts:
+            return
+        s = self._session
+        batch = list(pending_drafts)
+        pending_drafts.clear()
+
+        order_pos = {iid: idx for idx, iid in enumerate(s._image_order)}
+        ordered = [d for d in batch if d.image_id in order_pos]
+        ordered.sort(key=lambda d: order_pos[d.image_id])
+
+        idx = 0
+        while idx < len(ordered):
+            draft = ordered[idx]
+            if draft.parser in _RULE_STREAM_PARSERS:
+                run: list[PageDraft] = [draft]
+                prev_pos = order_pos[draft.image_id]
+                idx += 1
+                while idx < len(ordered):
+                    nxt = ordered[idx]
+                    nxt_pos = order_pos[nxt.image_id]
+                    if nxt.parser in _RULE_STREAM_PARSERS and nxt_pos == prev_pos + 1:
+                        run.append(nxt)
+                        prev_pos = nxt_pos
+                        idx += 1
+                    else:
+                        break
+                blocks = split_pages_text([(d.image_id, d.raw_text) for d in run])
+                if blocks:
+                    s._stitcher.ingest_blocks_locked(
+                        blocks,
+                        default_image_id=run[0].image_id,
+                    )
+            else:
+                s._stitcher.ingest_blocks_locked(
+                    draft.blocks,
+                    default_image_id=draft.image_id,
+                )
+                idx += 1
+
     def ocr_worker_loop(self) -> None:
         s = self._session
+        pending_drafts: list[PageDraft] = []
         while not s._stop_event.is_set():
             with s._ocr_cv:
                 while not s._stop_event.is_set():
@@ -748,9 +798,16 @@ class ExamScheduler:
                             break
                         if s._phase == "solving":
                             break
+                    if pending_drafts:
+                        self._flush_pending_drafts_locked(pending_drafts)
+                        s._persist_locked()
+                        s._emit_snapshot()
                     s._ocr_cv.wait(timeout=0.5)
 
                 if s._stop_event.is_set():
+                    if pending_drafts:
+                        self._flush_pending_drafts_locked(pending_drafts)
+                        s._persist_locked()
                     return
 
                 img = s._images[next_img_id]
@@ -792,6 +849,8 @@ class ExamScheduler:
                         service_name = backend.service_name
                         exclusive_gpu = backend.exclusive_gpu
                         if s._phase == "solving" and exclusive_gpu and service_name:
+                            if pending_drafts:
+                                self._flush_pending_drafts_locked(pending_drafts)
                             if next_img_id in s._images:
                                 cur_img = s._images[next_img_id]
                                 cur_img.status = "queued_ocr"
@@ -814,6 +873,8 @@ class ExamScheduler:
                     draft = backend.recognize(img_path, image_id=next_img_id)
             except (ServiceError, OcrError, Exception) as exc:
                 with s._lock:
+                    if pending_drafts:
+                        self._flush_pending_drafts_locked(pending_drafts)
                     if next_img_id in s._images:
                         s._images[next_img_id].status = "error"
                         s._images[next_img_id].error = str(exc)
@@ -840,7 +901,15 @@ class ExamScheduler:
                     cur_img.parser = draft.parser
                     if cur_img.source_kind == "pdf_page":
                         cur_img.pdf_has_text = draft.backend == "pdf_text"
-                    s._stitcher.ingest_page_draft_locked(draft)
+                    pending_drafts.append(draft)
+
+                direct_only_now = s._phase == "solving" and s._ocr_backend_name != "cpu"
+                has_more_runnable = (
+                    self.pick_next_ocr_image_locked(direct_pdf_only=direct_only_now)
+                    is not None
+                )
+                if not has_more_runnable and pending_drafts:
+                    self._flush_pending_drafts_locked(pending_drafts)
 
                 has_more_ocr = self.pick_next_ocr_image_locked() is not None
                 if not has_more_ocr and s._phase == "ocr_running":

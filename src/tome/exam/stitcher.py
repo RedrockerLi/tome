@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
 from tome.ocr import (
+    DraftBlock,
     PageDraft,
     decrypt_and_render_pdf,
     extract_context_scope,
@@ -15,7 +16,11 @@ from tome.ocr import (
     is_supported_upload_file,
     validate_question_block,
 )
-from tome.ocr.splitter import _line_option_letters, extract_question_label
+from tome.ocr.splitter import (
+    _MATERIAL_HEADING_RE,
+    _line_option_letters,
+    extract_question_label,
+)
 from tome.question import parse_question
 
 from .models import ContextBlock, ExamImage, ImageCrop, QuestionItem, StreamEntry
@@ -225,9 +230,51 @@ class StreamStitcher:
     # ------------------------------------------------------------------
 
     def ingest_page_draft_locked(self, draft: PageDraft) -> None:
+        self.ingest_blocks_locked(draft.blocks, default_image_id=draft.image_id)
+
+    def ingest_blocks_locked(
+        self,
+        blocks: Sequence[DraftBlock],
+        *,
+        default_image_id: str = "",
+    ) -> None:
         s = self._session
-        for blk_idx, blk in enumerate(draft.blocks):
+        for blk_idx, blk in enumerate(blocks):
+            src_ids = (
+                list(blk.source_image_ids)
+                if blk.source_image_ids
+                else ([default_image_id] if default_image_id else [])
+            )
             if blk.kind == "context":
+                # Auto-stitch unheaded cross-page/cross-batch continuation into a trailing non-global context.
+                if (
+                    blk_idx == 0
+                    and not blk.is_global
+                    and not blk.label.strip()
+                    and blk.scope_range is None
+                    and blk.scope_count is None
+                    and not _MATERIAL_HEADING_RE.match((blk.text or "").strip())
+                    and s._stream_order
+                    and s._stream_order[-1].kind == "context"
+                ):
+                    prev_ctx = s._contexts.get(s._stream_order[-1].id)
+                    if prev_ctx is not None and not prev_ctx.is_global:
+                        prev_ctx.content = "\n".join(
+                            x for x in (prev_ctx.content.rstrip(), blk.text.lstrip()) if x
+                        )
+                        prev_ctx.version += 1
+                        prev_ctx.source_image_ids = merge_unique(prev_ctx.source_image_ids, src_ids)
+                        prev_ctx.has_figure = prev_ctx.has_figure or bool(blk.has_figure)
+                        if prev_ctx.scope_range is None or prev_ctx.scope_count is None:
+                            inf_range, inf_cnt = extract_context_scope(
+                                f"{prev_ctx.title}\n{prev_ctx.content}"
+                            )
+                            if prev_ctx.scope_range is None and inf_range is not None:
+                                prev_ctx.scope_range = list(inf_range)
+                            if prev_ctx.scope_count is None and inf_cnt is not None:
+                                prev_ctx.scope_count = inf_cnt
+                        continue
+
                 cid = f"C{s._next_context_num}"
                 s._next_context_num += 1
                 title = (
@@ -248,7 +295,7 @@ class StreamStitcher:
                     title=title,
                     content=blk.text,
                     version=1,
-                    source_image_ids=[draft.image_id],
+                    source_image_ids=src_ids,
                     scope_range=s_range,
                     scope_count=s_cnt,
                     is_global=bool(blk.is_global),
@@ -259,27 +306,35 @@ class StreamStitcher:
                 if not ctx.is_global:
                     s._active_context_id = cid
             else:
-                # Auto-stitch exact alphabetical cross-page option continuations (e.g. page N ends with A/B,
-                # page N+1 starts with C/D) into the trailing draft question card.
+                # Auto-stitch cross-page/cross-batch continuations into the trailing draft question card:
+                # 1. Trailing draft question has no options yet (mid-stem split or stem followed by A..D), OR
+                # 2. Trailing draft question has partial options (A..k) and new block starts with exact next option.
                 if blk_idx == 0 and not blk.label.strip() and s._stream_order:
-                    lead_opt = leading_option_letter(blk.text)
                     last_entry = s._stream_order[-1]
-                    if lead_opt and lead_opt != "A" and last_entry.kind == "question":
+                    if last_entry.kind == "question":
                         prev_q = s._items.get(last_entry.id)
                         if prev_q is not None and prev_q.status == "draft":
                             prev_opts = trailing_option_letters(prev_q.text)
-                            expected_next = (
-                                "ABCDEFGH"[len(prev_opts)]
-                                if prev_opts and len(prev_opts) < 8
-                                else ""
-                            )
-                            if expected_next and lead_opt == expected_next:
+                            lead_opt = leading_option_letter(blk.text)
+                            should_stitch = False
+                            if not prev_opts:
+                                should_stitch = True
+                            elif lead_opt and lead_opt != "A":
+                                expected_next = (
+                                    "ABCDEFGH"[len(prev_opts)]
+                                    if len(prev_opts) < 8
+                                    else ""
+                                )
+                                if expected_next and lead_opt == expected_next:
+                                    should_stitch = True
+                            if should_stitch:
                                 prev_q.text = "\n".join(
                                     x for x in (prev_q.text.rstrip(), blk.text.lstrip()) if x
                                 )
                                 prev_q.source_image_ids = merge_unique(
-                                    prev_q.source_image_ids, [draft.image_id]
+                                    prev_q.source_image_ids, src_ids
                                 )
+                                prev_q.has_figure = prev_q.has_figure or bool(blk.has_figure)
                                 prev_q.parse_warnings = validate_question_block(prev_q.text)
                                 continue
 
@@ -297,7 +352,7 @@ class StreamStitcher:
                     text=blk.text,
                     context_id=bound_ctx_id,
                     binding_source=binding_source,
-                    source_image_ids=[draft.image_id],
+                    source_image_ids=src_ids,
                     status="draft",
                     parse_warnings=list(blk.warnings),
                     has_figure=bool(blk.has_figure),

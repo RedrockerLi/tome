@@ -25,6 +25,7 @@ class DraftBlock:
     breaks_context: bool = False
     is_global: bool = False
     has_figure: bool = False
+    source_image_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -38,6 +39,7 @@ class DraftBlock:
             "breaks_context": self.breaks_context,
             "is_global": self.is_global,
             "has_figure": self.has_figure,
+            "source_image_ids": list(self.source_image_ids),
         }
 
     @classmethod
@@ -77,6 +79,7 @@ class DraftBlock:
             breaks_context=bool(data.get("breaks_context", False)),
             is_global=bool(data.get("is_global", False)),
             has_figure=bool(data.get("has_figure", False)),
+            source_image_ids=[str(x) for x in (data.get("source_image_ids") or []) if str(x)],
         )
 
 
