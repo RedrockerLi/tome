@@ -20,6 +20,7 @@ from tome.ocr import (
     PdfPasswordRequiredError,
     RapidOcrBackend,
     RenderedPdfPage,
+    VisualLine,
     VlmOcrBackend,
     decrypt_and_render_pdf,
     ensure_cpu_ocr_installed,
@@ -33,9 +34,11 @@ from tome.ocr import (
     parse_vlm_structured_response,
     prepare_image,
     reconstruct_lines_from_boxes,
+    reconstruct_visual_rows,
     render_and_probe_pdf,
     split_page_text,
     split_pages_text,
+    validate_question_block,
 )
 
 
@@ -1012,3 +1015,106 @@ def test_pdf_inline_matrix_row_ordering_and_matrix_warning() -> None:
     assert draft.blocks[1].label == "28"
     assert draft.blocks[1].has_figure is True
     assert any("矩阵" in w for w in draft.blocks[1].warnings)
+
+
+def test_reconstruct_visual_rows_shared_inline_matrix_reordering_for_rapidocr() -> None:
+    def _box(x0: float, y0: float, x1: float, y1: float) -> list[list[float]]:
+        return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+
+    records = [
+        (_box(60, 500, 420, 524), "D. 全部8 个Warp 均不发生发散", 0.99),
+        (_box(480, 540, 560, 564), "1 5", 0.99),
+        (_box(60, 574, 240, 598), "28. 已知矩阵 A =", 0.99),
+        (_box(260, 574, 340, 598), "2 -1 3", 0.99),
+        (_box(360, 574, 460, 598), "与 B =", 0.99),
+        (_box(480, 574, 580, 598), "-3 2", 0.99),
+        (_box(260, 606, 560, 630), "4 0 -2  4 -1", 0.99),
+        (_box(60, 646, 220, 670), "A. 11", 0.99),
+        (_box(60, 676, 220, 700), "B. 17", 0.99),
+        (_box(60, 706, 220, 730), "C. 19", 0.99),
+        (_box(60, 736, 220, 760), "D. 22", 0.99),
+    ]
+    reconstructed = reconstruct_lines_from_boxes(records)
+    idx_d = reconstructed.index("D. 全部8 个Warp")
+    idx_28 = reconstructed.index("28. 已知矩阵 A =")
+    idx_upper = reconstructed.index("1 5")
+    assert idx_d < idx_28 < idx_upper
+
+    draft = split_page_text("27. 前一题？\nA. 1\nB. 2\nC. 3\n" + reconstructed, image_id="img_006")
+    assert len(draft.blocks) == 2
+    assert draft.blocks[0].label == "27"
+    assert "1 5" not in draft.blocks[0].text
+    assert draft.blocks[1].label == "28"
+    assert "1 5" in draft.blocks[1].text
+    assert draft.blocks[1].has_figure is True
+    assert any("矩阵" in w for w in draft.blocks[1].warnings)
+
+    # Direct public API check for VisualLine & reconstruct_visual_rows.
+    direct = reconstruct_visual_rows(
+        [
+            VisualLine(10, 10, 100, 30, "hello"),
+            VisualLine(105, 10, 180, 30, "world"),
+        ],
+        min_line_tol=6.0,
+        line_tol_ratio=0.55,
+        min_char_w=4.0,
+        allow_tight_join=False,
+    )
+    assert direct == "hello world"
+
+
+def test_has_math_matrix_cue_covers_rapidocr_matrices_and_clears_on_latex() -> None:
+    q28_rapid = """\
+28. 已知矩阵 A = 2 -1 3 与B= -3 1 2 5 ，计算矩阵乘积 P = AB。元素 P0,0 与 P1,1 的精确值分别为（ ）。
+           4 0 -2  4 -1
+A. P0,0 = 11, P1,1 = 22
+B. P0,0 = 17, P1,1 = 18
+C. P0,0 = 17, P1,1 = 22
+D. P0,0 = 17, P1,1 = 22
+"""
+    q35_rapid = """\
+35. 将上述补零边界卷积思想推广至二维3×3卷积（不翻转掩码)，已知4×4输入矩阵I与3×3掩码K为：
+                0 2 3 2  0 1
+                I = 2  0 1  K= 1 2
+                1 0 2 3  0 1 0
+则输出矩阵元素O[0][1]与O[1][2]的精确数值分别为（ ）。
+A. 5, 9
+B. 6, 8
+C. 6, 9
+D. 6, 7
+"""
+    q_en = "1. Given matrix A = 1 2\n3 4\nFind det(A).\nA. -2\nB. 2\nC. 0\nD. 1"
+
+    for sample in (q28_rapid, q35_rapid, q_en):
+        assert has_math_matrix_cue(sample) is True
+        draft = split_page_text(sample, image_id="img_m")
+        assert len(draft.blocks) == 1
+        assert draft.blocks[0].has_figure is True
+        assert any("矩阵" in w for w in draft.blocks[0].warnings)
+
+    # Ordinary 1D array, dimension specs, and scalar equations must not false-positive.
+    q34_ordinary = """\
+34. 设一维输入数组前 8 项为 N[0..7] = {1, 2, 3, 4, 5, 6, 7, 8} (Width = 8)，卷积掩码为 M = {1, 2, 3, 2, 1}。
+A. P[1] = 18, P[3] = 36
+B. P[1] = 17, P[3] = 36
+C. P[1] = 18, P[3] = 27
+D. P[1] = 10, P[3] = 36
+"""
+    q22_dims = """\
+22. 在给定调用参数（M = 50, K = 40, N = 35）下，启动网格维度与不写回有效输出矩阵P的无效线程数为（ ）。
+A. (4, 3, 1), 1322
+B. (3, 4, 1), 1750
+C. (3, 3, 1), 554
+D. (3, 4, 1), 1322
+"""
+    assert has_math_matrix_cue(q34_ordinary) is False
+    assert has_math_matrix_cue(q22_dims) is False
+
+    # Rewriting to standard LaTeX matrix environments clears the matrix cue and warning.
+    for env in ("pmatrix", "bmatrix", "vmatrix", "matrix", "array"):
+        latex_q28 = (
+            f"28. 已知矩阵 $A = \\begin{{{env}}} 2 & -1 & 3 \\\\ 4 & 0 & -2 \\end{{{env}}}$，"
+            "计算矩阵乘积。\nA. 11\nB. 17\nC. 19\nD. 22"
+        )
+        assert has_math_matrix_cue(latex_q28) is False
+        assert validate_question_block(latex_q28) == []

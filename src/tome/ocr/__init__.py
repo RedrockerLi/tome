@@ -7,6 +7,7 @@ from tome.config import GlobalConfig, KBProfile, resolve_ocr_config, resolve_ser
 from .base import BlockKind, DraftBlock, OCRBackend, OcrError, PageDraft
 from .cpu_rapidocr import RapidOcrBackend, reconstruct_lines_from_boxes
 from .installer import ensure_cpu_ocr_installed, is_cpu_ocr_installed
+from .layout import VisualLine, reconstruct_visual_rows
 from .pdf import (
     MAX_PDF_BYTES,
     MAX_PDF_PAGES,
@@ -83,6 +84,7 @@ __all__ = [
     "RapidOcrBackend",
     "RenderedPdfPage",
     "SUPPORTED_IMAGE_EXTS",
+    "VisualLine",
     "VlmOcrBackend",
     "apply_ocr_replacements",
     "create_ocr_backend",
@@ -100,6 +102,7 @@ __all__ = [
     "parse_vlm_structured_response",
     "prepare_image",
     "reconstruct_lines_from_boxes",
+    "reconstruct_visual_rows",
     "render_and_probe_pdf",
     "split_page_text",
     "split_pages_text",

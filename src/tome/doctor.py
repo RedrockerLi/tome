@@ -29,6 +29,7 @@ from tome.config import (
     resolve_service_specs,
 )
 from tome.kb.store import DB_FILENAME, MANIFEST_FILENAME, VECTORS_FILENAME
+from tome.net import is_offline_safe_host
 from tome.services.manager import ServiceSpec
 
 CheckStatus = Literal["ok", "warn", "error"]
@@ -109,12 +110,6 @@ class DoctorReport:
             "kb_name": self.kb_name,
             "elapsed_ms": self.elapsed_ms,
         }
-
-
-def is_offline_safe_host(host: str | None) -> bool:
-    """Return True if hostname is strictly a local loopback/bind address."""
-    cleaned = str(host or "").strip().lower()
-    return cleaned in OFFLINE_SAFE_HOSTS
 
 
 def _extract_host_port(url: str) -> tuple[str, int | None]:
@@ -444,22 +439,15 @@ def _check_global_config(
     )
 
 
-def _check_local_services(
+def _check_service_binaries(
     gcfg: GlobalConfig,
-    *,
-    embedding_profile: str | None = None,
-) -> tuple[DoctorCheck, DoctorCheck, dict[str, ServiceSpec], dict[str, list[str]]]:
-    specs = resolve_service_specs(gcfg)
-    active_bindings = _active_service_bindings(gcfg, embedding_profile=embedding_profile)
-
+    specs: dict[str, ServiceSpec],
+    active_bindings: dict[str, list[str]],
+) -> DoctorCheck:
     binary_entries: list[dict[str, Any]] = []
-    model_entries: list[dict[str, Any]] = []
-
     missing_active_defs: list[str] = []
     missing_active_bins: list[str] = []
     missing_inactive_bins: list[str] = []
-    missing_active_models: list[str] = []
-    missing_inactive_models: list[str] = []
 
     for svc_name, roles in active_bindings.items():
         if svc_name not in specs:
@@ -479,8 +467,7 @@ def _check_local_services(
         roles = active_bindings.get(svc_name, [])
         is_active = bool(roles)
         cwd = Path(spec.cwd) if spec.cwd else gcfg.root
-        raw_tokens = _tokenize_command(spec.start_command)
-        wrappers, tokens = _unwrap_command_tokens(raw_tokens)
+        wrappers, tokens = _unwrap_command_tokens(_tokenize_command(spec.start_command))
 
         if not wrappers and not tokens:
             binary_entries.append(
@@ -512,7 +499,6 @@ def _check_local_services(
                 missing_exes.append(w_exe)
 
         exe = tokens[0] if tokens else ""
-        args = tokens[1:] if len(tokens) > 1 else []
         resolved_exe = _resolve_executable(exe, cwd) if exe else None
         if not resolved_exe:
             missing_exes.append(exe or "<missing wrapped command>")
@@ -522,10 +508,7 @@ def _check_local_services(
         else:
             bin_status = "error" if is_active else "warn"
             desc = f"{svc_name} ({', '.join(missing_exes)})"
-            if is_active:
-                missing_active_bins.append(desc)
-            else:
-                missing_inactive_bins.append(desc)
+            (missing_active_bins if is_active else missing_inactive_bins).append(desc)
 
         binary_entries.append(
             {
@@ -540,17 +523,71 @@ def _check_local_services(
             }
         )
 
-        file_refs = _extract_model_files(args, cwd)
-        for ref in file_refs:
+    if missing_active_defs or missing_active_bins:
+        parts: list[str] = []
+        if missing_active_defs:
+            parts.append(f"undefined service(s): {', '.join(missing_active_defs)}")
+        if missing_active_bins:
+            parts.append(f"missing binary for {', '.join(missing_active_bins)}")
+        return DoctorCheck(
+            id="service_binaries",
+            name="Local service binaries",
+            status="error",
+            message="; ".join(parts) + ".",
+            hint="Install required binaries (e.g. llama-server in PATH) or update services.*.start_command in config.yaml.",
+            details={"services": binary_entries},
+        )
+    if missing_inactive_bins:
+        return DoctorCheck(
+            id="service_binaries",
+            name="Local service binaries",
+            status="warn",
+            message=f"Unused service binary missing: {', '.join(missing_inactive_bins)}.",
+            hint="Install the binary or clean up unused entries under services in config.yaml.",
+            details={"services": binary_entries},
+        )
+    if not specs:
+        return DoctorCheck(
+            id="service_binaries",
+            name="Local service binaries",
+            status="ok",
+            message="No local services configured.",
+            details={"services": binary_entries},
+        )
+
+    found_exes = sorted({e["executable"] for e in binary_entries if e.get("resolved_path")})
+    exe_label = f" ({', '.join(found_exes)})" if found_exes else ""
+    return DoctorCheck(
+        id="service_binaries",
+        name="Local service binaries",
+        status="ok",
+        message=f"All {len(specs)} configured service command(s) resolved{exe_label}.",
+        details={"services": binary_entries},
+    )
+
+
+def _check_service_model_files(
+    gcfg: GlobalConfig,
+    specs: dict[str, ServiceSpec],
+    active_bindings: dict[str, list[str]],
+) -> DoctorCheck:
+    model_entries: list[dict[str, Any]] = []
+    missing_active_models: list[str] = []
+    missing_inactive_models: list[str] = []
+
+    for svc_name, spec in specs.items():
+        roles = active_bindings.get(svc_name, [])
+        is_active = bool(roles)
+        cwd = Path(spec.cwd) if spec.cwd else gcfg.root
+        _, tokens = _unwrap_command_tokens(_tokenize_command(spec.start_command))
+        args = tokens[1:] if len(tokens) > 1 else []
+        for ref in _extract_model_files(args, cwd):
             if ref["exists"]:
                 m_status: CheckStatus = "ok"
             else:
                 m_status = "error" if is_active else "warn"
                 desc = f"{svc_name} ({ref['flag']} {ref['raw_path']})"
-                if is_active:
-                    missing_active_models.append(desc)
-                else:
-                    missing_inactive_models.append(desc)
+                (missing_active_models if is_active else missing_inactive_models).append(desc)
             model_entries.append(
                 {
                     "service": svc_name,
@@ -560,52 +597,8 @@ def _check_local_services(
                 }
             )
 
-    # Summarize service_binaries check
-    if missing_active_defs or missing_active_bins:
-        parts: list[str] = []
-        if missing_active_defs:
-            parts.append(f"undefined service(s): {', '.join(missing_active_defs)}")
-        if missing_active_bins:
-            parts.append(f"missing binary for {', '.join(missing_active_bins)}")
-        bin_check = DoctorCheck(
-            id="service_binaries",
-            name="Local service binaries",
-            status="error",
-            message="; ".join(parts) + ".",
-            hint="Install required binaries (e.g. llama-server in PATH) or update services.*.start_command in config.yaml.",
-            details={"services": binary_entries},
-        )
-    elif missing_inactive_bins:
-        bin_check = DoctorCheck(
-            id="service_binaries",
-            name="Local service binaries",
-            status="warn",
-            message=f"Unused service binary missing: {', '.join(missing_inactive_bins)}.",
-            hint="Install the binary or clean up unused entries under services in config.yaml.",
-            details={"services": binary_entries},
-        )
-    elif not specs:
-        bin_check = DoctorCheck(
-            id="service_binaries",
-            name="Local service binaries",
-            status="ok",
-            message="No local services configured.",
-            details={"services": binary_entries},
-        )
-    else:
-        found_exes = sorted({e["executable"] for e in binary_entries if e.get("resolved_path")})
-        exe_label = f" ({', '.join(found_exes)})" if found_exes else ""
-        bin_check = DoctorCheck(
-            id="service_binaries",
-            name="Local service binaries",
-            status="ok",
-            message=f"All {len(specs)} configured service command(s) resolved{exe_label}.",
-            details={"services": binary_entries},
-        )
-
-    # Summarize service_models check
     if missing_active_models:
-        model_check = DoctorCheck(
+        return DoctorCheck(
             id="service_models",
             name="Local service model files",
             status="error",
@@ -613,8 +606,8 @@ def _check_local_services(
             hint="Verify -m / --model / --mmproj paths in config.yaml or run `tome init` for the embedding model.",
             details={"files": model_entries},
         )
-    elif missing_inactive_models:
-        model_check = DoctorCheck(
+    if missing_inactive_models:
+        return DoctorCheck(
             id="service_models",
             name="Local service model files",
             status="warn",
@@ -622,41 +615,65 @@ def _check_local_services(
             hint="Update or remove unused service definitions in config.yaml.",
             details={"files": model_entries},
         )
-    elif not model_entries:
-        model_check = DoctorCheck(
+    if not model_entries:
+        return DoctorCheck(
             id="service_models",
             name="Local service model files",
             status="ok",
             message="No local model file arguments referenced in service commands.",
             details={"files": model_entries},
         )
-    else:
-        model_check = DoctorCheck(
-            id="service_models",
-            name="Local service model files",
-            status="ok",
-            message=f"All {len(model_entries)} referenced local model file(s) exist on disk.",
-            details={"files": model_entries},
-        )
+    return DoctorCheck(
+        id="service_models",
+        name="Local service model files",
+        status="ok",
+        message=f"All {len(model_entries)} referenced local model file(s) exist on disk.",
+        details={"files": model_entries},
+    )
 
+
+def _check_local_services(
+    gcfg: GlobalConfig,
+    *,
+    embedding_profile: str | None = None,
+) -> tuple[DoctorCheck, DoctorCheck, dict[str, ServiceSpec], dict[str, list[str]]]:
+    specs = resolve_service_specs(gcfg)
+    active_bindings = _active_service_bindings(gcfg, embedding_profile=embedding_profile)
+    bin_check = _check_service_binaries(gcfg, specs, active_bindings)
+    model_check = _check_service_model_files(gcfg, specs, active_bindings)
     return bin_check, model_check, specs, active_bindings
 
 
-def _check_ports(
+def _port_entry(
+    port: int,
+    host: str,
+    *,
+    kind: str,
+    services: list[str],
+    state: str,
+    status: CheckStatus,
+    note: str,
+    health_url: str = "",
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "port": port,
+        "host": host,
+        "kind": kind,
+        "services": services,
+        "state": state,
+        "status": status,
+        "note": note,
+    }
+    if health_url:
+        entry["health_url"] = health_url
+    return entry
+
+
+def _collect_service_ports(
     gcfg: GlobalConfig | None,
     specs: dict[str, ServiceSpec],
     active_bindings: dict[str, list[str]],
-    *,
-    web_port: int | None = None,
-    exclude_ports: Collection[int] = (),
-    port_probe_fn: Callable[[str, int], bool] | None = None,
-    health_probe_fn: Callable[[str], bool] | None = None,
-) -> DoctorCheck:
-    probe_port = port_probe_fn or _default_port_probe
-    probe_health = health_probe_fn or _default_local_health_probe
-    excluded = {int(p) for p in exclude_ports}
-
-    # Map service -> fallback (host, port) from bound model profiles
+) -> dict[int, dict[str, Any]]:
     profile_endpoints: dict[str, tuple[str, int]] = {}
     if gcfg is not None:
         for role in MODEL_ROLES:
@@ -673,7 +690,6 @@ def _check_ports(
                 if p_host and p_port is not None:
                     profile_endpoints[prof.service] = (p_host, p_port)
 
-    # Collect configured local service ports
     service_ports: dict[int, dict[str, Any]] = {}
     for svc_name, spec in specs.items():
         host, port = _extract_host_port(spec.health_url)
@@ -699,6 +715,76 @@ def _check_ports(
             bucket["active_services"].append(svc_name)
         if spec.health_url and spec.health_url not in bucket["health_urls"]:
             bucket["health_urls"].append(spec.health_url)
+    return service_ports
+
+
+def _check_single_service_port(
+    port: int,
+    info: dict[str, Any],
+    *,
+    eff_web_port: int,
+    excluded: set[int],
+    probe_port: Callable[[str, int], bool],
+    probe_health: Callable[[str], bool],
+) -> tuple[dict[str, Any], str | None, str | None, str | None]:
+    host = info["host"]
+    services = info["services"]
+    svc_label = "/".join(services)
+
+    if port == eff_web_port:
+        msg = f"port {port} is shared by web workbench and service(s) {svc_label}"
+        entry = _port_entry(
+            port, host, kind="service+web", services=services,
+            state="port_collision", status="error", note=msg,
+        )
+        return entry, msg, None, None
+
+    if port in excluded:
+        entry = _port_entry(
+            port, host, kind="service", services=services,
+            state="excluded", status="ok", note=f"port {port} excluded from check",
+        )
+        return entry, None, None, None
+
+    if not probe_port(host, port):
+        entry = _port_entry(
+            port, host, kind="service", services=services,
+            state="free", status="ok", note=f"port {port} free ({svc_label})",
+        )
+        return entry, None, None, None
+
+    healthy_url = next((url for url in info["health_urls"] if probe_health(url)), "")
+    if healthy_url:
+        note = f"{port} listening ({svc_label} healthy)"
+        entry = _port_entry(
+            port, host, kind="service", services=services,
+            state="service_running", status="ok", note=note, health_url=healthy_url,
+        )
+        return entry, None, None, note
+
+    note = f"port {port} ({svc_label}) is occupied by an unexpected or unhealthy process"
+    st: CheckStatus = "error" if info["active_services"] else "warn"
+    entry = _port_entry(
+        port, host, kind="service", services=services,
+        state="occupied_conflict", status=st, note=note,
+    )
+    return entry, (note if st == "error" else None), (note if st == "warn" else None), None
+
+
+def _check_ports(
+    gcfg: GlobalConfig | None,
+    specs: dict[str, ServiceSpec],
+    active_bindings: dict[str, list[str]],
+    *,
+    web_port: int | None = None,
+    exclude_ports: Collection[int] = (),
+    port_probe_fn: Callable[[str, int], bool] | None = None,
+    health_probe_fn: Callable[[str], bool] | None = None,
+) -> DoctorCheck:
+    probe_port = port_probe_fn or _default_port_probe
+    probe_health = health_probe_fn or _default_local_health_probe
+    excluded = {int(p) for p in exclude_ports}
+    service_ports = _collect_service_ports(gcfg, specs, active_bindings)
 
     exam_cfg = resolve_exam_config(gcfg) if gcfg is not None else None
     eff_web_port = int(web_port if web_port is not None else (exam_cfg.port if exam_cfg else 8765))
@@ -710,137 +796,48 @@ def _check_ports(
     running_notes: list[str] = []
 
     for port in sorted(service_ports):
-        info = service_ports[port]
-        is_active = bool(info["active_services"])
-        svc_label = "/".join(info["services"])
-
-        if port == eff_web_port:
-            msg = f"port {port} is shared by web workbench and service(s) {svc_label}"
-            errors.append(msg)
-            port_results.append(
-                {
-                    "port": port,
-                    "host": info["host"],
-                    "kind": "service+web",
-                    "services": info["services"],
-                    "state": "port_collision",
-                    "status": "error",
-                    "note": msg,
-                }
-            )
-            continue
-
-        if port in excluded:
-            port_results.append(
-                {
-                    "port": port,
-                    "host": info["host"],
-                    "kind": "service",
-                    "services": info["services"],
-                    "state": "excluded",
-                    "status": "ok",
-                    "note": f"port {port} excluded from check",
-                }
-            )
-            continue
-
-        occupied = bool(probe_port(info["host"], port))
-        if not occupied:
-            port_results.append(
-                {
-                    "port": port,
-                    "host": info["host"],
-                    "kind": "service",
-                    "services": info["services"],
-                    "state": "free",
-                    "status": "ok",
-                    "note": f"port {port} free ({svc_label})",
-                }
-            )
-            continue
-
-        healthy_url = ""
-        for url in info["health_urls"]:
-            if probe_health(url):
-                healthy_url = url
-                break
-
-        if healthy_url:
-            note = f"{port} listening ({svc_label} healthy)"
-            running_notes.append(note)
-            port_results.append(
-                {
-                    "port": port,
-                    "host": info["host"],
-                    "kind": "service",
-                    "services": info["services"],
-                    "state": "service_running",
-                    "status": "ok",
-                    "health_url": healthy_url,
-                    "note": note,
-                }
-            )
-        else:
-            note = f"port {port} ({svc_label}) is occupied by an unexpected or unhealthy process"
-            st: CheckStatus = "error" if is_active else "warn"
-            if st == "error":
-                errors.append(note)
-            else:
-                warns.append(note)
-            port_results.append(
-                {
-                    "port": port,
-                    "host": info["host"],
-                    "kind": "service",
-                    "services": info["services"],
-                    "state": "occupied_conflict",
-                    "status": st,
-                    "note": note,
-                }
-            )
+        entry, err, warn, running_note = _check_single_service_port(
+            port,
+            service_ports[port],
+            eff_web_port=eff_web_port,
+            excluded=excluded,
+            probe_port=probe_port,
+            probe_health=probe_health,
+        )
+        port_results.append(entry)
+        if err:
+            errors.append(err)
+        if warn:
+            warns.append(warn)
+        if running_note:
+            running_notes.append(running_note)
 
     # Check Web workbench port if it did not collide with a service port above
     if eff_web_port not in service_ports:
         if eff_web_port in excluded:
             port_results.append(
-                {
-                    "port": eff_web_port,
-                    "host": eff_web_host,
-                    "kind": "web",
-                    "services": ["tome-web"],
-                    "state": "excluded",
-                    "status": "ok",
-                    "note": f"web port {eff_web_port} skipped (current server)",
-                }
+                _port_entry(
+                    eff_web_port, eff_web_host, kind="web", services=["tome-web"],
+                    state="excluded", status="ok",
+                    note=f"web port {eff_web_port} skipped (current server)",
+                )
+            )
+        elif probe_port(eff_web_host, eff_web_port):
+            note = f"web workbench port {eff_web_port} is already occupied"
+            errors.append(note)
+            port_results.append(
+                _port_entry(
+                    eff_web_port, eff_web_host, kind="web", services=["tome-web"],
+                    state="occupied_conflict", status="error", note=note,
+                )
             )
         else:
-            web_occupied = bool(probe_port(eff_web_host, eff_web_port))
-            if web_occupied:
-                note = f"web workbench port {eff_web_port} is already occupied"
-                errors.append(note)
-                port_results.append(
-                    {
-                        "port": eff_web_port,
-                        "host": eff_web_host,
-                        "kind": "web",
-                        "services": ["tome-web"],
-                        "state": "occupied_conflict",
-                        "status": "error",
-                        "note": note,
-                    }
+            port_results.append(
+                _port_entry(
+                    eff_web_port, eff_web_host, kind="web", services=["tome-web"],
+                    state="free", status="ok", note=f"web port {eff_web_port} free",
                 )
-            else:
-                port_results.append(
-                    {
-                        "port": eff_web_port,
-                        "host": eff_web_host,
-                        "kind": "web",
-                        "services": ["tome-web"],
-                        "state": "free",
-                        "status": "ok",
-                        "note": f"web port {eff_web_port} free",
-                    }
-                )
+            )
 
     if errors:
         return DoctorCheck(

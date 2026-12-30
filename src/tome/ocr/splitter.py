@@ -33,6 +33,23 @@ _CODE_LINE_HINT_RE = re.compile(
     r"[{}];?\s*$)"
 )
 _MATH_MATRIX_DELIM_RE = re.compile(r"[\uf8eb-\uf8fe\u239b-\u23ad]")
+_LATEX_MATRIX_RE = re.compile(r"\\begin\{(?:[pbvBV]?matrix|array)\}")
+_MATRIX_PROSE_CUE_RE = re.compile(
+    r"(?:"
+    r"(?:矩阵|掩码|卷积核)\s*[A-Za-z][A-Za-z0-9_']*\s*[=＝]"
+    r"|\b(?:matrix|mask|kernel)\s+[A-Za-z][A-Za-z0-9_']*\s*[=＝]"
+    r"|\d+\s*[×xX*]\s*\d+\s*(?:的)?\s*(?:输入|输出|卷积|二维)?\s*(?:矩阵|掩码|卷积核|matrix|mask|kernel)"
+    r"|(?:矩阵|掩码|卷积核)\s*[A-Za-z0-9_']*\s*(?:为|如下)\s*[:：]"
+    r")",
+    re.IGNORECASE,
+)
+_MATRIX_INLINE_NUMS_RE = re.compile(
+    r"[=＝]\s*[-−+]?\d+(?:\.\d+)?(?:\s+[-−+]?\d+(?:\.\d+)?)+"
+)
+_MATRIX_NUM_ROW_RE = re.compile(
+    r"^\s*[-−+]?\d+(?:\.\d+)?(?:\s+[-−+]?\d+(?:\.\d+)?){1,}\s*$",
+    re.MULTILINE,
+)
 _MATH_MATRIX_WARNING = (
     "检测到多行数学矩阵或复杂公式排版，纯文本提取可能存在行列错位，"
     "建议在右侧「原图对照」核对并框选附图或执行局部 VLM 精识"
@@ -182,8 +199,16 @@ def has_figure_cue(text: str) -> bool:
 
 
 def has_math_matrix_cue(text: str) -> bool:
-    """Return True when text contains tall multi-row matrix bracket glyphs (e.g. LaTeX PUA delimiters)."""
-    return bool(_MATH_MATRIX_DELIM_RE.search(text or ""))
+    """Return True when text contains unformatted 2D math matrices that may lose alignment."""
+    raw = text or ""
+    if _LATEX_MATRIX_RE.search(raw):
+        return False
+    if _MATH_MATRIX_DELIM_RE.search(raw):
+        return True
+    if _MATRIX_PROSE_CUE_RE.search(raw):
+        if _MATRIX_INLINE_NUMS_RE.search(raw) or _MATRIX_NUM_ROW_RE.search(raw):
+            return True
+    return False
 
 
 def extract_material_title(text: str) -> str:
@@ -632,6 +657,56 @@ def _sources_for_span(line_sources: Sequence[str], start: int, end: int) -> list
     return out
 
 
+def _classify_non_option_block(
+    text: str,
+    source_image_ids: Sequence[str],
+    *,
+    partial_warning: str,
+    fallback_warning: str,
+    guard_trailing_question_cue: bool = False,
+) -> DraftBlock:
+    """Classify a text chunk without a complete A..H option group as a partial question or context."""
+    has_matrix = has_math_matrix_cue(text)
+    if _looks_like_partial_question(text):
+        breaks = has_section_break(text)
+        warns = [partial_warning]
+        if has_matrix:
+            warns.append(_MATH_MATRIX_WARNING)
+        return DraftBlock(
+            kind="question",
+            text=text,
+            label=extract_question_label(text),
+            warnings=warns,
+            uses_context="none" if breaks else "auto",
+            breaks_context=breaks,
+            has_figure=has_figure_cue(text) or has_matrix,
+            source_image_ids=list(source_image_ids),
+        )
+
+    is_ctx = _looks_like_context_material(text)
+    if is_ctx and guard_trailing_question_cue:
+        last_line = text.splitlines()[-1] if text.splitlines() else ""
+        if _QUESTION_CUE_RE.search(last_line):
+            is_ctx = False
+    if is_ctx:
+        return _make_context_block(text, source_image_ids=source_image_ids)
+
+    breaks = has_section_break(text)
+    warns = [fallback_warning]
+    if has_matrix:
+        warns.append(_MATH_MATRIX_WARNING)
+    return DraftBlock(
+        kind="question",
+        text=text,
+        label=extract_question_label(text),
+        warnings=warns,
+        uses_context="none" if breaks else "auto",
+        breaks_context=breaks,
+        has_figure=has_figure_cue(text) or has_matrix,
+        source_image_ids=list(source_image_ids),
+    )
+
+
 def _split_sourced_lines(
     lines: list[str],
     line_sources: list[str],
@@ -662,81 +737,25 @@ def _split_sourced_lines(
             rest_text = "\n".join(rest_lines).strip()
             if rest_text:
                 rest_sources = _sources_for_span(line_sources, consumed, len(lines))
-                rest_matrix = has_math_matrix_cue(rest_text)
-                if _looks_like_partial_question(rest_text):
-                    warns = ["页尾题目不完整（可能跨页截断），请与下一页页首合并"]
-                    if rest_matrix:
-                        warns.append(_MATH_MATRIX_WARNING)
-                    blocks.append(
-                        DraftBlock(
-                            kind="question",
-                            text=rest_text,
-                            label=extract_question_label(rest_text),
-                            warnings=warns,
-                            uses_context="none" if has_section_break(rest_text) else "auto",
-                            breaks_context=has_section_break(rest_text),
-                            has_figure=has_figure_cue(rest_text) or rest_matrix,
-                            source_image_ids=rest_sources,
-                        )
+                blocks.append(
+                    _classify_non_option_block(
+                        rest_text,
+                        rest_sources,
+                        partial_warning="页尾题目不完整（可能跨页截断），请与下一页页首合并",
+                        fallback_warning="未检测到完整选项，可能为跨页片段（可向上合并或转为共享材料）",
                     )
-                elif _looks_like_context_material(rest_text):
-                    blocks.append(_make_context_block(rest_text, source_image_ids=rest_sources))
-                else:
-                    warns = ["未检测到完整选项，可能为跨页片段（可向上合并或转为共享材料）"]
-                    if rest_matrix:
-                        warns.append(_MATH_MATRIX_WARNING)
-                    blocks.append(
-                        DraftBlock(
-                            kind="question",
-                            text=rest_text,
-                            label=extract_question_label(rest_text),
-                            warnings=warns,
-                            uses_context="none" if has_section_break(rest_text) else "auto",
-                            breaks_context=has_section_break(rest_text),
-                            has_figure=has_figure_cue(rest_text) or rest_matrix,
-                            source_image_ids=rest_sources,
-                        )
-                    )
+                )
             return blocks
 
         all_sources = _sources_for_span(line_sources, 0, len(lines))
-        all_matrix = has_math_matrix_cue(cleaned)
-        if _looks_like_partial_question(cleaned):
-            breaks = has_section_break(cleaned)
-            warns = ["题目选项不完整（可能跨页截断），请与下一页页首合并"]
-            if all_matrix:
-                warns.append(_MATH_MATRIX_WARNING)
-            blocks.append(
-                DraftBlock(
-                    kind="question",
-                    text=cleaned,
-                    label=extract_question_label(cleaned),
-                    warnings=warns,
-                    uses_context="none" if breaks else "auto",
-                    breaks_context=breaks,
-                    has_figure=has_figure_cue(cleaned) or all_matrix,
-                    source_image_ids=all_sources,
-                )
+        blocks.append(
+            _classify_non_option_block(
+                cleaned,
+                all_sources,
+                partial_warning="题目选项不完整（可能跨页截断），请与下一页页首合并",
+                fallback_warning="未检测到完整选项，可能为跨页片段（可向上合并或转为共享材料）",
             )
-        elif _looks_like_context_material(cleaned):
-            blocks.append(_make_context_block(cleaned, source_image_ids=all_sources))
-        else:
-            breaks = has_section_break(cleaned)
-            warns = ["未检测到完整选项，可能为跨页片段（可向上合并或转为共享材料）"]
-            if all_matrix:
-                warns.append(_MATH_MATRIX_WARNING)
-            blocks.append(
-                DraftBlock(
-                    kind="question",
-                    text=cleaned,
-                    label=extract_question_label(cleaned),
-                    warnings=warns,
-                    uses_context="none" if breaks else "auto",
-                    breaks_context=breaks,
-                    has_figure=has_figure_cue(cleaned) or all_matrix,
-                    source_image_ids=all_sources,
-                )
-            )
+        )
         return blocks
 
     cursor = 0
@@ -799,43 +818,15 @@ def _split_sourced_lines(
     trailing = "\n".join(lines[cursor:]).strip()
     if trailing:
         trail_sources = _sources_for_span(line_sources, cursor, len(lines))
-        trail_matrix = has_math_matrix_cue(trailing)
-        if _looks_like_partial_question(trailing):
-            breaks = has_section_break(trailing)
-            warns = ["页尾题目不完整（可能跨页截断），请与下一页页首合并"]
-            if trail_matrix:
-                warns.append(_MATH_MATRIX_WARNING)
-            blocks.append(
-                DraftBlock(
-                    kind="question",
-                    text=trailing,
-                    label=extract_question_label(trailing),
-                    warnings=warns,
-                    uses_context="none" if breaks else "auto",
-                    breaks_context=breaks,
-                    has_figure=has_figure_cue(trailing) or trail_matrix,
-                    source_image_ids=trail_sources,
-                )
+        blocks.append(
+            _classify_non_option_block(
+                trailing,
+                trail_sources,
+                partial_warning="页尾题目不完整（可能跨页截断），请与下一页页首合并",
+                fallback_warning="页尾片段未含完整选项，可能与下一页合并",
+                guard_trailing_question_cue=True,
             )
-        elif _looks_like_context_material(trailing) and not _QUESTION_CUE_RE.search(trailing.splitlines()[-1]):
-            blocks.append(_make_context_block(trailing, source_image_ids=trail_sources))
-        else:
-            breaks = has_section_break(trailing)
-            warns = ["页尾片段未含完整选项，可能与下一页合并"]
-            if trail_matrix:
-                warns.append(_MATH_MATRIX_WARNING)
-            blocks.append(
-                DraftBlock(
-                    kind="question",
-                    text=trailing,
-                    label=extract_question_label(trailing),
-                    warnings=warns,
-                    uses_context="none" if breaks else "auto",
-                    breaks_context=breaks,
-                    has_figure=has_figure_cue(trailing) or trail_matrix,
-                    source_image_ids=trail_sources,
-                )
-            )
+        )
 
     return blocks
 

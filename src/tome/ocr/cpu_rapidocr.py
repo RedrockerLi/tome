@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import statistics
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .base import OcrError, PageDraft
+from .layout import VisualLine, reconstruct_visual_rows
 from .preprocess import prepare_image
 from .splitter import split_page_text
 
@@ -50,7 +50,7 @@ def normalize_rapidocr_output(raw_out: Any) -> list[tuple[Any, str, float]]:
 
 def reconstruct_lines_from_boxes(records: Sequence[Any]) -> str:
     """Reconstruct readable text with approximate indentation from RapidOCR detections."""
-    items: list[tuple[float, float, float, float, str]] = []
+    items: list[VisualLine] = []
     for rec in records or []:
         if not isinstance(rec, (list, tuple)) or len(rec) < 2:
             continue
@@ -60,57 +60,17 @@ def reconstruct_lines_from_boxes(records: Sequence[Any]) -> str:
         try:
             xs = [float(pt[0]) for pt in box]
             ys = [float(pt[1]) for pt in box]
-            x0, x1 = min(xs), max(xs)
-            y0, y1 = min(ys), max(ys)
-            y_mid = (y0 + y1) / 2.0
-            height = max(1.0, y1 - y0)
+            items.append(VisualLine(min(xs), min(ys), max(xs), max(ys), text))
         except Exception:
             continue
-        items.append((y_mid, x0, x1, height, text))
 
-    if not items:
-        return ""
-
-    items.sort(key=lambda it: (it[0], it[1]))
-    med_h = statistics.median(it[3] for it in items)
-    line_tol = max(6.0, med_h * 0.55)
-    min_x = min(it[1] for it in items)
-    char_w = max(4.0, med_h * 0.55)
-
-    rows: list[list[tuple[float, float, float, float, str]]] = []
-    for it in items:
-        if not rows:
-            rows.append([it])
-            continue
-        prev_y = statistics.mean(x[0] for x in rows[-1])
-        if abs(it[0] - prev_y) <= line_tol:
-            rows[-1].append(it)
-        else:
-            rows.append([it])
-
-    out_lines: list[str] = []
-    prev_bottom: float | None = None
-    for row in rows:
-        row.sort(key=lambda it: it[1])
-        row_top = min(it[0] - it[3] / 2.0 for it in row)
-        row_bottom = max(it[0] + it[3] / 2.0 for it in row)
-        if prev_bottom is not None and (row_top - prev_bottom) > med_h * 1.1:
-            out_lines.append("")
-        prev_bottom = row_bottom
-
-        indent_px = max(0.0, row[0][1] - min_x)
-        indent_spaces = min(16, int(round(indent_px / char_w)))
-        # Suppress 1-2 space jitter from camera perspective skew.
-        prefix = " " * indent_spaces if indent_spaces >= 3 else ""
-
-        parts: list[str] = [row[0][4]]
-        for prev_it, cur_it in zip(row, row[1:]):
-            gap = cur_it[1] - prev_it[2]
-            sep = "  " if gap > char_w * 2.2 else " "
-            parts.append(sep + cur_it[4])
-        out_lines.append(prefix + "".join(parts))
-
-    return "\n".join(out_lines).strip()
+    return reconstruct_visual_rows(
+        items,
+        min_line_tol=6.0,
+        line_tol_ratio=0.55,
+        min_char_w=4.0,
+        allow_tight_join=False,
+    )
 
 
 class RapidOcrBackend:

@@ -4,22 +4,16 @@ from __future__ import annotations
 
 import threading
 import time
-from urllib.parse import urlsplit
 
 import httpx
 import numpy as np
 
+from tome.net import is_loopback_url
 from tome.services import ServiceManager
 
 from .base import EmbeddingBackend, l2_normalize
 
 _RETRYABLE = frozenset({408, 429, 500, 502, 503, 504})
-_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-
-
-def _is_loopback(url: str) -> bool:
-    host = (urlsplit(url).hostname or "").strip().lower()
-    return host in _LOOPBACK_HOSTS or host.endswith(".localhost")
 
 
 class OpenAIEmbeddingBackend(EmbeddingBackend):
@@ -55,7 +49,7 @@ class OpenAIEmbeddingBackend(EmbeddingBackend):
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(
             timeout=httpx.Timeout(timeout_sec, connect=10.0),
-            trust_env=not _is_loopback(self._base_url),
+            trust_env=not is_loopback_url(self._base_url),
         )
 
     @property

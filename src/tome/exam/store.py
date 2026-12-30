@@ -14,6 +14,18 @@ from tome.ocr import PageDraft
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, dest)
+
+
+def _atomic_write_text(dest: Path, text: str) -> None:
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, dest)
+
+
 def create_session_dir(runs_dir: Path, kb_name: str) -> Path:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     base = Path(runs_dir) / f"exam_{kb_name}_{stamp}"
@@ -51,10 +63,7 @@ class ExamStore:
             ext = ".png"
         stem = _SAFE_NAME_RE.sub("_", Path(filename or "image").stem).strip("_")[:48] or "page"
         dest_name = f"{image_id}_{stem}{ext}"
-        dest = self.images_dir / dest_name
-        tmp = dest.with_suffix(dest.suffix + ".tmp")
-        tmp.write_bytes(raw_bytes)
-        os.replace(tmp, dest)
+        _atomic_write_bytes(self.images_dir / dest_name, raw_bytes)
         return f"images/{dest_name}"
 
     def save_pdf_bytes(self, pdf_id: str, filename: str, raw_bytes: bytes) -> str:
@@ -63,10 +72,7 @@ class ExamStore:
             or "document"
         )
         dest_name = f"{pdf_id}_{stem}.pdf"
-        dest = self.pdfs_dir / dest_name
-        tmp = dest.with_suffix(".pdf.tmp")
-        tmp.write_bytes(raw_bytes)
-        os.replace(tmp, dest)
+        _atomic_write_bytes(self.pdfs_dir / dest_name, raw_bytes)
         return f"pdfs/{dest_name}"
 
     def resolve_image_path(self, stored_path: str) -> Path:
@@ -135,21 +141,11 @@ class ExamStore:
 
     def save_ocr_draft(self, draft: PageDraft) -> Path:
         dest = self.ocr_dir / f"{draft.image_id}.json"
-        tmp = dest.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps(draft.to_dict(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(tmp, dest)
+        _atomic_write_text(dest, json.dumps(draft.to_dict(), ensure_ascii=False, indent=2))
         return dest
 
     def save_state(self, state: dict[str, Any]) -> None:
-        tmp = self.state_path.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps(state, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(tmp, self.state_path)
+        _atomic_write_text(self.state_path, json.dumps(state, ensure_ascii=False, indent=2))
 
     def load_state(self) -> dict[str, Any] | None:
         if not self.state_path.is_file():

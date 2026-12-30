@@ -26,6 +26,31 @@ if TYPE_CHECKING:
     from .session import ExamSession
 
 
+def _require_non_negative_float(value: Any, label: str) -> float:
+    v = float(value)
+    if v < 0:
+        raise ValueError(f"{label} 不能小于 0。")
+    return v
+
+
+def _require_int_range(
+    value: Any,
+    label: str,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
+    v = int(value)
+    if min_val is not None and max_val is not None:
+        if v < min_val or v > max_val:
+            raise ValueError(f"{label} 必须在 {min_val} 到 {max_val} 之间。")
+    elif min_val is not None and v < min_val:
+        raise ValueError(f"{label} 不能小于 {min_val}。")
+    elif max_val is not None and v > max_val:
+        raise ValueError(f"{label} 不能大于 {max_val}。")
+    return v
+
+
 class SettingsBridge:
     """Bridges Web settings API with config.yaml, per-KB profile.yaml, and live ExamSession state."""
 
@@ -311,9 +336,11 @@ class SettingsBridge:
                     temperature = float(raw_entry.get("temperature", 0.0))
                     if temperature < 0 or temperature > 2.0:
                         raise ValueError(f"模型 Profile '{name}' 的 temperature 必须在 0 到 2 之间。")
-                    max_tokens = int(raw_entry.get("max_tokens", 32768))
-                    if max_tokens < 64:
-                        raise ValueError(f"模型 Profile '{name}' 的 max_tokens 不能小于 64。")
+                    max_tokens = _require_int_range(
+                        raw_entry.get("max_tokens", 32768),
+                        f"模型 Profile '{name}' 的 max_tokens",
+                        min_val=64,
+                    )
                     extra_body = raw_entry.get("extra_body", {})
                     if extra_body is None:
                         extra_body = {}
@@ -323,14 +350,16 @@ class SettingsBridge:
                     entry_out["max_tokens"] = max_tokens
                     entry_out["extra_body"] = copy.deepcopy(extra_body)
                 else:
-                    batch_size = int(raw_entry.get("batch_size", 8))
-                    if batch_size < 1:
-                        raise ValueError(f"Embedding Profile '{name}' 的 batch_size 不能小于 1。")
-                    max_batch_chars = int(raw_entry.get("max_batch_chars", 4500))
-                    if max_batch_chars < 256:
-                        raise ValueError(f"Embedding Profile '{name}' 的 max_batch_chars 不能小于 256。")
-                    entry_out["batch_size"] = batch_size
-                    entry_out["max_batch_chars"] = max_batch_chars
+                    entry_out["batch_size"] = _require_int_range(
+                        raw_entry.get("batch_size", 8),
+                        f"Embedding Profile '{name}' 的 batch_size",
+                        min_val=1,
+                    )
+                    entry_out["max_batch_chars"] = _require_int_range(
+                        raw_entry.get("max_batch_chars", 4500),
+                        f"Embedding Profile '{name}' 的 max_batch_chars",
+                        min_val=256,
+                    )
                 cleaned_profs[name] = entry_out
             next_profiles = cleaned_profs
 
@@ -385,10 +414,9 @@ class SettingsBridge:
             ocr_patch["default_backend"] = b
             next_backend = b
         if "max_image_side" in raw_ocr:
-            ms = int(raw_ocr["max_image_side"])
-            if ms < 512 or ms > 8192:
-                raise ValueError("ocr.max_image_side 必须在 512 到 8192 之间。")
-            ocr_patch["max_image_side"] = ms
+            ocr_patch["max_image_side"] = _require_int_range(
+                raw_ocr["max_image_side"], "ocr.max_image_side", min_val=512, max_val=8192
+            )
         return ocr_patch, next_backend
 
     @staticmethod
@@ -405,9 +433,7 @@ class SettingsBridge:
             exam_patch["host"] = h
             next_exam_cfg.host = h
         if "port" in raw_exam:
-            p = int(raw_exam["port"])
-            if p < 1 or p > 65535:
-                raise ValueError("exam.port 必须在 1 到 65535 之间。")
+            p = _require_int_range(raw_exam["port"], "exam.port", min_val=1, max_val=65535)
             if p != current_exam_cfg.port:
                 restart_server = True
             exam_patch["port"] = p
@@ -433,15 +459,13 @@ class SettingsBridge:
             if "enabled" in sk:
                 sk_patch["enabled"] = bool(sk["enabled"])
             if "default_top_k" in sk:
-                dtk = int(sk["default_top_k"])
-                if dtk < 1 or dtk > 50:
-                    raise ValueError("search_knowledge.default_top_k 必须在 1 到 50 之间。")
-                sk_patch["default_top_k"] = dtk
+                sk_patch["default_top_k"] = _require_int_range(
+                    sk["default_top_k"], "search_knowledge.default_top_k", min_val=1, max_val=50
+                )
             if "max_top_k" in sk:
-                mtk = int(sk["max_top_k"])
-                if mtk < 1 or mtk > 50:
-                    raise ValueError("search_knowledge.max_top_k 必须在 1 到 50 之间。")
-                sk_patch["max_top_k"] = mtk
+                sk_patch["max_top_k"] = _require_int_range(
+                    sk["max_top_k"], "search_knowledge.max_top_k", min_val=1, max_val=50
+                )
             if "default_top_k" in sk_patch and "max_top_k" in sk_patch:
                 if sk_patch["max_top_k"] < sk_patch["default_top_k"]:
                     raise ValueError("search_knowledge.max_top_k 不能小于 default_top_k。")
@@ -454,15 +478,13 @@ class SettingsBridge:
                 mode = normalize_tool_mode(calc["enabled"])
                 calc_patch["enabled"] = "auto" if mode == "auto" else (mode == "always")
             if "max_calls" in calc:
-                mc = int(calc["max_calls"])
-                if mc < 1 or mc > 20:
-                    raise ValueError("calculator.max_calls 必须在 1 到 20 之间。")
-                calc_patch["max_calls"] = mc
+                calc_patch["max_calls"] = _require_int_range(
+                    calc["max_calls"], "calculator.max_calls", min_val=1, max_val=20
+                )
             if "max_steps" in calc:
-                ms = int(calc["max_steps"])
-                if ms < 1 or ms > 200:
-                    raise ValueError("calculator.max_steps 必须在 1 到 200 之间。")
-                calc_patch["max_steps"] = ms
+                calc_patch["max_steps"] = _require_int_range(
+                    calc["max_steps"], "calculator.max_steps", min_val=1, max_val=200
+                )
             if "gate_extra_keywords" in calc:
                 kws = calc["gate_extra_keywords"]
                 if isinstance(kws, str):
@@ -482,20 +504,17 @@ class SettingsBridge:
             raise ValueError("agent 配置必须为对象。")
         agent_patch: dict[str, Any] = {}
         if "max_tool_rounds" in raw_agent:
-            mtr = int(raw_agent["max_tool_rounds"])
-            if mtr < 0 or mtr > 20:
-                raise ValueError("agent.max_tool_rounds 必须在 0 到 20 之间。")
-            agent_patch["max_tool_rounds"] = mtr
+            agent_patch["max_tool_rounds"] = _require_int_range(
+                raw_agent["max_tool_rounds"], "agent.max_tool_rounds", min_val=0, max_val=20
+            )
         if "time_budget_sec" in raw_agent:
-            tb = float(raw_agent["time_budget_sec"])
-            if tb < 0:
-                raise ValueError("agent.time_budget_sec 不能小于 0。")
-            agent_patch["time_budget_sec"] = tb
+            agent_patch["time_budget_sec"] = _require_non_negative_float(
+                raw_agent["time_budget_sec"], "agent.time_budget_sec"
+            )
         if "wrapup_reserve_sec" in raw_agent:
-            wr = float(raw_agent["wrapup_reserve_sec"])
-            if wr < 0:
-                raise ValueError("agent.wrapup_reserve_sec 不能小于 0。")
-            agent_patch["wrapup_reserve_sec"] = wr
+            agent_patch["wrapup_reserve_sec"] = _require_non_negative_float(
+                raw_agent["wrapup_reserve_sec"], "agent.wrapup_reserve_sec"
+            )
         if "choice_system_prompt" in raw_agent:
             agent_patch["choice_system_prompt"] = str(raw_agent["choice_system_prompt"] or "")
         if "open_system_prompt" in raw_agent:
@@ -518,177 +537,164 @@ class SettingsBridge:
             ("rrf_k", 1),
         ):
             if ik in raw_ret:
-                iv = int(raw_ret[ik])
-                if iv < lo:
-                    raise ValueError(f"retrieval.{ik} 不能小于 {lo}。")
-                ret_patch[ik] = iv
+                ret_patch[ik] = _require_int_range(raw_ret[ik], f"retrieval.{ik}", min_val=lo)
         for fk in ("dense_weight", "lexical_weight"):
             if fk in raw_ret:
-                fv = float(raw_ret[fk])
-                if fv < 0:
-                    raise ValueError(f"retrieval.{fk} 不能小于 0。")
-                ret_patch[fk] = fv
+                ret_patch[fk] = _require_non_negative_float(raw_ret[fk], f"retrieval.{fk}")
         return ret_patch
 
     # ------------------------------------------------------------------
     # Update settings & hot-reload
     # ------------------------------------------------------------------
 
-    def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Validate, atomically persist to YAML, and hot-apply settings to the live ExamSession."""
-        if not isinstance(payload, dict):
-            raise ValueError("设置数据必须为 JSON 对象。")
-
+    def _collect_validated_updates_locked(self, payload: dict[str, Any]) -> dict[str, Any]:
         s = self._session
+        gcfg = s.global_cfg
+        existing_models = (
+            copy.deepcopy(gcfg.models) if gcfg is not None else copy.deepcopy(DEFAULT_MODELS)
+        )
         global_updates: dict[str, Any] = {}
         replace_global_keys: set[str] = set()
         kb_updates: dict[str, Any] = {}
-
         need_solver_reload = False
         need_ocr_reload = False
         restart_server = False
-        changed_active_services: list[str] = []
-        messages: list[str] = []
 
-        with s._lock:
-            gcfg = s.global_cfg
-            existing_models = copy.deepcopy(gcfg.models) if gcfg is not None else copy.deepcopy(DEFAULT_MODELS)
+        # 1. Services (validate first so model profile service references can check against it)
+        cleaned_services: dict[str, dict[str, Any]] | None = None
+        effective_service_names = set(
+            gcfg.services.keys() if gcfg is not None else s.service_manager.specs.keys()
+        )
+        if "services" in payload:
+            prev_svcs = (gcfg.services if gcfg is not None else {}) or {}
+            cleaned_services = self._validate_services(payload["services"], prev_svcs)
+            global_updates["services"] = cleaned_services
+            replace_global_keys.add("services")
+            effective_service_names = set(cleaned_services.keys())
 
-            # 1. Services (validate first so model profile service references can check against it)
-            cleaned_services: dict[str, dict[str, Any]] | None = None
-            effective_service_names = set(
-                (gcfg.services.keys() if gcfg is not None else s.service_manager.specs.keys())
+        # 2. Models (unified 3-role bindings + profiles pool)
+        next_models = copy.deepcopy(existing_models)
+        if "models" in payload:
+            next_models = self._validate_models(
+                payload["models"],
+                existing_models,
+                effective_service_names,
             )
-            if "services" in payload:
-                prev_svcs = (gcfg.services if gcfg is not None else {}) or {}
-                cleaned_services = self._validate_services(payload["services"], prev_svcs)
-                global_updates["services"] = cleaned_services
-                replace_global_keys.add("services")
-                effective_service_names = set(cleaned_services.keys())
+            global_updates["models"] = next_models
+            replace_global_keys.add("models")
+            s._embedding_profile_override = None
+            need_solver_reload = True
+            need_ocr_reload = True
 
-            # 2. Models (unified 3-role bindings + profiles pool)
-            next_models = copy.deepcopy(existing_models)
-            if "models" in payload:
-                next_models = self._validate_models(
-                    payload["models"],
-                    existing_models,
-                    effective_service_names,
-                )
-                global_updates["models"] = next_models
-                replace_global_keys.add("models")
-                s._embedding_profile_override = None
-                need_solver_reload = True
+        # 3. OCR (general OCR preferences only)
+        next_ocr_backend = s._ocr_backend_name
+        if "ocr" in payload:
+            ocr_patch, next_ocr_backend = self._validate_ocr(payload["ocr"], s._ocr_backend_name)
+            if ocr_patch:
+                global_updates["ocr"] = ocr_patch
                 need_ocr_reload = True
 
-            # 3. OCR (general OCR preferences only)
-            next_ocr_backend = s._ocr_backend_name
-            if "ocr" in payload:
-                ocr_patch, next_ocr_backend = self._validate_ocr(payload["ocr"], s._ocr_backend_name)
-                if ocr_patch:
-                    global_updates["ocr"] = ocr_patch
-                    need_ocr_reload = True
+        # 4. Exam (general workbench preferences)
+        next_exam_cfg = copy.deepcopy(s.exam_cfg)
+        if "exam" in payload:
+            exam_patch, next_exam_cfg, restart_server = self._validate_exam(
+                payload["exam"], s.exam_cfg
+            )
+            if exam_patch:
+                global_updates["exam"] = exam_patch
 
-            # 4. Exam (general workbench preferences)
-            next_exam_cfg = copy.deepcopy(s.exam_cfg)
-            if "exam" in payload:
-                exam_patch, next_exam_cfg, restart_server = self._validate_exam(payload["exam"], s.exam_cfg)
-                if exam_patch:
-                    global_updates["exam"] = exam_patch
-
-            # 5. Tools (per-KB profile.yaml)
-            if "tools" in payload:
-                tools_patch = self._validate_tools(payload["tools"])
-                if tools_patch:
-                    kb_updates["tools"] = tools_patch
+        # 5. Tools, Agent & Retrieval (per-KB profile.yaml)
+        for section, validator in (
+            ("tools", self._validate_tools),
+            ("agent", self._validate_agent),
+            ("retrieval", self._validate_retrieval),
+        ):
+            if section in payload:
+                patch = validator(payload[section])
+                if patch:
+                    kb_updates[section] = patch
                     need_solver_reload = True
 
-            # 6. KB Agent & Retrieval
-            if "agent" in payload:
-                agent_patch = self._validate_agent(payload["agent"])
-                if agent_patch:
-                    kb_updates["agent"] = agent_patch
-                    need_solver_reload = True
+        return {
+            "global_updates": global_updates,
+            "replace_global_keys": replace_global_keys,
+            "kb_updates": kb_updates,
+            "cleaned_services": cleaned_services,
+            "next_models": next_models,
+            "next_ocr_backend": next_ocr_backend,
+            "next_exam_cfg": next_exam_cfg,
+            "need_solver_reload": need_solver_reload,
+            "need_ocr_reload": need_ocr_reload,
+            "restart_server": restart_server,
+        }
 
-            if "retrieval" in payload:
-                ret_patch = self._validate_retrieval(payload["retrieval"])
-                if ret_patch:
-                    kb_updates["retrieval"] = ret_patch
-                    need_solver_reload = True
+    def _persist_settings_locked(self, plan: dict[str, Any]) -> tuple[bool, bool, list[str]]:
+        s = self._session
+        gcfg = s.global_cfg
+        changed_active_services: list[str] = []
 
-            # Validate service update against running managed services BEFORE writing files.
-            if cleaned_services is not None:
-                temp_gcfg = GlobalConfig(
-                    root=gcfg.root if gcfg is not None else Path.cwd(),
-                    config_path=gcfg.config_path if gcfg is not None else Path("config.yaml"),
-                    models=next_models,
-                    kb_root=gcfg.kb_root if gcfg is not None else Path("kb"),
-                    runs_dir=gcfg.runs_dir if gcfg is not None else Path("runs"),
-                    services=cleaned_services,
-                )
-                new_specs = resolve_service_specs(temp_gcfg)
-                svc_diff = s.service_manager.update_specs(new_specs)
-                changed_active_services = svc_diff.get("changed_active", [])
+        # Validate service update against running managed services BEFORE writing files.
+        cleaned_services = plan["cleaned_services"]
+        if cleaned_services is not None:
+            temp_gcfg = GlobalConfig(
+                root=gcfg.root if gcfg is not None else Path.cwd(),
+                config_path=gcfg.config_path if gcfg is not None else Path("config.yaml"),
+                models=plan["next_models"],
+                kb_root=gcfg.kb_root if gcfg is not None else Path("kb"),
+                runs_dir=gcfg.runs_dir if gcfg is not None else Path("runs"),
+                services=cleaned_services,
+            )
+            new_specs = resolve_service_specs(temp_gcfg)
+            svc_diff = s.service_manager.update_specs(new_specs)
+            changed_active_services = svc_diff.get("changed_active", [])
 
-            # Persist YAML updates atomically.
-            persisted_global = False
-            if global_updates and gcfg is not None:
-                update_yaml_sections(
-                    gcfg.config_path,
-                    global_updates,
-                    replace_keys=replace_global_keys,
-                )
-                s.global_cfg = load_global_config(root=gcfg.root, config_file=gcfg.config_path)
-                persisted_global = True
+        # Persist YAML updates atomically.
+        persisted_global = False
+        if plan["global_updates"] and gcfg is not None:
+            update_yaml_sections(
+                gcfg.config_path,
+                plan["global_updates"],
+                replace_keys=plan["replace_global_keys"],
+            )
+            s.global_cfg = load_global_config(root=gcfg.root, config_file=gcfg.config_path)
+            persisted_global = True
 
-            persisted_kb = False
-            if kb_updates:
-                if "tools" in kb_updates:
-                    for tname, tpatch in kb_updates["tools"].items():
-                        cur_t = s.kb_profile.tools.get(tname)
-                        if isinstance(cur_t, dict) and isinstance(tpatch, dict):
-                            cur_t.update(tpatch)
-                        else:
-                            s.kb_profile.tools[tname] = copy.deepcopy(tpatch)
-                if "agent" in kb_updates:
-                    s.kb_profile.agent.update(kb_updates["agent"])
-                if "retrieval" in kb_updates:
-                    s.kb_profile.retrieval.update(kb_updates["retrieval"])
-                if s.kb_profile.profile_path.parent.is_dir():
-                    update_yaml_sections(s.kb_profile.profile_path, kb_updates)
-                    persisted_kb = True
+        persisted_kb = False
+        kb_updates = plan["kb_updates"]
+        if kb_updates:
+            if "tools" in kb_updates:
+                for tname, tpatch in kb_updates["tools"].items():
+                    cur_t = s.kb_profile.tools.get(tname)
+                    if isinstance(cur_t, dict) and isinstance(tpatch, dict):
+                        cur_t.update(tpatch)
+                    else:
+                        s.kb_profile.tools[tname] = copy.deepcopy(tpatch)
+            if "agent" in kb_updates:
+                s.kb_profile.agent.update(kb_updates["agent"])
+            if "retrieval" in kb_updates:
+                s.kb_profile.retrieval.update(kb_updates["retrieval"])
+            if s.kb_profile.profile_path.parent.is_dir():
+                update_yaml_sections(s.kb_profile.profile_path, kb_updates)
+                persisted_kb = True
 
-            # Apply live session settings.
-            if "stream_solve" in payload:
-                s._stream_solve = bool(payload["stream_solve"])
+        return persisted_global, persisted_kb, changed_active_services
 
-            s.exam_cfg = next_exam_cfg
-            if next_ocr_backend != s._ocr_backend_name and s._phase != "ocr_running":
-                s._ocr_backend_name = next_ocr_backend
-
-            self._refresh_role_bindings_locked(next_models, payload)
-
-            if need_ocr_reload:
-                s._ocr_reload_pending = True
-                s._vlm_crop_reload_pending = True
-
-            solver_exists = s._solver is not None
-            currently_solving = s._solving_item_id is not None
-            if need_solver_reload and solver_exists:
-                s._solver_reload_pending = True
-
-            s._persist_locked()
-            s._solver_cv.notify_all()
-
-        # Hot-reload solver immediately if initialized and idle (outside main lock).
-        solver_reloaded = False
-        if need_solver_reload and solver_exists and not currently_solving:
-            solver_reloaded = s._reload_solver_if_pending(non_blocking=True)
-
+    @staticmethod
+    def _build_update_messages(
+        *,
+        persisted_global: bool,
+        persisted_kb: bool,
+        solver_reloaded: bool,
+        solver_reload_pending: bool,
+        changed_active_services: list[str],
+        restart_server: bool,
+    ) -> list[str]:
+        messages: list[str] = []
         if persisted_global or persisted_kb:
             messages.append("配置已保存到磁盘")
         if solver_reloaded:
             messages.append("解题引擎已热刷新")
-        elif s._solver_reload_pending:
+        elif solver_reload_pending:
             messages.append("当前题求解完成后将自动应用新推理参数")
         if changed_active_services:
             messages.append(
@@ -698,6 +704,55 @@ class SettingsBridge:
             messages.append("监听地址/端口修改将在下次启动 tome exam 时生效")
         if not messages:
             messages.append("设置已应用")
+        return messages
+
+    def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Validate, atomically persist to YAML, and hot-apply settings to the live ExamSession."""
+        if not isinstance(payload, dict):
+            raise ValueError("设置数据必须为 JSON 对象。")
+
+        s = self._session
+        with s._lock:
+            plan = self._collect_validated_updates_locked(payload)
+            persisted_global, persisted_kb, changed_active_services = self._persist_settings_locked(
+                plan
+            )
+
+            # Apply live session settings.
+            if "stream_solve" in payload:
+                s._stream_solve = bool(payload["stream_solve"])
+
+            s.exam_cfg = plan["next_exam_cfg"]
+            if plan["next_ocr_backend"] != s._ocr_backend_name and s._phase != "ocr_running":
+                s._ocr_backend_name = plan["next_ocr_backend"]
+
+            self._refresh_role_bindings_locked(plan["next_models"], payload)
+
+            if plan["need_ocr_reload"]:
+                s._ocr_reload_pending = True
+                s._vlm_crop_reload_pending = True
+
+            solver_exists = s._solver is not None
+            currently_solving = s._solving_item_id is not None
+            if plan["need_solver_reload"] and solver_exists:
+                s._solver_reload_pending = True
+
+            s._persist_locked()
+            s._solver_cv.notify_all()
+
+        # Hot-reload solver immediately if initialized and idle (outside main lock).
+        solver_reloaded = False
+        if plan["need_solver_reload"] and solver_exists and not currently_solving:
+            solver_reloaded = s._reload_solver_if_pending(non_blocking=True)
+
+        messages = self._build_update_messages(
+            persisted_global=persisted_global,
+            persisted_kb=persisted_kb,
+            solver_reloaded=solver_reloaded,
+            solver_reload_pending=bool(s._solver_reload_pending),
+            changed_active_services=changed_active_services,
+            restart_server=plan["restart_server"],
+        )
 
         s._emit_snapshot()
         return {
@@ -709,7 +764,7 @@ class SettingsBridge:
                 "solver_reloaded": solver_reloaded,
                 "solver_reload_pending": bool(s._solver_reload_pending),
                 "restart_services": changed_active_services,
-                "restart_server": restart_server,
+                "restart_server": plan["restart_server"],
                 "messages": messages,
             },
         }

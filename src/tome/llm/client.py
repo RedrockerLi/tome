@@ -9,19 +9,23 @@ import threading
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable, NoReturn
-from urllib.parse import urlsplit
+from typing import Any, Callable, Iterator, NoReturn
 
 import httpx
 
 from tome.config import LLMProfileConfig
 from tome.models import ChatResponse, ChatUsage, ToolCall
+from tome.net import (
+    extract_message_text,
+    is_loopback_url,
+    iter_sse_json_events,
+    normalize_openai_base_url,
+)
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 _UNCLOSED_THINK_RE = re.compile(r"<think>(.*)$", re.DOTALL | re.IGNORECASE)
 _RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 _COOLDOWN_STATUS = frozenset({429, 503})
-_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class APIError(RuntimeError):
@@ -79,35 +83,14 @@ def extract_think_blocks(
 
 
 def _normalize_base_url(raw: str) -> str:
-    base = str(raw or "").strip().rstrip("/")
-    for suffix in ("/chat/completions", "/models"):
-        if base.endswith(suffix):
-            base = base[: -len(suffix)].rstrip("/")
-            break
-    if not base.startswith(("http://", "https://")):
-        raise NonRetryableAPIError(f"Invalid API base_url: {raw!r}")
-    return base
+    return normalize_openai_base_url(raw, error_cls=NonRetryableAPIError)
 
 
-def _is_loopback_url(base_url: str) -> bool:
-    host = (urlsplit(base_url).hostname or "").strip().lower()
-    return host in _LOOPBACK_HOSTS or host.endswith(".localhost")
+_is_loopback_url = is_loopback_url
 
 
 def _collapse_ws(text: str, limit: int = 300) -> str:
     return " ".join(text.split())[:limit]
-
-
-def _extract_text(raw: Any) -> str:
-    if raw is None:
-        return ""
-    if isinstance(raw, list):
-        return "".join(
-            str(part.get("text", ""))
-            for part in raw
-            if isinstance(part, dict)
-        )
-    return str(raw)
 
 
 def _parse_retry_after(headers: httpx.Headers) -> float | None:
@@ -172,17 +155,7 @@ def _parse_error_message(resp: httpx.Response) -> str:
         if msg:
             return _collapse_ws(msg)
 
-    for raw_line in resp.text.splitlines():
-        line = raw_line.strip()
-        if not line.startswith("data:"):
-            continue
-        body = line[5:].strip()
-        if not body.startswith("{"):
-            continue
-        try:
-            obj = json.loads(body)
-        except ValueError:
-            continue
+    for obj in iter_sse_json_events(resp.text.splitlines()):
         msg, _ = _extract_error_from_obj(obj)
         if msg:
             return _collapse_ws(msg)
@@ -224,8 +197,8 @@ def _parse_sync_data(data: Any) -> ChatResponse:
     if not isinstance(choice, dict):
         raise RetryableAPIError("API returned malformed choice entry.")
     msg = choice.get("message") or {}
-    raw_content = _extract_text(msg.get("content"))
-    raw_reasoning = _extract_text(msg.get("reasoning_content") or msg.get("reasoning"))
+    raw_content = extract_message_text(msg.get("content"))
+    raw_reasoning = extract_message_text(msg.get("reasoning_content") or msg.get("reasoning"))
     clean_content, reasoning = extract_think_blocks(raw_content, raw_reasoning)
 
     tool_calls: list[ToolCall] = []
@@ -250,6 +223,78 @@ def _parse_sync_data(data: Any) -> ChatResponse:
         tool_calls=tool_calls,
         finish_reason=str(choice.get("finish_reason") or ("tool_calls" if tool_calls else "stop")),
         usage=_parse_usage(data.get("usage")),
+    )
+
+
+def _merge_tool_call_delta(tc_acc: dict[int, dict[str, str]], tool_calls_delta: Any) -> None:
+    for tc_delta in tool_calls_delta or []:
+        if not isinstance(tc_delta, dict):
+            continue
+        idx = int(tc_delta.get("index") or 0)
+        slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+        if tc_delta.get("id"):
+            slot["id"] = str(tc_delta["id"])
+        fn = tc_delta.get("function") or {}
+        if fn.get("name"):
+            slot["name"] += str(fn["name"])
+        if fn.get("arguments"):
+            slot["arguments"] += str(fn["arguments"])
+
+
+def _build_stream_response(
+    *,
+    content_parts: list[str],
+    reasoning_parts: list[str],
+    tc_acc: dict[int, dict[str, str]],
+    finish_reason: str,
+    usage: ChatUsage,
+    saw_choice: bool,
+    saw_done: bool,
+    saw_finish_reason: bool,
+    truncated_by_deadline: bool,
+) -> ChatResponse:
+    if truncated_by_deadline:
+        clean_content, reasoning = extract_think_blocks(
+            "".join(content_parts),
+            "".join(reasoning_parts),
+            allow_unclosed=True,
+        )
+        return ChatResponse(
+            content=clean_content,
+            reasoning=reasoning,
+            tool_calls=[],
+            finish_reason="time_budget",
+            usage=usage,
+            truncated_by_deadline=True,
+        )
+
+    if not saw_choice:
+        raise RetryableAPIError("API stream ended without any choices.")
+    if not saw_done and not saw_finish_reason:
+        raise RetryableAPIError("API stream ended prematurely before completion.")
+
+    clean_content, reasoning = extract_think_blocks(
+        "".join(content_parts), "".join(reasoning_parts)
+    )
+    tool_calls = [
+        ToolCall(
+            id=slot["id"] or f"call_{idx}",
+            name=slot["name"],
+            arguments_json=slot["arguments"] or "{}",
+        )
+        for idx, slot in sorted(tc_acc.items())
+        if slot["name"]
+    ]
+    if tool_calls and finish_reason == "stop":
+        finish_reason = "tool_calls"
+
+    return ChatResponse(
+        content=clean_content,
+        reasoning=reasoning,
+        tool_calls=tool_calls,
+        finish_reason=finish_reason,
+        usage=usage,
+        truncated_by_deadline=False,
     )
 
 
@@ -579,27 +624,20 @@ class OpenAICompatClient:
                     timer.daemon = True
                     timer.start()
 
+            def _guarded_lines() -> Iterator[str]:
+                nonlocal saw_done, truncated_by_deadline
+                for raw_line in resp.iter_lines():
+                    if deadline is not None and (deadline_event.is_set() or self._monotonic() >= deadline):
+                        truncated_by_deadline = True
+                        return
+                    stripped = raw_line.strip()
+                    if stripped.startswith("data:") and stripped[5:].strip() == "[DONE]":
+                        saw_done = True
+                    yield raw_line
+
             try:
                 if not truncated_by_deadline:
-                    for raw_line in resp.iter_lines():
-                        if deadline is not None and (deadline_event.is_set() or self._monotonic() >= deadline):
-                            truncated_by_deadline = True
-                            break
-
-                        line = raw_line.strip()
-                        if not line or not line.startswith("data:"):
-                            continue
-                        body = line[5:].strip()
-                        if body == "[DONE]":
-                            saw_done = True
-                            break
-                        try:
-                            chunk = json.loads(body)
-                        except ValueError:
-                            continue
-                        if not isinstance(chunk, dict):
-                            continue
-
+                    for chunk in iter_sse_json_events(_guarded_lines()):
                         err = chunk.get("error")
                         if err:
                             _raise_for_stream_error(err)
@@ -619,30 +657,21 @@ class OpenAICompatClient:
                             saw_finish_reason = True
                         delta = choice.get("delta") or {}
 
-                        r_piece = _extract_text(delta.get("reasoning_content") or delta.get("reasoning"))
+                        r_piece = extract_message_text(
+                            delta.get("reasoning_content") or delta.get("reasoning")
+                        )
                         if r_piece:
                             reasoning_parts.append(r_piece)
                             if on_delta:
                                 on_delta({"type": "reasoning", "text": r_piece})
 
-                        c_piece = _extract_text(delta.get("content"))
+                        c_piece = extract_message_text(delta.get("content"))
                         if c_piece:
                             content_parts.append(c_piece)
                             if on_delta:
                                 on_delta({"type": "content", "text": c_piece})
 
-                        for tc_delta in delta.get("tool_calls") or []:
-                            if not isinstance(tc_delta, dict):
-                                continue
-                            idx = int(tc_delta.get("index") or 0)
-                            slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                            if tc_delta.get("id"):
-                                slot["id"] = str(tc_delta["id"])
-                            fn = tc_delta.get("function") or {}
-                            if fn.get("name"):
-                                slot["name"] += str(fn["name"])
-                            if fn.get("arguments"):
-                                slot["arguments"] += str(fn["arguments"])
+                        _merge_tool_call_delta(tc_acc, delta.get("tool_calls"))
 
                         if deadline is not None and (deadline_event.is_set() or self._monotonic() >= deadline):
                             truncated_by_deadline = True
@@ -656,46 +685,14 @@ class OpenAICompatClient:
                 if timer is not None:
                     timer.cancel()
 
-        if truncated_by_deadline:
-            clean_content, reasoning = extract_think_blocks(
-                "".join(content_parts),
-                "".join(reasoning_parts),
-                allow_unclosed=True,
-            )
-            return ChatResponse(
-                content=clean_content,
-                reasoning=reasoning,
-                tool_calls=[],
-                finish_reason="time_budget",
-                usage=usage,
-                truncated_by_deadline=True,
-            )
-
-        if not saw_choice:
-            raise RetryableAPIError("API stream ended without any choices.")
-        if not saw_done and not saw_finish_reason:
-            raise RetryableAPIError("API stream ended prematurely before completion.")
-
-        clean_content, reasoning = extract_think_blocks(
-            "".join(content_parts), "".join(reasoning_parts)
-        )
-        tool_calls = [
-            ToolCall(
-                id=slot["id"] or f"call_{idx}",
-                name=slot["name"],
-                arguments_json=slot["arguments"] or "{}",
-            )
-            for idx, slot in sorted(tc_acc.items())
-            if slot["name"]
-        ]
-        if tool_calls and finish_reason == "stop":
-            finish_reason = "tool_calls"
-
-        return ChatResponse(
-            content=clean_content,
-            reasoning=reasoning,
-            tool_calls=tool_calls,
+        return _build_stream_response(
+            content_parts=content_parts,
+            reasoning_parts=reasoning_parts,
+            tc_acc=tc_acc,
             finish_reason=finish_reason,
             usage=usage,
-            truncated_by_deadline=False,
+            saw_choice=saw_choice,
+            saw_done=saw_done,
+            saw_finish_reason=saw_finish_reason,
+            truncated_by_deadline=truncated_by_deadline,
         )

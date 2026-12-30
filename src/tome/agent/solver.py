@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass, field
 import json
 import time
 from pathlib import Path
@@ -12,6 +13,7 @@ from tome.config import DEFAULT_TOOLS, KBProfile, normalize_tool_mode
 from tome.kb.retriever import HybridRetriever
 from tome.llm.client import APIError, DeadlineExceededError, OpenAICompatClient
 from tome.models import (
+    ChatResponse,
     ChatUsage,
     ParsedQuestion,
     SolveResult,
@@ -60,6 +62,23 @@ def _parse_tool_result_dict(result_json: str) -> dict[str, Any] | None:
     except (TypeError, json.JSONDecodeError):
         return None
     return parsed if isinstance(parsed, dict) else None
+
+
+@dataclass
+class _SolveState:
+    retrieval_attempted: bool = False
+    total_usage: ChatUsage = field(default_factory=ChatUsage)
+    tool_traces: list[ToolTraceEntry] = field(default_factory=list)
+    tool_rounds: int = 0
+    tool_error_count: int = 0
+    tool_retry_count: int = 0
+    seen_tool_calls: set[tuple[str, str]] = field(default_factory=set)
+    errored_tools: set[str] = field(default_factory=set)
+    final_content: str = ""
+    final_reasoning: str = ""
+    wrapup_reason: str = ""
+    interrupted_reasoning: str = ""
+    interrupted_content: str = ""
 
 
 class TomeSolver:
@@ -152,6 +171,288 @@ class TomeSolver:
             )
         return registry, calc_exposed
 
+    def _execute_tool_calls(
+        self,
+        state: _SolveState,
+        *,
+        round_idx: int,
+        resp: ChatResponse,
+        messages: list[dict[str, Any]],
+        registry: ToolRegistry,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> None:
+        messages.append(
+            {
+                "role": "assistant",
+                "content": resp.content or "",
+                "tool_calls": [tc.to_openai_dict() for tc in resp.tool_calls],
+            }
+        )
+        for tc in resp.tool_calls:
+            if tc.name == "search_knowledge":
+                state.retrieval_attempted = True
+
+            call_sig = (tc.name, _canonical_tool_args(tc.arguments_json))
+            if call_sig in state.seen_tool_calls or tc.name in state.errored_tools:
+                state.tool_retry_count += 1
+            state.seen_tool_calls.add(call_sig)
+
+            result_json, ok = registry.execute(tc.name, tc.arguments_json)
+            result_payload = _parse_tool_result_dict(result_json)
+            has_payload_error = bool(result_payload and result_payload.get("error"))
+            if not ok or has_payload_error:
+                state.tool_error_count += 1
+                state.errored_tools.add(tc.name)
+
+            entry = ToolTraceEntry(
+                round_index=round_idx,
+                tool_call_id=tc.id,
+                name=tc.name,
+                arguments_json=tc.arguments_json,
+                result_preview=result_json[:300],
+                ok=ok,
+            )
+            state.tool_traces.append(entry)
+            emit({"event": "tool_call", **entry.to_dict()})
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": result_json,
+                }
+            )
+
+    def _run_phase1_reasoning(
+        self,
+        state: _SolveState,
+        *,
+        messages: list[dict[str, Any]],
+        registry: ToolRegistry,
+        active_tools: list[dict[str, Any]] | None,
+        max_rounds: int,
+        stream: bool,
+        delta_cb: Callable[[dict[str, str]], None] | None,
+        soft_deadline: float | None,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> None:
+        if soft_deadline is not None and self._monotonic() >= soft_deadline:
+            state.wrapup_reason = "time_budget"
+            return
+
+        if not active_tools:
+            try:
+                resp = self.llm.chat_completions(
+                    messages,
+                    tools=None,
+                    stream=stream,
+                    on_delta=delta_cb,
+                    deadline=soft_deadline,
+                )
+            except DeadlineExceededError:
+                state.wrapup_reason = "time_budget"
+                return
+            state.total_usage.add(resp.usage)
+            if resp.truncated_by_deadline:
+                state.interrupted_reasoning = resp.reasoning
+                state.interrupted_content = resp.content
+                state.wrapup_reason = "time_budget"
+            else:
+                state.final_content = resp.content
+                state.final_reasoning = _append_reasoning(state.final_reasoning, resp.reasoning)
+            return
+
+        for round_idx in range(1, max_rounds + 1):
+            if soft_deadline is not None and self._monotonic() >= soft_deadline:
+                state.wrapup_reason = "time_budget"
+                break
+
+            try:
+                resp = self.llm.chat_completions(
+                    messages,
+                    tools=active_tools,
+                    tool_choice="auto",
+                    stream=stream,
+                    on_delta=delta_cb,
+                    deadline=soft_deadline,
+                )
+            except DeadlineExceededError:
+                state.wrapup_reason = "time_budget"
+                break
+
+            state.total_usage.add(resp.usage)
+            if resp.truncated_by_deadline:
+                state.interrupted_reasoning = resp.reasoning
+                state.interrupted_content = resp.content
+                state.wrapup_reason = "time_budget"
+                break
+
+            state.final_reasoning = _append_reasoning(state.final_reasoning, resp.reasoning)
+            if not resp.tool_calls:
+                state.final_content = resp.content
+                break
+
+            state.tool_rounds += 1
+            self._execute_tool_calls(
+                state,
+                round_idx=round_idx,
+                resp=resp,
+                messages=messages,
+                registry=registry,
+                emit=emit,
+            )
+
+            if soft_deadline is not None and self._monotonic() >= soft_deadline:
+                state.wrapup_reason = "time_budget"
+                break
+            if round_idx == max_rounds:
+                state.wrapup_reason = "max_tool_rounds"
+
+    def _run_phase2_wrapup(
+        self,
+        state: _SolveState,
+        *,
+        messages: list[dict[str, Any]],
+        parsed_q: ParsedQuestion,
+        active_tools: list[dict[str, Any]] | None,
+        stream: bool,
+        delta_cb: Callable[[dict[str, str]], None] | None,
+        t0: float,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> None:
+        if state.wrapup_reason == "time_budget":
+            emit(
+                {
+                    "event": "budget_wrapup",
+                    "reason": state.wrapup_reason,
+                    "elapsed_sec": round(self._monotonic() - t0, 3),
+                }
+            )
+            if state.interrupted_reasoning:
+                state.final_reasoning = _append_reasoning(
+                    state.final_reasoning, state.interrupted_reasoning
+                )
+            draft = build_interrupted_assistant_draft(
+                state.interrupted_reasoning, state.interrupted_content
+            )
+            if draft:
+                messages.append({"role": "assistant", "content": draft})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": build_budget_wrapup_prompt(parsed_q, has_draft=True),
+                    }
+                )
+            else:
+                wrap_msg = build_budget_wrapup_prompt(parsed_q, has_draft=False)
+                if messages and messages[-1].get("role") == "user":
+                    prev_content = messages[-1]["content"]
+                    if isinstance(prev_content, list):
+                        new_content: Any = [
+                            *prev_content,
+                            {"type": "text", "text": f"\n\n{wrap_msg}"},
+                        ]
+                    else:
+                        new_content = f"{prev_content}\n\n{wrap_msg}"
+                    messages[-1] = {"role": "user", "content": new_content}
+                else:
+                    messages.append({"role": "user", "content": wrap_msg})
+        else:
+            wrap_msg = (
+                "已达到工具调用轮次上限。请停止调用工具，直接基于已有信息完成最终作答；"
+                '如为选择题，最后附上独立 ```json 代码块：`{"judgments": {"A": true, ...}, "answer": "<字母>"}`。'
+            )
+            messages.append({"role": "user", "content": wrap_msg})
+
+        if active_tools:
+            resp = self.llm.chat_completions(
+                messages,
+                tools=active_tools,
+                tool_choice="none",
+                stream=stream,
+                on_delta=delta_cb,
+                deadline=None,
+            )
+        else:
+            resp = self.llm.chat_completions(
+                messages,
+                tools=None,
+                stream=stream,
+                on_delta=delta_cb,
+                deadline=None,
+            )
+        state.total_usage.add(resp.usage)
+        state.final_content = resp.content
+        state.final_reasoning = _append_reasoning(state.final_reasoning, resp.reasoning)
+
+    def _finalize_solve_result(
+        self,
+        state: _SolveState,
+        *,
+        parsed_q: ParsedQuestion,
+        prefetch_sources: list[dict[str, Any]],
+        tool_sources: list[dict[str, Any]],
+        calculator_exposed: bool,
+        t0: float,
+    ) -> SolveResult:
+        raw_answer_text = state.final_content.strip()
+        answer_text = raw_answer_text
+        pick = ""
+        warning = ""
+        if parsed_q.is_choice:
+            _, trailing_json_obj = _extract_trailing_json(raw_answer_text)
+            answer_text, pick, warning = normalize_choice_answer(
+                raw_answer_text,
+                parsed_q.labels,
+                select_false=parsed_q.select_false,
+            )
+            if not pick:
+                answer_extraction_method = "empty"
+            elif trailing_json_obj is not None:
+                answer_extraction_method = "json"
+            else:
+                answer_extraction_method = "regex_fallback"
+        else:
+            answer_extraction_method = "direct" if answer_text else "empty"
+
+        seen_source_ids: set[str] = set()
+        combined_sources: list[dict[str, Any]] = []
+        for src in (*prefetch_sources, *tool_sources):
+            cid = str(src.get("chunk_id", ""))
+            if cid and cid in seen_source_ids:
+                continue
+            if cid:
+                seen_source_ids.add(cid)
+            combined_sources.append(src)
+        retrieval_scores = [
+            float(src["score"])
+            for src in (*prefetch_sources, *tool_sources)
+            if isinstance(src.get("score"), (int, float))
+        ]
+        retrieval_top_score = round(max(retrieval_scores), 6) if retrieval_scores else None
+
+        return SolveResult(
+            status="done",
+            answer=answer_text,
+            pick=pick,
+            reasoning=state.final_reasoning,
+            warning=warning,
+            prefetch_sources=prefetch_sources,
+            tool_sources=tool_sources,
+            tool_calls=state.tool_traces,
+            tool_rounds=state.tool_rounds,
+            usage=state.total_usage,
+            elapsed_sec=round(self._monotonic() - t0, 3),
+            wrapup_reason=state.wrapup_reason,
+            calculator_exposed=calculator_exposed,
+            wrap_up_triggered=bool(state.wrapup_reason),
+            retrieval_attempted=state.retrieval_attempted,
+            retrieval_hit_count=len(combined_sources),
+            retrieval_top_score=retrieval_top_score,
+            answer_extraction_method=answer_extraction_method,
+            tool_error_count=state.tool_error_count,
+            tool_retry_count=state.tool_retry_count,
+        )
+
     def solve(
         self,
         question_text: str,
@@ -184,280 +485,63 @@ class TomeSolver:
             parsed_q, tool_sources, seen_chunk_ids=seen_chunk_ids
         )
         openai_tools = registry.openai_tools()
-        enabled_names = registry.names()
-
-        user_prompt_text = build_user_prompt(parsed_q, prefetch_context)
-        user_content = build_user_message_content(user_prompt_text, image_paths)
-
+        user_content = build_user_message_content(
+            build_user_prompt(parsed_q, prefetch_context), image_paths
+        )
         messages: list[dict[str, Any]] = [
             {
                 "role": "system",
                 "content": build_system_prompt(
                     self.profile,
                     parsed_q,
-                    enabled_names,
+                    registry.names(),
                     has_images=bool(image_paths),
                 ),
             },
-            {
-                "role": "user",
-                "content": user_content,
-            },
+            {"role": "user", "content": user_content},
         ]
 
         max_rounds = max(0, int(self.profile.agent.get("max_tool_rounds", 4)))
         active_tools = openai_tools if (max_rounds > 0 and openai_tools) else None
-        total_usage = ChatUsage()
-        tool_traces: list[ToolTraceEntry] = []
-        tool_rounds = 0
-        tool_error_count = 0
-        tool_retry_count = 0
-        seen_tool_calls: set[tuple[str, str]] = set()
-        errored_tools: set[str] = set()
-        final_content = ""
-        final_reasoning = ""
-        wrapup_reason = ""
-        interrupted_reasoning = ""
-        interrupted_content = ""
-
-        def _delta_cb(delta: dict[str, str]) -> None:
-            emit({"event": "delta", **delta})
-
-        delta_cb = _delta_cb if (stream and on_event is not None) else None
+        delta_cb = (
+            (lambda delta: emit({"event": "delta", **delta}))
+            if (stream and on_event is not None)
+            else None
+        )
+        state = _SolveState(retrieval_attempted=retrieval_attempted)
 
         try:
             emit({"event": "stage", "stage": "reasoning"})
-            # Phase 1: bounded by soft_deadline when configured.
-            if soft_deadline is not None and self._monotonic() >= soft_deadline:
-                wrapup_reason = "time_budget"
-            elif not active_tools:
-                try:
-                    resp = self.llm.chat_completions(
-                        messages,
-                        tools=None,
-                        stream=stream,
-                        on_delta=delta_cb,
-                        deadline=soft_deadline,
-                    )
-                except DeadlineExceededError:
-                    wrapup_reason = "time_budget"
-                else:
-                    total_usage.add(resp.usage)
-                    if resp.truncated_by_deadline:
-                        interrupted_reasoning = resp.reasoning
-                        interrupted_content = resp.content
-                        wrapup_reason = "time_budget"
-                    else:
-                        final_content = resp.content
-                        final_reasoning = _append_reasoning(final_reasoning, resp.reasoning)
-            else:
-                for round_idx in range(1, max_rounds + 1):
-                    if soft_deadline is not None and self._monotonic() >= soft_deadline:
-                        wrapup_reason = "time_budget"
-                        break
-
-                    try:
-                        resp = self.llm.chat_completions(
-                            messages,
-                            tools=active_tools,
-                            tool_choice="auto",
-                            stream=stream,
-                            on_delta=delta_cb,
-                            deadline=soft_deadline,
-                        )
-                    except DeadlineExceededError:
-                        wrapup_reason = "time_budget"
-                        break
-
-                    total_usage.add(resp.usage)
-                    if resp.truncated_by_deadline:
-                        interrupted_reasoning = resp.reasoning
-                        interrupted_content = resp.content
-                        wrapup_reason = "time_budget"
-                        break
-
-                    final_reasoning = _append_reasoning(final_reasoning, resp.reasoning)
-                    if not resp.tool_calls:
-                        final_content = resp.content
-                        break
-
-                    tool_rounds += 1
-                    messages.append(
-                        {
-                            "role": "assistant",
-                            "content": resp.content or "",
-                            "tool_calls": [tc.to_openai_dict() for tc in resp.tool_calls],
-                        }
-                    )
-                    for tc in resp.tool_calls:
-                        if tc.name == "search_knowledge":
-                            retrieval_attempted = True
-
-                        call_sig = (tc.name, _canonical_tool_args(tc.arguments_json))
-                        if call_sig in seen_tool_calls or tc.name in errored_tools:
-                            tool_retry_count += 1
-                        seen_tool_calls.add(call_sig)
-
-                        result_json, ok = registry.execute(tc.name, tc.arguments_json)
-                        result_payload = _parse_tool_result_dict(result_json)
-                        has_payload_error = bool(result_payload and result_payload.get("error"))
-                        if not ok or has_payload_error:
-                            tool_error_count += 1
-                            errored_tools.add(tc.name)
-
-                        preview = result_json[:300]
-                        entry = ToolTraceEntry(
-                            round_index=round_idx,
-                            tool_call_id=tc.id,
-                            name=tc.name,
-                            arguments_json=tc.arguments_json,
-                            result_preview=preview,
-                            ok=ok,
-                        )
-                        tool_traces.append(entry)
-                        emit({"event": "tool_call", **entry.to_dict()})
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tc.id,
-                                "content": result_json,
-                            }
-                        )
-
-                    if soft_deadline is not None and self._monotonic() >= soft_deadline:
-                        wrapup_reason = "time_budget"
-                        break
-                    if round_idx == max_rounds:
-                        wrapup_reason = "max_tool_rounds"
-
-            # Phase 2: unbounded prompt-only wrap-up preserving prefix KV cache.
-            if wrapup_reason:
-                if wrapup_reason == "time_budget":
-                    emit(
-                        {
-                            "event": "budget_wrapup",
-                            "reason": wrapup_reason,
-                            "elapsed_sec": round(self._monotonic() - t0, 3),
-                        }
-                    )
-                    if interrupted_reasoning:
-                        final_reasoning = _append_reasoning(final_reasoning, interrupted_reasoning)
-                    draft = build_interrupted_assistant_draft(
-                        interrupted_reasoning, interrupted_content
-                    )
-                    if draft:
-                        messages.append({"role": "assistant", "content": draft})
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": build_budget_wrapup_prompt(parsed_q, has_draft=True),
-                            }
-                        )
-                    else:
-                        wrap_msg = build_budget_wrapup_prompt(parsed_q, has_draft=False)
-                        if messages and messages[-1].get("role") == "user":
-                            prev_content = messages[-1]["content"]
-                            if isinstance(prev_content, list):
-                                new_content: Any = [
-                                    *prev_content,
-                                    {"type": "text", "text": f"\n\n{wrap_msg}"},
-                                ]
-                            else:
-                                new_content = f"{prev_content}\n\n{wrap_msg}"
-                            messages[-1] = {
-                                "role": "user",
-                                "content": new_content,
-                            }
-                        else:
-                            messages.append({"role": "user", "content": wrap_msg})
-                else:
-                    wrap_msg = (
-                        "已达到工具调用轮次上限。请停止调用工具，直接基于已有信息完成最终作答；"
-                        '如为选择题，最后附上独立 ```json 代码块：`{"judgments": {"A": true, ...}, "answer": "<字母>"}`。'
-                    )
-                    messages.append({"role": "user", "content": wrap_msg})
-
-                if active_tools:
-                    resp = self.llm.chat_completions(
-                        messages,
-                        tools=active_tools,
-                        tool_choice="none",
-                        stream=stream,
-                        on_delta=delta_cb,
-                        deadline=None,
-                    )
-                else:
-                    resp = self.llm.chat_completions(
-                        messages,
-                        tools=None,
-                        stream=stream,
-                        on_delta=delta_cb,
-                        deadline=None,
-                    )
-                total_usage.add(resp.usage)
-                final_content = resp.content
-                final_reasoning = _append_reasoning(final_reasoning, resp.reasoning)
+            self._run_phase1_reasoning(
+                state,
+                messages=messages,
+                registry=registry,
+                active_tools=active_tools,
+                max_rounds=max_rounds,
+                stream=stream,
+                delta_cb=delta_cb,
+                soft_deadline=soft_deadline,
+                emit=emit,
+            )
+            if state.wrapup_reason:
+                self._run_phase2_wrapup(
+                    state,
+                    messages=messages,
+                    parsed_q=parsed_q,
+                    active_tools=active_tools,
+                    stream=stream,
+                    delta_cb=delta_cb,
+                    t0=t0,
+                    emit=emit,
+                )
         except APIError:
             raise
 
-        raw_answer_text = final_content.strip()
-        answer_text = raw_answer_text
-        pick = ""
-        warning = ""
-        if parsed_q.is_choice:
-            _, trailing_json_obj = _extract_trailing_json(raw_answer_text)
-            answer_text, pick, warning = normalize_choice_answer(
-                raw_answer_text,
-                parsed_q.labels,
-                select_false=parsed_q.select_false,
-            )
-            if not pick:
-                answer_extraction_method = "empty"
-            elif trailing_json_obj is not None:
-                answer_extraction_method = "json"
-            else:
-                answer_extraction_method = "regex_fallback"
-        else:
-            answer_extraction_method = "direct" if answer_text else "empty"
-
-        seen_source_ids: set[str] = set()
-        combined_sources: list[dict[str, Any]] = []
-        for src in (*prefetch_sources, *tool_sources):
-            cid = str(src.get("chunk_id", ""))
-            if cid and cid in seen_source_ids:
-                continue
-            if cid:
-                seen_source_ids.add(cid)
-            combined_sources.append(src)
-        retrieval_hit_count = len(combined_sources)
-        retrieval_scores = [
-            float(src["score"])
-            for src in (*prefetch_sources, *tool_sources)
-            if isinstance(src.get("score"), (int, float))
-        ]
-        retrieval_top_score = round(max(retrieval_scores), 6) if retrieval_scores else None
-        wrap_up_triggered = bool(wrapup_reason)
-
-        elapsed = round(self._monotonic() - t0, 3)
-        return SolveResult(
-            status="done",
-            answer=answer_text,
-            pick=pick,
-            reasoning=final_reasoning,
-            warning=warning,
+        return self._finalize_solve_result(
+            state,
+            parsed_q=parsed_q,
             prefetch_sources=prefetch_sources,
             tool_sources=tool_sources,
-            tool_calls=tool_traces,
-            tool_rounds=tool_rounds,
-            usage=total_usage,
-            elapsed_sec=elapsed,
-            wrapup_reason=wrapup_reason,
             calculator_exposed=calculator_exposed,
-            wrap_up_triggered=wrap_up_triggered,
-            retrieval_attempted=retrieval_attempted,
-            retrieval_hit_count=retrieval_hit_count,
-            retrieval_top_score=retrieval_top_score,
-            answer_extraction_method=answer_extraction_method,
-            tool_error_count=tool_error_count,
-            tool_retry_count=tool_retry_count,
+            t0=t0,
         )

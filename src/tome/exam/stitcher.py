@@ -57,6 +57,31 @@ def merge_unique_crops(dst: list[ImageCrop], extra: list[ImageCrop]) -> list[Ima
     return out
 
 
+def _join_block_text(a: str, b: str) -> str:
+    return "\n".join(x for x in (a.rstrip(), b.lstrip()) if x)
+
+
+def _merge_media_into(
+    dst: ContextBlock | QuestionItem,
+    src_image_ids: list[str],
+    src_crops: list[ImageCrop] | None = None,
+    src_has_figure: bool = False,
+) -> None:
+    dst.source_image_ids = merge_unique(dst.source_image_ids, src_image_ids)
+    if src_crops:
+        dst.crops = merge_unique_crops(dst.crops, src_crops)
+    dst.has_figure = dst.has_figure or bool(src_has_figure)
+
+
+def _fill_context_scope(ctx: ContextBlock) -> None:
+    if ctx.scope_range is None or ctx.scope_count is None:
+        inf_range, inf_cnt = extract_context_scope(f"{ctx.title}\n{ctx.content}")
+        if ctx.scope_range is None and inf_range is not None:
+            ctx.scope_range = list(inf_range)
+        if ctx.scope_count is None and inf_cnt is not None:
+            ctx.scope_count = inf_cnt
+
+
 def leading_option_letter(text: str) -> str:
     for ln in (text or "").splitlines():
         if ln.strip():
@@ -259,20 +284,10 @@ class StreamStitcher:
                 ):
                     prev_ctx = s._contexts.get(s._stream_order[-1].id)
                     if prev_ctx is not None and not prev_ctx.is_global:
-                        prev_ctx.content = "\n".join(
-                            x for x in (prev_ctx.content.rstrip(), blk.text.lstrip()) if x
-                        )
+                        prev_ctx.content = _join_block_text(prev_ctx.content, blk.text)
                         prev_ctx.version += 1
-                        prev_ctx.source_image_ids = merge_unique(prev_ctx.source_image_ids, src_ids)
-                        prev_ctx.has_figure = prev_ctx.has_figure or bool(blk.has_figure)
-                        if prev_ctx.scope_range is None or prev_ctx.scope_count is None:
-                            inf_range, inf_cnt = extract_context_scope(
-                                f"{prev_ctx.title}\n{prev_ctx.content}"
-                            )
-                            if prev_ctx.scope_range is None and inf_range is not None:
-                                prev_ctx.scope_range = list(inf_range)
-                            if prev_ctx.scope_count is None and inf_cnt is not None:
-                                prev_ctx.scope_count = inf_cnt
+                        _merge_media_into(prev_ctx, src_ids, src_has_figure=blk.has_figure)
+                        _fill_context_scope(prev_ctx)
                         continue
 
                 cid = f"C{s._next_context_num}"
@@ -282,25 +297,18 @@ class StreamStitcher:
                     if blk.label.strip()
                     else ("考生须知" if blk.is_global else f"共享材料 {cid}")
                 )
-                s_range = list(blk.scope_range) if blk.scope_range is not None else None
-                s_cnt = blk.scope_count
-                if s_range is None or s_cnt is None:
-                    inf_range, inf_cnt = extract_context_scope(f"{title}\n{blk.text}")
-                    if s_range is None and inf_range is not None:
-                        s_range = list(inf_range)
-                    if s_cnt is None and inf_cnt is not None:
-                        s_cnt = inf_cnt
                 ctx = ContextBlock(
                     id=cid,
                     title=title,
                     content=blk.text,
                     version=1,
                     source_image_ids=src_ids,
-                    scope_range=s_range,
-                    scope_count=s_cnt,
+                    scope_range=list(blk.scope_range) if blk.scope_range is not None else None,
+                    scope_count=blk.scope_count,
                     is_global=bool(blk.is_global),
                     has_figure=bool(blk.has_figure),
                 )
+                _fill_context_scope(ctx)
                 s._contexts[cid] = ctx
                 s._stream_order.append(StreamEntry("context", cid))
                 if not ctx.is_global:
@@ -328,13 +336,8 @@ class StreamStitcher:
                                 if expected_next and lead_opt == expected_next:
                                     should_stitch = True
                             if should_stitch:
-                                prev_q.text = "\n".join(
-                                    x for x in (prev_q.text.rstrip(), blk.text.lstrip()) if x
-                                )
-                                prev_q.source_image_ids = merge_unique(
-                                    prev_q.source_image_ids, src_ids
-                                )
-                                prev_q.has_figure = prev_q.has_figure or bool(blk.has_figure)
+                                prev_q.text = _join_block_text(prev_q.text, blk.text)
+                                _merge_media_into(prev_q, src_ids, src_has_figure=blk.has_figure)
                                 prev_q.parse_warnings = validate_question_block(prev_q.text)
                                 continue
 
@@ -459,6 +462,14 @@ class StreamStitcher:
         s._emit_snapshot()
         return out
 
+    def _rebind_context_refs_locked(self, old_cid: str, new_cid: str | None) -> None:
+        s = self._session
+        for it in s._items.values():
+            if it.context_id == old_cid:
+                it.context_id = new_cid
+        if s._active_context_id == old_cid:
+            s._active_context_id = new_cid
+
     def delete_context(self, context_id: str) -> None:
         s = self._session
         with s._lock:
@@ -468,11 +479,7 @@ class StreamStitcher:
             s._stream_order = [
                 e for e in s._stream_order if not (e.kind == "context" and e.id == context_id)
             ]
-            for it in s._items.values():
-                if it.context_id == context_id:
-                    it.context_id = None
-            if s._active_context_id == context_id:
-                s._active_context_id = None
+            self._rebind_context_refs_locked(context_id, None)
             s._persist_locked()
         s._emit_snapshot()
 
@@ -923,10 +930,8 @@ class StreamStitcher:
                 q_cur = s._items[cur.id]
                 if q_prev.status == "solving" or q_cur.status == "solving":
                     raise RuntimeError("正在求解中的题目无法合并。")
-                q_prev.text = "\n".join(x for x in (q_prev.text.rstrip(), q_cur.text.lstrip()) if x)
-                q_prev.source_image_ids = merge_unique(q_prev.source_image_ids, q_cur.source_image_ids)
-                q_prev.crops = merge_unique_crops(q_prev.crops, q_cur.crops)
-                q_prev.has_figure = q_prev.has_figure or q_cur.has_figure
+                q_prev.text = _join_block_text(q_prev.text, q_cur.text)
+                _merge_media_into(q_prev, q_cur.source_image_ids, q_cur.crops, q_cur.has_figure)
                 q_prev.parse_warnings = validate_question_block(q_prev.text)
                 del s._items[q_cur.id]
                 del s._stream_order[idx]
@@ -935,18 +940,10 @@ class StreamStitcher:
             elif cur.kind == "context" and prev.kind == "context":
                 c_prev = s._contexts[prev.id]
                 c_cur = s._contexts[cur.id]
-                c_prev.content = "\n".join(
-                    x for x in (c_prev.content.rstrip(), c_cur.content.lstrip()) if x
-                )
+                c_prev.content = _join_block_text(c_prev.content, c_cur.content)
                 c_prev.version += 1
-                c_prev.source_image_ids = merge_unique(c_prev.source_image_ids, c_cur.source_image_ids)
-                c_prev.crops = merge_unique_crops(c_prev.crops, c_cur.crops)
-                c_prev.has_figure = c_prev.has_figure or c_cur.has_figure
-                for it in s._items.values():
-                    if it.context_id == c_cur.id:
-                        it.context_id = c_prev.id
-                if s._active_context_id == c_cur.id:
-                    s._active_context_id = c_prev.id
+                _merge_media_into(c_prev, c_cur.source_image_ids, c_cur.crops, c_cur.has_figure)
+                self._rebind_context_refs_locked(c_cur.id, c_prev.id)
                 del s._contexts[c_cur.id]
                 del s._stream_order[idx]
                 merged_ref = {"kind": "context", "id": c_prev.id}
@@ -956,13 +953,9 @@ class StreamStitcher:
                 q_cur = s._items[cur.id]
                 if q_cur.status == "solving":
                     raise RuntimeError("正在求解中的题目无法合并。")
-                c_prev.content = "\n".join(
-                    x for x in (c_prev.content.rstrip(), q_cur.text.lstrip()) if x
-                )
+                c_prev.content = _join_block_text(c_prev.content, q_cur.text)
                 c_prev.version += 1
-                c_prev.source_image_ids = merge_unique(c_prev.source_image_ids, q_cur.source_image_ids)
-                c_prev.crops = merge_unique_crops(c_prev.crops, q_cur.crops)
-                c_prev.has_figure = c_prev.has_figure or q_cur.has_figure
+                _merge_media_into(c_prev, q_cur.source_image_ids, q_cur.crops, q_cur.has_figure)
                 del s._items[q_cur.id]
                 del s._stream_order[idx]
                 merged_ref = {"kind": "context", "id": c_prev.id}
@@ -972,18 +965,10 @@ class StreamStitcher:
                 c_cur = s._contexts[cur.id]
                 if q_prev.status == "solving":
                     raise RuntimeError("正在求解中的题目无法合并。")
-                q_prev.text = "\n".join(
-                    x for x in (q_prev.text.rstrip(), c_cur.content.lstrip()) if x
-                )
-                q_prev.source_image_ids = merge_unique(q_prev.source_image_ids, c_cur.source_image_ids)
-                q_prev.crops = merge_unique_crops(q_prev.crops, c_cur.crops)
-                q_prev.has_figure = q_prev.has_figure or c_cur.has_figure
+                q_prev.text = _join_block_text(q_prev.text, c_cur.content)
+                _merge_media_into(q_prev, c_cur.source_image_ids, c_cur.crops, c_cur.has_figure)
                 q_prev.parse_warnings = validate_question_block(q_prev.text)
-                for it in s._items.values():
-                    if it.context_id == c_cur.id:
-                        it.context_id = q_prev.context_id
-                if s._active_context_id == c_cur.id:
-                    s._active_context_id = q_prev.context_id
+                self._rebind_context_refs_locked(c_cur.id, q_prev.context_id)
                 del s._contexts[c_cur.id]
                 del s._stream_order[idx]
                 merged_ref = {"kind": "question", "id": q_prev.id}
@@ -1035,11 +1020,7 @@ class StreamStitcher:
                     crops=list(ctx.crops),
                 )
                 del s._contexts[target_id]
-                for it in s._items.values():
-                    if it.context_id == target_id:
-                        it.context_id = None
-                if s._active_context_id == target_id:
-                    s._active_context_id = None
+                self._rebind_context_refs_locked(target_id, None)
                 s._items[qid] = q
                 s._stream_order[idx] = StreamEntry("question", qid)
                 s._persist_locked()

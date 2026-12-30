@@ -114,6 +114,57 @@ class ExamScheduler:
             return False
         return True
 
+    def _queue_ocr_targets_locked(
+        self,
+        targets: list[str],
+        *,
+        force_switch_when_solving: bool,
+        switch_message: str,
+        ocr_only_message: str,
+        notify_solver_on_ocr_start: bool = False,
+    ) -> None:
+        s = self._session
+        targets_need_ocr = any(
+            self._needs_ocr_backend_locked(s._images[iid]) for iid in targets
+        )
+        targets_have_direct_pdf = any(
+            not self._needs_ocr_backend_locked(s._images[iid]) for iid in targets
+        )
+        for iid in targets:
+            s._images[iid].status = "queued_ocr"
+            s._images[iid].error = ""
+
+        notify_solver = False
+        if s._phase == "solving":
+            should_switch = False
+            if targets_need_ocr:
+                if force_switch_when_solving:
+                    should_switch = True
+                elif s._ocr_backend_name == "vlm":
+                    should_switch = bool(self.ensure_ocr_backend_object_locked().exclusive_gpu)
+            if should_switch:
+                s._phase = "switching_to_ocr"
+                s._phase_message = switch_message
+                s._phase_error = ""
+                notify_solver = True
+        else:
+            s._phase = "ocr_running"
+            if not targets_need_ocr:
+                s._phase_message = "正在直接解析 PDF 文本页面..."
+            elif targets_have_direct_pdf:
+                s._phase_message = (
+                    f"正在批量解析 PDF 与执行 {s._ocr_backend_name.upper()} OCR..."
+                )
+            else:
+                s._phase_message = ocr_only_message
+            s._phase_error = ""
+            notify_solver = notify_solver_on_ocr_start
+
+        s._persist_locked()
+        s._ocr_cv.notify_all()
+        if notify_solver:
+            s._solver_cv.notify_all()
+
     def start_ocr_batch(self, *, image_ids: list[str] | None = None) -> dict[str, Any]:
         """Queue uploaded/errored pages for direct PDF parsing or OCR and enter OCR phase when needed."""
         s = self._session
@@ -133,60 +184,12 @@ class ExamScheduler:
             if s._phase in ("switching_to_solver", "switching_to_ocr"):
                 raise RuntimeError("后端正在切换中，请稍候。")
 
-            targets_need_ocr = any(
-                self._needs_ocr_backend_locked(s._images[iid]) for iid in targets
+            self._queue_ocr_targets_locked(
+                targets,
+                force_switch_when_solving=False,
+                switch_message="正在等待当前题目结束后切回 VLM OCR 补扫...",
+                ocr_only_message=f"正在使用 {s._ocr_backend_name.upper()} 执行批量 OCR...",
             )
-            targets_have_direct_pdf = any(
-                not self._needs_ocr_backend_locked(s._images[iid]) for iid in targets
-            )
-
-            if s._phase == "solving":
-                if not targets_need_ocr:
-                    for iid in targets:
-                        s._images[iid].status = "queued_ocr"
-                        s._images[iid].error = ""
-                    s._persist_locked()
-                    s._ocr_cv.notify_all()
-                elif s._ocr_backend_name == "vlm":
-                    ocr_backend = self.ensure_ocr_backend_object_locked()
-                    if ocr_backend.exclusive_gpu:
-                        for iid in targets:
-                            s._images[iid].status = "queued_ocr"
-                            s._images[iid].error = ""
-                        s._phase = "switching_to_ocr"
-                        s._phase_message = "正在等待当前题目结束后切回 VLM OCR 补扫..."
-                        s._phase_error = ""
-                        s._persist_locked()
-                        s._ocr_cv.notify_all()
-                        s._solver_cv.notify_all()
-                    else:
-                        for iid in targets:
-                            s._images[iid].status = "queued_ocr"
-                            s._images[iid].error = ""
-                        s._persist_locked()
-                        s._ocr_cv.notify_all()
-                else:
-                    for iid in targets:
-                        s._images[iid].status = "queued_ocr"
-                        s._images[iid].error = ""
-                    s._persist_locked()
-                    s._ocr_cv.notify_all()
-            else:
-                for iid in targets:
-                    s._images[iid].status = "queued_ocr"
-                    s._images[iid].error = ""
-                s._phase = "ocr_running"
-                if not targets_need_ocr:
-                    s._phase_message = "正在直接解析 PDF 文本页面..."
-                elif targets_have_direct_pdf:
-                    s._phase_message = (
-                        f"正在批量解析 PDF 与执行 {s._ocr_backend_name.upper()} OCR..."
-                    )
-                else:
-                    s._phase_message = f"正在使用 {s._ocr_backend_name.upper()} 执行批量 OCR..."
-                s._phase_error = ""
-                s._persist_locked()
-                s._ocr_cv.notify_all()
 
         s._emit_snapshot()
         return s.snapshot()
@@ -227,46 +230,26 @@ class ExamScheduler:
             ]
             if not pending:
                 raise ValueError("没有待解析或待识别的文件页面。")
-            pending_need_ocr = any(
-                self._needs_ocr_backend_locked(s._images[iid]) for iid in pending
+            self._queue_ocr_targets_locked(
+                pending,
+                force_switch_when_solving=True,
+                switch_message="等待当前题目完成后暂停推理并切回 OCR...",
+                ocr_only_message=f"正在使用 {s._ocr_backend_name.upper()} 执行 OCR...",
+                notify_solver_on_ocr_start=True,
             )
-            pending_have_direct_pdf = any(
-                not self._needs_ocr_backend_locked(s._images[iid]) for iid in pending
-            )
-            for iid in pending:
-                s._images[iid].status = "queued_ocr"
-                s._images[iid].error = ""
-            if s._phase == "solving":
-                if pending_need_ocr:
-                    s._phase = "switching_to_ocr"
-                    s._phase_message = "等待当前题目完成后暂停推理并切回 OCR..."
-                    s._phase_error = ""
-                    s._persist_locked()
-                    s._ocr_cv.notify_all()
-                    s._solver_cv.notify_all()
-                else:
-                    s._persist_locked()
-                    s._ocr_cv.notify_all()
-            else:
-                s._phase = "ocr_running"
-                if not pending_need_ocr:
-                    s._phase_message = "正在直接解析 PDF 文本页面..."
-                elif pending_have_direct_pdf:
-                    s._phase_message = (
-                        f"正在批量解析 PDF 与执行 {s._ocr_backend_name.upper()} OCR..."
-                    )
-                else:
-                    s._phase_message = f"正在使用 {s._ocr_backend_name.upper()} 执行 OCR..."
-                s._phase_error = ""
-                s._persist_locked()
-                s._ocr_cv.notify_all()
-                s._solver_cv.notify_all()
         s._emit_snapshot()
         return s.snapshot()
 
     # ------------------------------------------------------------------
     # Solve queue & priority scheduling actions
     # ------------------------------------------------------------------
+
+    def _enqueue_item_locked(self, item: QuestionItem) -> None:
+        s = self._session
+        _clear_item_risk_locked(item)
+        item.status = "queued"
+        item.queue_seq = s._next_queue_seq
+        s._next_queue_seq += 1
 
     def confirm_item(self, item_id: str) -> dict[str, Any]:
         s = self._session
@@ -277,10 +260,7 @@ class ExamScheduler:
             if not it.text.strip():
                 raise ValueError("题目内容为空，无法送入答题队列。")
             if it.status in ("draft", "error"):
-                _clear_item_risk_locked(it)
-                it.status = "queued"
-                it.queue_seq = s._next_queue_seq
-                s._next_queue_seq += 1
+                self._enqueue_item_locked(it)
                 s._persist_locked()
                 s._solver_cv.notify_all()
             out = it.to_dict(s._contexts)
@@ -316,11 +296,7 @@ class ExamScheduler:
                 candidates.append(target.id)
 
             for qid in candidates:
-                it = s._items[qid]
-                _clear_item_risk_locked(it)
-                it.status = "queued"
-                it.queue_seq = s._next_queue_seq
-                s._next_queue_seq += 1
+                self._enqueue_item_locked(s._items[qid])
                 confirmed.append(qid)
 
             if confirmed:
@@ -346,10 +322,7 @@ class ExamScheduler:
             for iid in candidates:
                 it = s._items[iid]
                 if it.status in ("draft", "error") and it.text.strip():
-                    _clear_item_risk_locked(it)
-                    it.status = "queued"
-                    it.queue_seq = s._next_queue_seq
-                    s._next_queue_seq += 1
+                    self._enqueue_item_locked(it)
                     confirmed.append(iid)
             if confirmed:
                 s._persist_locked()
@@ -368,10 +341,7 @@ class ExamScheduler:
                 raise RuntimeError("题目正在求解中。")
             if not it.text.strip():
                 raise ValueError("题目内容为空，无法重算。")
-            _clear_item_risk_locked(it)
-            it.status = "queued"
-            it.queue_seq = s._next_queue_seq
-            s._next_queue_seq += 1
+            self._enqueue_item_locked(it)
             s._persist_locked()
             s._solver_cv.notify_all()
             out = it.to_dict(s._contexts)
@@ -395,10 +365,7 @@ class ExamScheduler:
                     continue
                 if only_stale and not it.is_stale(s._contexts) and it.status != "error":
                     continue
-                _clear_item_risk_locked(it)
-                it.status = "queued"
-                it.queue_seq = s._next_queue_seq
-                s._next_queue_seq += 1
+                self._enqueue_item_locked(it)
                 requeued.append(it.id)
             if requeued:
                 s._persist_locked()
@@ -416,10 +383,7 @@ class ExamScheduler:
             if it.status == "draft":
                 if not it.text.strip():
                     raise ValueError("题目内容为空。")
-                _clear_item_risk_locked(it)
-                it.status = "queued"
-                it.queue_seq = s._next_queue_seq
-                s._next_queue_seq += 1
+                self._enqueue_item_locked(it)
             if it.status == "queued":
                 it.priority = s._priority_counter
                 s._priority_counter += 1
@@ -953,6 +917,162 @@ class ExamScheduler:
         queued.sort(key=lambda it: (-it.priority, _affinity_rank(it), it.queue_seq))
         return queued[0].id
 
+    def _prepare_solve_turn_locked(self, next_qid: str) -> dict[str, Any] | None:
+        """Transition a queued item to solving and snapshot its prompt, crops, and solver target."""
+        s = self._session
+        if next_qid not in s._items or s._items[next_qid].status != "queued" or s._solver is None:
+            return None
+
+        item = s._items[next_qid]
+        _clear_item_risk_locked(item)
+        item.status = "solving"
+        s._solving_item_id = next_qid
+        s._live_stream_text = ""
+        s._live_reasoning_text = ""
+        s._live_tool_calls = []
+
+        ctx_id_snapshot = item.context_id
+        ctx_ver_snapshot = (
+            s._contexts[ctx_id_snapshot].version
+            if (ctx_id_snapshot and ctx_id_snapshot in s._contexts)
+            else None
+        )
+        eff_crops = item.effective_crops(s._contexts)
+        crop_ids_snapshot = [c.id for c in eff_crops]
+        crop_paths: list[Path] = []
+        for c in eff_crops:
+            try:
+                p = s.store.resolve_image_path(c.stored_path)
+                if p.is_file():
+                    crop_paths.append(p)
+            except Exception:
+                pass
+        item_needs_vision = bool(crop_paths)
+        vision_svc = self.resolve_vision_service_name()
+        target_svc = self.desired_solver_service_locked(needs_vision=item_needs_vision)
+        use_vision_solver = item_needs_vision or (
+            bool(vision_svc) and target_svc == vision_svc
+        )
+        turn = {
+            "ctx_id_snapshot": ctx_id_snapshot,
+            "ctx_ver_snapshot": ctx_ver_snapshot,
+            "crop_ids_snapshot": crop_ids_snapshot,
+            "crop_paths": crop_paths,
+            "item_needs_vision": item_needs_vision,
+            "target_svc": target_svc,
+            "current_svc": s._active_solver_service,
+            "composed_prompt": compose_question_prompt(item, s._contexts, s._stream_order),
+            "solver": (s._vision_solver or s._solver) if use_vision_solver else s._solver,
+            "stream_enabled": getattr(s, "_stream_solve", True),
+        }
+        s._persist_locked()
+        return turn
+
+    def _make_solve_event_handler(self, item_id: str) -> Callable[[dict[str, Any]], None]:
+        s = self._session
+
+        def _on_event(ev: dict[str, Any]) -> None:
+            kind = ev.get("event")
+            if kind == "delta":
+                delta_type = ev.get("type")
+                chunk = str(ev.get("text") or "")
+                if not chunk:
+                    return
+                if delta_type == "reasoning":
+                    with s._lock:
+                        s._live_reasoning_text += chunk
+                    s._broadcast(
+                        {
+                            "event": "solve_delta",
+                            "item_id": item_id,
+                            "type": "reasoning",
+                            "text": chunk,
+                        }
+                    )
+                elif delta_type == "content":
+                    with s._lock:
+                        s._live_stream_text += chunk
+                    s._broadcast(
+                        {
+                            "event": "solve_delta",
+                            "item_id": item_id,
+                            "type": "content",
+                            "text": chunk,
+                        }
+                    )
+            elif kind == "tool_call":
+                with s._lock:
+                    s._live_tool_calls.append(dict(ev))
+                    if s._live_reasoning_text and not s._live_reasoning_text.endswith("\n\n"):
+                        s._live_reasoning_text += "\n\n"
+                    s._live_stream_text = ""
+                s._broadcast(
+                    {
+                        "event": "solve_tool_call",
+                        "item_id": item_id,
+                        "tool": dict(ev),
+                    }
+                )
+            elif kind in ("stage", "budget_wrapup"):
+                if kind == "budget_wrapup":
+                    with s._lock:
+                        if s._live_reasoning_text and not s._live_reasoning_text.endswith("\n\n"):
+                            s._live_reasoning_text += "\n\n"
+                        s._live_stream_text = ""
+                s._broadcast({**ev, "event": "solve_stage", "stage_event": kind, "item_id": item_id})
+
+        return _on_event
+
+    def _commit_solve_result_locked(
+        self,
+        next_qid: str,
+        *,
+        status_after: str,
+        record: QuestionResultRecord,
+        assessment: Any,
+        diagnostics: Any,
+        ctx_id_snapshot: str | None,
+        ctx_ver_snapshot: int | None,
+        crop_ids_snapshot: list[str],
+    ) -> dict[str, Any] | None:
+        """Persist a finished solve turn, append results.jsonl, clear live buffers, and wake OCR."""
+        s = self._session
+        item_snapshot: dict[str, Any] | None = None
+        cur_item = s._items.get(next_qid)
+        if cur_item is not None:
+            cur_item.status = status_after
+            cur_item.result = record
+            cur_item.apply_risk_assessment(assessment, diagnostics=diagnostics)
+            if status_after == "done":
+                cur_item.solved_context_id = ctx_id_snapshot
+                cur_item.solved_context_version = ctx_ver_snapshot
+                cur_item.solved_crop_ids = crop_ids_snapshot
+            item_snapshot = cur_item.to_dict(s._contexts)
+        s._solving_item_id = None
+        s._live_stream_text = ""
+        s._live_reasoning_text = ""
+        s._live_tool_calls = []
+        s._persist_locked()
+        s.store.append_result(
+            {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "item_id": next_qid,
+                "status": status_after,
+                "context_id": ctx_id_snapshot,
+                "context_version": ctx_ver_snapshot,
+                "crop_ids": crop_ids_snapshot,
+                "used_vision": record.used_vision,
+                "needs_review": record.needs_review,
+                "risk_level": record.risk_level,
+                "risk_score": record.risk_score,
+                "risk_flags": list(record.risk_flags),
+                "result": record.to_dict(),
+            }
+        )
+        # Wake OCR thread in case user requested switching back to VLM OCR.
+        s._ocr_cv.notify_all()
+        return item_snapshot
+
     def solver_worker_loop(self) -> None:
         s = self._session
         while not s._stop_event.is_set():
@@ -975,96 +1095,16 @@ class ExamScheduler:
             with s._solver_cv:
                 if s._stop_event.is_set():
                     return
-                if next_qid not in s._items or s._items[next_qid].status != "queued" or s._solver is None:
+                turn = self._prepare_solve_turn_locked(next_qid)
+                if turn is None:
                     continue
-
-                item = s._items[next_qid]
-                _clear_item_risk_locked(item)
-                item.status = "solving"
-                s._solving_item_id = next_qid
-                s._live_stream_text = ""
-                s._live_reasoning_text = ""
-                s._live_tool_calls = []
-
-                ctx_id_snapshot = item.context_id
-                ctx_ver_snapshot = (
-                    s._contexts[ctx_id_snapshot].version
-                    if (ctx_id_snapshot and ctx_id_snapshot in s._contexts)
-                    else None
-                )
-                eff_crops = item.effective_crops(s._contexts)
-                crop_ids_snapshot = [c.id for c in eff_crops]
-                crop_paths: list[Path] = []
-                for c in eff_crops:
-                    try:
-                        p = s.store.resolve_image_path(c.stored_path)
-                        if p.is_file():
-                            crop_paths.append(p)
-                    except Exception:
-                        pass
-                item_needs_vision = bool(crop_paths)
-                vision_svc = self.resolve_vision_service_name()
-                target_svc = self.desired_solver_service_locked(needs_vision=item_needs_vision)
-                current_svc = s._active_solver_service
-                composed_prompt = compose_question_prompt(item, s._contexts, s._stream_order)
-                use_vision_solver = item_needs_vision or (
-                    bool(vision_svc) and target_svc == vision_svc
-                )
-                solver = (s._vision_solver or s._solver) if use_vision_solver else s._solver
-                stream_enabled = getattr(s, "_stream_solve", True)
-                s._persist_locked()
 
             s._emit_snapshot()
 
-            def _on_event(ev: dict[str, Any]) -> None:
-                kind = ev.get("event")
-                if kind == "delta":
-                    delta_type = ev.get("type")
-                    chunk = str(ev.get("text") or "")
-                    if not chunk:
-                        return
-                    if delta_type == "reasoning":
-                        with s._lock:
-                            s._live_reasoning_text += chunk
-                        s._broadcast(
-                            {
-                                "event": "solve_delta",
-                                "item_id": next_qid,
-                                "type": "reasoning",
-                                "text": chunk,
-                            }
-                        )
-                    elif delta_type == "content":
-                        with s._lock:
-                            s._live_stream_text += chunk
-                        s._broadcast(
-                            {
-                                "event": "solve_delta",
-                                "item_id": next_qid,
-                                "type": "content",
-                                "text": chunk,
-                            }
-                        )
-                elif kind == "tool_call":
-                    with s._lock:
-                        s._live_tool_calls.append(dict(ev))
-                        if s._live_reasoning_text and not s._live_reasoning_text.endswith("\n\n"):
-                            s._live_reasoning_text += "\n\n"
-                        s._live_stream_text = ""
-                    s._broadcast(
-                        {
-                            "event": "solve_tool_call",
-                            "item_id": next_qid,
-                            "tool": dict(ev),
-                        }
-                    )
-                elif kind in ("stage", "budget_wrapup"):
-                    if kind == "budget_wrapup":
-                        with s._lock:
-                            if s._live_reasoning_text and not s._live_reasoning_text.endswith("\n\n"):
-                                s._live_reasoning_text += "\n\n"
-                            s._live_stream_text = ""
-                    s._broadcast({**ev, "event": "solve_stage", "stage_event": kind, "item_id": next_qid})
+            item_needs_vision = turn["item_needs_vision"]
+            target_svc = turn["target_svc"]
+            current_svc = turn["current_svc"]
+            crop_paths = turn["crop_paths"]
 
             try:
                 with s._inference_lock:
@@ -1084,12 +1124,12 @@ class ExamScheduler:
 
                     send_images = crop_paths if item_needs_vision else []
                     solve_kwargs: dict[str, Any] = {
-                        "stream": stream_enabled,
-                        "on_event": _on_event,
+                        "stream": turn["stream_enabled"],
+                        "on_event": self._make_solve_event_handler(next_qid),
                     }
                     if send_images:
                         solve_kwargs["images"] = send_images
-                    res = solver.solve(composed_prompt, **solve_kwargs)
+                    res = turn["solver"].solve(turn["composed_prompt"], **solve_kwargs)
 
                 diagnostics = extract_solve_diagnostics(res)
                 assessment = assess_question_risk(res)
@@ -1119,41 +1159,17 @@ class ExamScheduler:
                 record.apply_risk_assessment(assessment, diagnostics=diagnostics)
                 status_after = "error"
 
-            item_snapshot: dict[str, Any] | None = None
             with s._lock:
-                cur_item = s._items.get(next_qid)
-                if cur_item is not None:
-                    cur_item.status = status_after
-                    cur_item.result = record
-                    cur_item.apply_risk_assessment(assessment, diagnostics=diagnostics)
-                    if status_after == "done":
-                        cur_item.solved_context_id = ctx_id_snapshot
-                        cur_item.solved_context_version = ctx_ver_snapshot
-                        cur_item.solved_crop_ids = crop_ids_snapshot
-                    item_snapshot = cur_item.to_dict(s._contexts)
-                s._solving_item_id = None
-                s._live_stream_text = ""
-                s._live_reasoning_text = ""
-                s._live_tool_calls = []
-                s._persist_locked()
-                s.store.append_result(
-                    {
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                        "item_id": next_qid,
-                        "status": status_after,
-                        "context_id": ctx_id_snapshot,
-                        "context_version": ctx_ver_snapshot,
-                        "crop_ids": crop_ids_snapshot,
-                        "used_vision": record.used_vision,
-                        "needs_review": record.needs_review,
-                        "risk_level": record.risk_level,
-                        "risk_score": record.risk_score,
-                        "risk_flags": list(record.risk_flags),
-                        "result": record.to_dict(),
-                    }
+                item_snapshot = self._commit_solve_result_locked(
+                    next_qid,
+                    status_after=status_after,
+                    record=record,
+                    assessment=assessment,
+                    diagnostics=diagnostics,
+                    ctx_id_snapshot=turn["ctx_id_snapshot"],
+                    ctx_ver_snapshot=turn["ctx_ver_snapshot"],
+                    crop_ids_snapshot=turn["crop_ids_snapshot"],
                 )
-                # Wake OCR thread in case user requested switching back to VLM OCR.
-                s._ocr_cv.notify_all()
 
             if item_snapshot is not None:
                 s._broadcast(

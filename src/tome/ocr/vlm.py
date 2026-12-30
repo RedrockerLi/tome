@@ -7,12 +7,17 @@ import json
 import re
 from pathlib import Path
 from typing import Any, Sequence
-from urllib.parse import urlsplit
 
 import httpx
 
 from tome.config import LLMProfileConfig
 from tome.llm.client import extract_think_blocks
+from tome.net import (
+    extract_message_text,
+    is_loopback_url,
+    iter_sse_json_events,
+    normalize_openai_base_url,
+)
 
 from .base import DraftBlock, OcrError, PageDraft
 from .preprocess import prepare_image
@@ -27,7 +32,6 @@ from .splitter import (
     validate_question_block,
 )
 
-_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
 _VLM_SYSTEM_PROMPT = (
@@ -61,22 +65,6 @@ _CROP_SYSTEM_PROMPT = (
 )
 
 
-def _normalize_base_url(raw: str) -> str:
-    base = str(raw or "").strip().rstrip("/")
-    for suffix in ("/chat/completions", "/models"):
-        if base.endswith(suffix):
-            base = base[: -len(suffix)].rstrip("/")
-            break
-    if not base.startswith(("http://", "https://")):
-        raise OcrError(f"无效的 VLM OCR base_url: {raw!r}")
-    return base
-
-
-def _is_loopback(url: str) -> bool:
-    host = (urlsplit(url).hostname or "").strip().lower()
-    return host in _LOOPBACK_HOSTS or host.endswith(".localhost")
-
-
 def _extract_json_object(text: str) -> dict[str, Any] | None:
     s = (text or "").strip()
     if not s:
@@ -108,12 +96,85 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
     return None
 
 
-def _extract_text_part(raw: Any) -> str:
-    if raw is None:
-        return ""
-    if isinstance(raw, list):
-        return "".join(str(part.get("text", "")) for part in raw if isinstance(part, dict))
-    return str(raw)
+def _parse_vlm_context_entry(
+    entry: dict[str, Any],
+    *,
+    text: str,
+    label: str,
+    has_fig: bool,
+) -> DraftBlock:
+    scope_range: tuple[int, int] | None = None
+    raw_range = entry.get("question_range")
+    if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2:
+        try:
+            s, e = int(raw_range[0]), int(raw_range[1])
+            if 1 <= s <= e and (e - s) <= 50:
+                scope_range = (s, e)
+        except (TypeError, ValueError):
+            pass
+
+    scope_count: int | None = None
+    raw_cnt = entry.get("question_count")
+    if raw_cnt is not None:
+        try:
+            val = int(raw_cnt)
+            if 1 <= val <= 30:
+                scope_count = val
+        except (TypeError, ValueError):
+            pass
+
+    if scope_range is None or scope_count is None:
+        inferred_range, inferred_cnt = extract_context_scope(f"{label}\n{text}")
+        scope_range = scope_range or inferred_range
+        scope_count = scope_count or inferred_cnt
+
+    is_glob = bool(entry.get("is_global", False)) or looks_like_global_instructions(
+        f"{label}\n{text}"
+    )
+    fig = (not is_glob) and (has_fig or has_figure_cue(text))
+    ctx_warns = (
+        ["本材料含图示/图表，建议在右侧「原图对照」框选原图附加给模型查看"]
+        if fig
+        else []
+    )
+    return DraftBlock(
+        kind="context",
+        text=text,
+        label=label,
+        warnings=ctx_warns,
+        scope_range=scope_range,
+        scope_count=scope_count,
+        breaks_context=has_section_break(f"{label}\n{text}"),
+        is_global=is_glob,
+        has_figure=fig,
+    )
+
+
+def _parse_vlm_question_entry(
+    entry: dict[str, Any],
+    *,
+    text: str,
+    label: str,
+    has_fig: bool,
+) -> DraftBlock:
+    if not label:
+        label = extract_question_label(text)
+    b_warnings = validate_question_block(text)
+    raw_use = str(entry.get("uses_context") or "auto").strip().lower()
+    if raw_use not in ("current", "previous", "none", "auto"):
+        raw_use = "auto"
+    breaks = has_section_break(text)
+    if breaks and raw_use == "auto":
+        raw_use = "none"
+    return DraftBlock(
+        kind="question",
+        text=text,
+        label=label,
+        warnings=b_warnings,
+        uses_context=raw_use,  # type: ignore[arg-type]
+        breaks_context=breaks,
+        has_figure=has_fig or has_figure_cue(text),
+    )
 
 
 def parse_vlm_structured_response(
@@ -144,70 +205,12 @@ def parse_vlm_structured_response(
             label = str(entry.get("label") or "").strip()
             has_fig = bool(entry.get("has_figure", False))
             if kind == "context":
-                scope_range: tuple[int, int] | None = None
-                raw_range = entry.get("question_range")
-                if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2:
-                    try:
-                        s, e = int(raw_range[0]), int(raw_range[1])
-                        if 1 <= s <= e and (e - s) <= 50:
-                            scope_range = (s, e)
-                    except (TypeError, ValueError):
-                        pass
-                scope_count: int | None = None
-                raw_cnt = entry.get("question_count")
-                if raw_cnt is not None:
-                    try:
-                        val = int(raw_cnt)
-                        if 1 <= val <= 30:
-                            scope_count = val
-                    except (TypeError, ValueError):
-                        pass
-                if scope_range is None or scope_count is None:
-                    inferred_range, inferred_cnt = extract_context_scope(f"{label}\n{text}")
-                    scope_range = scope_range or inferred_range
-                    scope_count = scope_count or inferred_cnt
-                is_glob = bool(entry.get("is_global", False)) or looks_like_global_instructions(
-                    f"{label}\n{text}"
-                )
-                fig = (not is_glob) and (has_fig or has_figure_cue(text))
-                ctx_warns = (
-                    ["本材料含图示/图表，建议在右侧「原图对照」框选原图附加给模型查看"]
-                    if fig
-                    else []
-                )
                 blocks.append(
-                    DraftBlock(
-                        kind="context",
-                        text=text,
-                        label=label,
-                        warnings=ctx_warns,
-                        scope_range=scope_range,
-                        scope_count=scope_count,
-                        breaks_context=has_section_break(f"{label}\n{text}"),
-                        is_global=is_glob,
-                        has_figure=fig,
-                    )
+                    _parse_vlm_context_entry(entry, text=text, label=label, has_fig=has_fig)
                 )
             else:
-                if not label:
-                    label = extract_question_label(text)
-                b_warnings = validate_question_block(text)
-                raw_use = str(entry.get("uses_context") or "auto").strip().lower()
-                if raw_use not in ("current", "previous", "none", "auto"):
-                    raw_use = "auto"
-                breaks = has_section_break(text)
-                if breaks and raw_use == "auto":
-                    raw_use = "none"
                 blocks.append(
-                    DraftBlock(
-                        kind="question",
-                        text=text,
-                        label=label,
-                        warnings=b_warnings,
-                        uses_context=raw_use,  # type: ignore[arg-type]
-                        breaks_context=breaks,
-                        has_figure=has_fig or has_figure_cue(text),
-                    )
+                    _parse_vlm_question_entry(entry, text=text, label=label, has_fig=has_fig)
                 )
             raw_parts.append(text)
         if blocks:
@@ -252,11 +255,15 @@ class VlmOcrBackend:
         self.replacements = list(replacements or [])
         self.service_name = cfg.service
         self.exclusive_gpu = exclusive_gpu
-        self._base_url = _normalize_base_url(cfg.base_url)
+        self._base_url = normalize_openai_base_url(
+            cfg.base_url,
+            error_cls=OcrError,
+            error_prefix="无效的 VLM OCR base_url",
+        )
         self._owns_client = http_client is None
         self._http = http_client or httpx.Client(
             timeout=httpx.Timeout(cfg.timeout_sec, connect=15.0),
-            trust_env=not _is_loopback(self._base_url),
+            trust_env=not is_loopback_url(self._base_url),
         )
 
     def _post_chat_text(self, body: dict[str, Any], *, stream: bool = True) -> str:
@@ -304,26 +311,14 @@ class VlmOcrBackend:
                     except ValueError as exc:
                         raise OcrError(f"VLM OCR 返回非 JSON 响应: {exc}") from exc
                     return self._extract_sync_content(data)
-                for raw_line in resp.iter_lines():
-                    line = raw_line.strip()
-                    if not line or not line.startswith("data:"):
-                        continue
-                    payload_str = line[5:].strip()
-                    if payload_str == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(payload_str)
-                    except ValueError:
-                        continue
-                    if not isinstance(chunk, dict):
-                        continue
+                for chunk in iter_sse_json_events(resp.iter_lines()):
                     if chunk.get("error"):
                         raise OcrError(f"VLM OCR 流式返回错误: {chunk['error']}")
                     choices = chunk.get("choices") or []
                     if not choices or not isinstance(choices[0], dict):
                         continue
                     delta = choices[0].get("delta") or {}
-                    piece = _extract_text_part(delta.get("content"))
+                    piece = extract_message_text(delta.get("content"))
                     if piece:
                         content_parts.append(piece)
         except OcrError:
@@ -341,7 +336,7 @@ class VlmOcrBackend:
         if not choices or not isinstance(choices[0], dict):
             raise OcrError("VLM OCR 响应缺少 choices 字段。")
         msg = choices[0].get("message") or {}
-        return _extract_text_part(msg.get("content"))
+        return extract_message_text(msg.get("content"))
 
     def recognize(self, image_path: Path, *, image_id: str) -> PageDraft:
         if not self.cfg.model:
