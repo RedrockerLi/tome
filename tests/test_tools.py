@@ -267,3 +267,76 @@ def test_search_knowledge_enforces_tool_char_budget(tmp_path) -> None:
     assert len(big_res["results"]) == 1
     assert len(big_res["results"][0]["content"]) <= 600
     assert big_res["results"][0]["content"].endswith("…")
+
+
+def test_safe_calculate_bitwise_compare_logic_and_ternary() -> None:
+    # Exact replay of Q16 expressions that previously failed.
+    res = safe_calculate(
+        steps=[
+            "n = 1 << 20",
+            "m = n // 32",
+            "max_idx = (m - 1) * 32",
+            "in_range = 0 <= max_idx < n",
+            "flag = 1 if (max_idx < n and n > 0) else 0",
+        ]
+    )
+    assert res["vars"]["n"] == 1048576
+    assert res["vars"]["m"] == 32768
+    assert res["vars"]["max_idx"] == 1048544
+    assert res["vars"]["in_range"] is True
+    assert res["vars"]["flag"] == 1
+    assert res["result"] == 1
+
+    # Infix bitwise ops, unary ~, not, int(), and ^ remains exponentiation.
+    assert safe_calculate("1024 >> 5")["result"] == 32
+    assert safe_calculate("0b1101 & 0b0111")["result"] == 5
+    assert safe_calculate("0b1001 | 0b0110")["result"] == 15
+    assert safe_calculate("~0")["result"] == -1
+    assert safe_calculate("not (1 == 2)")["result"] is True
+    assert safe_calculate("int(7.9)")["result"] == 7
+    assert safe_calculate("2^10")["result"] == 1024
+
+    # Booleans cannot be fed into numeric/bitwise ops.
+    with pytest.raises(ValueError):
+        safe_calculate("True + 1")
+
+    # Helpful syntax error hint for C-style ternary.
+    with pytest.raises(ValueError, match="a if cond else b"):
+        safe_calculate("(1 < 2) ? 1 : 0")
+
+
+def test_calculator_failed_calls_do_not_consume_success_quota() -> None:
+    reg = ToolRegistry()
+    reg.register(create_calculator_tool(max_calls=2, max_steps=10))
+
+    # Two bad calls must NOT exhaust the 2-success quota.
+    out_err1, ok_err1 = reg.execute("calculate", '{"expression": "(1 < 2) ? 1 : 0"}')
+    assert ok_err1 is False
+    assert "if cond else" in json.loads(out_err1)["error"]
+
+    out_err2, ok_err2 = reg.execute("calculate", '{"expression": "1 / 0"}')
+    assert ok_err2 is False
+
+    # Next two valid calls still succeed.
+    out_ok1, ok1 = reg.execute("calculate", '{"expression": "1 << 20"}')
+    assert ok1 is True
+    assert json.loads(out_ok1)["result"] == 1048576
+
+    out_ok2, ok2 = reg.execute("calculate", '{"expression": "1048544 < 1048576"}')
+    assert ok2 is True
+    assert json.loads(out_ok2)["result"] is True
+
+    # Third valid call hits success quota.
+    out_over, ok_over = reg.execute("calculate", '{"expression": "1 + 1"}')
+    assert ok_over is False
+    assert "quota (2) reached" in json.loads(out_over)["error"]
+
+    # Repeated failures are still bounded by failure limit (max(4, quota*2)).
+    reg2 = ToolRegistry()
+    reg2.register(create_calculator_tool(max_calls=2, max_steps=10))
+    for _ in range(4):
+        _, ok = reg2.execute("calculate", '{"expression": "1 / 0"}')
+        assert ok is False
+    out_flim, ok_flim = reg2.execute("calculate", '{"expression": "1 + 1"}')
+    assert ok_flim is False
+    assert "failure limit (4) reached" in json.loads(out_flim)["error"]

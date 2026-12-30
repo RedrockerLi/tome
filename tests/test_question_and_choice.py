@@ -182,3 +182,57 @@ def test_normalize_choice_legacy_fallback_handles_contrastive_clause_in_q38() ->
     assert pick == "A"
     assert warn == ""
     assert formatted.endswith("最终答案 A")
+
+
+def test_choice_prompt_contract_and_prose_crosscheck() -> None:
+    from tome.agent.prompts import build_budget_wrapup_prompt, build_system_prompt
+    from tome.config import KBProfile
+    from tome.exam.risk import assess_question_risk
+    from tome.models import SolveResult
+    from pathlib import Path
+
+    profile = KBProfile(
+        name="demo",
+        domain="Demo",
+        kb_dir=Path("."),
+        profile_path=Path("profile.yaml"),
+    )
+    pos_q = parse_question("1. B6 的直接支配节点是？\nA. B1\nB. B2\nC. B4\nD. B5")
+    sys_pos = build_system_prompt(profile, pos_q, [])
+    assert "完全满足题干要求" in sys_pos
+    assert "必须与 `judgments` 中所有值为 `true`" in sys_pos
+    wrap_pos = build_budget_wrapup_prompt(pos_q, has_draft=True)
+    assert "完全满足题干要求" in wrap_pos
+
+    neg_q = parse_question("1. 下列哪项不正确？\nA. 甲\nB. 乙\nC. 丙\nD. 丁")
+    sys_neg = build_system_prompt(profile, neg_q, [])
+    assert "必须与 `judgments` 中所有值为 `false`" in sys_neg
+
+    # Q46-style response with ✓/✗ symbols matching JSON answer="C" despite broad judgments.
+    q46_resp = (
+        "## 逐项分析\n"
+        "- **A. B1**：不是最近的直接支配节点。✗\n"
+        "- **B. B2**：B4 更近，不是直接支配节点。✗\n"
+        "- **C. B4**：最近的严格支配者。✓\n"
+        "- **D. B5**：不支配 B6。✗\n\n"
+        "```json\n"
+        '{"judgments": {"A": true, "B": true, "C": true, "D": false}, "answer": "C"}\n'
+        "```"
+    )
+    formatted, pick, warn = normalize_choice_answer(q46_resp, "ABCD", select_false=False)
+    assert pick == "C"
+    assert "正文逐项分析与 answer 一致" in warn
+    assert formatted.endswith("最终答案 C")
+
+    sr = SolveResult(
+        status="done",
+        answer=formatted,
+        pick=pick,
+        warning=warn,
+        answer_extraction_method="json",
+        raw_trailing_json={"judgments": {"A": True, "B": True, "C": True, "D": False}, "answer": "C"},
+    )
+    assert sr.diagnostics_dict()["raw_trailing_json"]["answer"] == "C"
+    assessment = assess_question_risk(sr)
+    assert assessment.risk_level == "medium"
+    assert any(f.code == "answer_warning" and f.severity == "medium" for f in assessment.flags)

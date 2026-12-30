@@ -137,6 +137,21 @@ def _register_core_routes(
         log_text = session.get_service_log_tail(service_name, lines=lines)
         return {"name": service_name, "log": log_text}
 
+    @app.get("/api/logs/events")
+    async def get_event_logs(
+        lines: int = Query(default=150, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        events = session.get_event_log_tail(lines=lines)
+        formatted_lines = [
+            f"{ev.get('timestamp', '')} [{ev.get('event', '')}] "
+            + json.dumps(
+                {k: v for k, v in ev.items() if k not in ("timestamp", "event")},
+                ensure_ascii=False,
+            )
+            for ev in events
+        ]
+        return {"events": events, "log": "\n".join(formatted_lines)}
+
     @app.post("/api/services/{service_name}/{action}")
     async def control_service(service_name: str, action: str) -> dict[str, Any]:
         return await asyncio.to_thread(session.control_service, service_name, action)
@@ -222,6 +237,25 @@ def _register_file_and_crop_routes(app: FastAPI, session: ExamSession) -> None:
     async def delete_file(file_id: str) -> dict[str, Any]:
         session.remove_image(file_id)
         return {"ok": True, "state": session.snapshot()}
+
+    @app.post("/api/files/{file_id}/rotate")
+    async def rotate_file(file_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            angle = int(payload.get("angle", 0))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="angle 必须为整数（-90、90、180 或 270）") from exc
+        image = await asyncio.to_thread(session.rotate_image, file_id, angle)
+        return {"image": image, "state": session.snapshot()}
+
+    @app.post("/api/files/{file_id}/reocr")
+    async def reocr_file(
+        file_id: str,
+        payload: dict[str, Any] | None = Body(default=None),
+    ) -> dict[str, Any]:
+        raw_backend = (payload or {}).get("backend")
+        backend = str(raw_backend).strip().lower() if raw_backend else None
+        state = session.reocr_image(file_id, backend=backend)
+        return {"state": state}
 
     @app.get("/api/crops/{crop_id}")
     async def get_crop(crop_id: str) -> FileResponse:
@@ -380,6 +414,16 @@ def _register_stream_routes(app: FastAPI, session: ExamSession) -> None:
             str(payload.get("id") or ""),
         )
         return {"converted": converted, "state": session.snapshot()}
+
+    @app.post("/api/entries/split")
+    async def split_entry(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        offset = int(payload.get("offset", -1))
+        result = session.split_entry(
+            str(payload.get("kind") or ""),
+            str(payload.get("id") or ""),
+            offset,
+        )
+        return {**result, "state": session.snapshot()}
 
     @app.post("/api/items/{item_id}/split")
     async def split_item(item_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:

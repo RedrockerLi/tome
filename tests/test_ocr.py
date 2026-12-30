@@ -1153,3 +1153,68 @@ def test_question_warning_reconciliation_respects_expected_type() -> None:
     matrix_warnings = reconcile_question_warnings(matrix_text, [missing], expect_choice=False)
     assert len(matrix_warnings) == 1 and "矩阵" in matrix_warnings[0]
     assert reconcile_question_warnings("", existing, expect_choice=True) == []
+
+
+def test_margin_bleed_footer_option_whitespace_and_section_label() -> None:
+    # Simulate img_013 / img_024 real RapidOCR coordinates with left/right margin bleed.
+    boxes_13 = [
+        ([[0, 103], [41, 103], [41, 183], [0, 183]], "数。", 1.0),
+        ([[156, 98], [971, 98], [971, 190], [156, 190]], "22. 把 PITCH 改为 33 能缓解冲突的原因？", 0.95),
+        ([[206, 186], [657, 186], [657, 246], [206, 246]], "(A) 合并读取", 0.97),
+        ([[203, 259], [900, 259], [900, 317], [203, 317]], "(B) 改变 bank 映射", 0.97),
+        ([[201, 330], [482, 330], [482, 381], [201, 381]], "(C) 线程数减半", 0.99),
+        ([[201, 403], [491, 403], [491, 453], [201, 453]], "(D) 同步 grid", 0.99),
+        ([[554, 2312], [707, 2312], [707, 2361], [554, 2361]], "共 26 页", 0.9),
+        ([[831, 2312], [981, 2312], [981, 2361], [831, 2361]], "第 13 页", 0.92),
+    ]
+    diag: dict = {}
+    text = reconstruct_lines_from_boxes(boxes_13, page_size=(1799, 2560), diagnostics=diag)
+    assert "数。" in diag.get("dropped_margin_boxes", [])
+    assert not text.startswith("数。")
+    draft = split_page_text(text, image_id="img_013", backend="cpu")
+    assert len(draft.blocks) == 1
+    blk = draft.blocks[0]
+    assert blk.kind == "question"
+    assert blk.label == "22"
+    assert "共 26 页" not in blk.text
+    for ln in blk.text.splitlines():
+        if "(A)" in ln or "(B)" in ln or "(C)" in ln or "(D)" in ln:
+            assert ln == ln.lstrip(), f"Unexpected leading whitespace: {ln!r}"
+
+    # Simulate img_024 right-edge bleed X and 49.
+    boxes_24 = [
+        ([[1727, 9], [1766, 9], [1766, 54], [1727, 54]], "X", 0.92),
+        ([[1756, 92], [1814, 92], [1814, 168], [1756, 168]], "49.", 0.70),
+        ([[171, 213], [1400, 213], [1400, 267], [171, 267]], "44. 该控制流图中共有多少条边？", 1.0),
+        ([[222, 359], [321, 359], [321, 410], [222, 410]], "(A) 7", 0.97),
+        ([[222, 430], [322, 430], [322, 483], [222, 483]], "(B) 8", 0.95),
+        ([[222, 501], [321, 501], [321, 552], [222, 552]], "(C) 9", 0.96),
+        ([[222, 572], [334, 572], [334, 622], [222, 622]], "(D) 10", 0.98),
+    ]
+    diag2: dict = {}
+    text2 = reconstruct_lines_from_boxes(boxes_24, page_size=(1815, 2560), diagnostics=diag2)
+    assert set(diag2.get("dropped_margin_boxes", [])) >= {"X", "49."}
+    draft2 = split_page_text(text2, image_id="img_024", backend="cpu")
+    assert len(draft2.blocks) == 1
+    assert draft2.blocks[0].label == "44"
+
+    # Section heading directly above numbered question (img_025 / img_026).
+    sec_raw = (
+        "出边与\n"
+        "       十二、AI Coding 编程工具\n"
+        "     49. 【多选】关于 AI Coding 工具，正确的有哪些？\n"
+        "      (A) 选项一\n"
+        "      (B) 选项二\n"
+        "      (C) 选项三\n"
+        "      (D) 选项四\n"
+        "                共 26页  第 25页"
+    )
+    sec_draft = split_page_text(sec_raw, image_id="img_025", backend="cpu")
+    assert len(sec_draft.blocks) == 1
+    sblk = sec_draft.blocks[0]
+    assert sblk.label == "49"
+    assert "出边与" not in sblk.text
+    assert "共 26页" not in sblk.text
+    for ln in sblk.text.splitlines():
+        if ln.strip():
+            assert ln == ln.lstrip(), f"Unexpected leading whitespace: {ln!r}"

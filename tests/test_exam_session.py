@@ -13,7 +13,7 @@ from tome.benchmark.schema import load_benchmark
 from tome.config import ExamConfig
 from tome.exam import ExamSession, ExamStore
 from tome.models import ChatUsage, SolveResult
-from tome.ocr import DraftBlock, PageDraft
+from tome.ocr import DraftBlock, PageDraft, split_page_text
 
 _png_bytes = make_png_bytes
 _wait_until = wait_until
@@ -1592,5 +1592,174 @@ def test_batch_error_page_flushes_preceding_contiguous_run_without_bridging_gap(
         q1 = snap["items"]["Q1"]
         assert q1["source_image_ids"] == ["img_001", "img_002"]
         assert "D. 4" in q1["text"]
+    finally:
+        session.close()
+
+
+def test_context_split_keeps_kind_and_global_flag_and_logs_events(tmp_path: Path) -> None:
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_ctx_split"),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: _FakeOcrBackend({}, service_name=""),
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+    )
+    try:
+        ctx = session.create_context(
+            title="主材料",
+            content="第一段材料说明。\n\n1. 看似题目的第二段\nA. 一\nB. 二\nC. 三\nD. 四",
+            is_global=True,
+        )
+        cid = ctx["id"]
+        offset = ctx["content"].index("\n\n1.")
+        res = session.split_entry("context", cid, offset)
+        assert res["kind"] == "context"
+        new_cid = res["entry"]["id"]
+
+        snap = session.snapshot()
+        assert [e["kind"] for e in snap["stream_order"]] == ["context", "context"]
+        assert snap["contexts"][cid]["is_global"] is True
+        assert snap["contexts"][new_cid]["is_global"] is True
+        assert "第一段材料说明。" in snap["contexts"][cid]["content"]
+        assert "看似题目的第二段" in snap["contexts"][new_cid]["content"]
+
+        events = session.get_event_log_tail(lines=50)
+        ev_types = [e["event"] for e in events]
+        assert "session_started" in ev_types
+        assert any(e["event"] == "user_edit" and e.get("action") == "split" for e in events)
+    finally:
+        session.close()
+
+
+def test_rotate_image_pixel_orientation_and_auto_label_sync(tmp_path: Path) -> None:
+    from PIL import Image
+    import io
+
+    # Asymmetric 40x20 image: red dot at top-left (x=0, y=0).
+    im = Image.new("RGB", (40, 20), (255, 255, 255))
+    im.putpixel((0, 0), (255, 0, 0))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_rot_label"),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: _FakeOcrBackend({}, service_name=""),
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+    )
+    try:
+        iid = session.add_images([("asym.png", buf.getvalue())])[0]["id"]
+        rotated_meta = session.rotate_image(iid, 90)  # clockwise 90 deg
+        assert rotated_meta["revision"] == 1
+        assert rotated_meta["force_image_ocr"] is True
+
+        with Image.open(session.get_image_path(iid)) as after_cw:
+            assert after_cw.size == (20, 40)
+            # Top-left (0,0) rotated 90° clockwise moves to top-right (19,0).
+            r, g, b = after_cw.getpixel((19, 0))
+            assert r > 200 and g < 50 and b < 50
+
+        # Auto-fill empty label and refresh auto-extracted label, while preserving manual label.
+        q_empty = session.create_item(text="原始无题号正文\nA. 1\nB. 2")["id"]
+        updated = session.update_item(q_empty, text="22. 修正后正文\nA. 1\nB. 2")
+        assert updated["label"] == "22"
+
+        updated2 = session.update_item(q_empty, text="44. 再次修正题号\nA. 1\nB. 2", label="22")
+        assert updated2["label"] == "44"
+
+        custom = session.update_item(q_empty, label="CUSTOM-7")
+        assert custom["label"] == "CUSTOM-7"
+        kept = session.update_item(q_empty, text="99. 正文改了但标签是手工的\nA. 1\nB. 2")
+        assert kept["label"] == "CUSTOM-7"
+    finally:
+        session.close()
+
+
+def test_reocr_rebuilds_full_and_protected_window_stream(tmp_path: Path) -> None:
+    texts: dict[str, str] = {
+        "p1.png": "1. Page one Q?\nA. 1\nB. 2",
+        "p2.png": "C. 3\nD. 4\n\n2. Page two Q?\nA. a\nB. b\nC. c\nD. d",
+    }
+
+    class _MutableCpuOcr:
+        name = "cpu"
+        service_name = ""
+        exclusive_gpu = False
+
+        def recognize(self, image_path: Path, *, image_id: str) -> PageDraft:
+            key = next(k for k in texts if k in image_path.name)
+            return split_page_text(
+                texts[key],
+                image_id=image_id,
+                backend="cpu",
+                parser="rapidocr_rules",
+            )
+
+        def close(self) -> None:
+            pass
+
+    session = ExamSession(
+        kb_profile=_make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_reocr"),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: _MutableCpuOcr(),
+        solver_factory=lambda: (_FakeSolver(), lambda: None),
+        service_manager=_FakeServiceManager(),
+    )
+    try:
+        raw = _png_bytes()
+        added = session.add_images([("p1.png", raw), ("p2.png", raw)])
+        img1, img2 = added[0]["id"], added[1]["id"]
+        session.start_ocr_batch()
+        _wait_until(lambda: session.snapshot()["counts"]["images_done"] == 2)
+        assert len(session.snapshot()["items"]) == 2
+
+        # 1. Full stream rebuild: fix p2 text so it adds Q3 and updates Q1's option D.
+        texts["p2.png"] = (
+            "C. 3\nD. 4-fixed\n\n"
+            "2. Page two Q?\nA. a\nB. b\nC. c\nD. d\n\n"
+            "3. Newly discovered Q?\nA. x\nB. y\nC. z\nD. w"
+        )
+        session.reocr_image(img2)
+        _wait_until(
+            lambda: session.snapshot()["images"][1]["status"] == "done"
+            and session.snapshot()["images"][1]["rebuild_stream_on_done"] is False
+        )
+        snap = session.snapshot()
+        labels = [snap["items"][e["id"]]["label"] for e in snap["stream_order"] if e["kind"] == "question"]
+        assert labels == ["1", "2", "3"]
+        assert "D. 4-fixed" in snap["items"]["Q1"]["text"]
+        assert any(
+            ev["event"] == "stream_rebuilt" and ev.get("mode") == "full_stream_rebuild"
+            for ev in session.get_event_log_tail(lines=50)
+        )
+
+        # 2. Protected window rebuild: add p3, mark Q1 user_edited, then re-OCR p3 only.
+        img3 = session.add_images([("p3.png", raw)])[0]["id"]
+        texts["p3.png"] = "4. Initial p3?\nA. 1\nB. 2\nC. 3\nD. 4"
+        session.start_ocr_batch(image_ids=[img3])
+        _wait_until(lambda: session.snapshot()["images"][2]["status"] == "done")
+        session.update_item("Q1", text="1. Page one EDITED?\nA. 1\nB. 2\nC. 3\nD. 4-fixed")
+
+        texts["p3.png"] = "4. Re-OCR p3 updated?\nA. 1\nB. 2\nC. 3\nD. 4"
+        session.reocr_image(img3)
+        _wait_until(
+            lambda: session.snapshot()["images"][2]["status"] == "done"
+            and session.snapshot()["images"][2]["rebuild_stream_on_done"] is False
+        )
+        snap2 = session.snapshot()
+        assert "EDITED" in snap2["items"]["Q1"]["text"]
+        all_texts = "\n".join(it["text"] for it in snap2["items"].values())
+        assert "Re-OCR p3 updated?" in all_texts
+        assert any(
+            ev["event"] == "stream_rebuilt" and ev.get("mode") == "window_stream_rebuild"
+            for ev in session.get_event_log_tail(lines=50)
+        )
     finally:
         session.close()

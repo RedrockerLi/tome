@@ -131,8 +131,23 @@ class ExamSession:
 
         if resumed:
             self._load_persisted_state()
+            self.store.append_event(
+                "session_resumed",
+                kb_name=self.kb_profile.name,
+                ocr_backend=self._ocr_backend_name,
+                images_count=len(self._images),
+                items_count=len(self._items),
+                contexts_count=len(self._contexts),
+            )
         else:
             self._persist_locked()
+            self.store.append_event(
+                "session_started",
+                kb_name=self.kb_profile.name,
+                llm_profile=self.llm_profile_name,
+                llm_model=self.llm_model,
+                ocr_backend=self._ocr_backend_name,
+            )
 
         self._scheduler.start_workers()
 
@@ -458,6 +473,9 @@ class ExamSession:
     def get_service_log_tail(self, name: str, *, lines: int = 80) -> str:
         return self._scheduler.get_service_log_tail(name, lines=lines)
 
+    def get_event_log_tail(self, *, lines: int = 150) -> list[dict[str, Any]]:
+        return self.store.read_events_tail(limit=lines)
+
     def control_service(self, service_name: str, action: str) -> dict[str, Any]:
         return self._scheduler.control_service(service_name, action)
 
@@ -498,6 +516,12 @@ class ExamSession:
 
     def remove_image(self, image_id: str) -> None:
         self._stitcher.remove_image(image_id)
+
+    def rotate_image(self, image_id: str, angle: int) -> dict[str, Any]:
+        return self._stitcher.rotate_image(image_id, angle)
+
+    def reocr_image(self, image_id: str, *, backend: str | None = None) -> dict[str, Any]:
+        return self._scheduler.reocr_image(image_id, backend=backend)
 
     def get_image_path(self, image_id: str) -> Path:
         return self._stitcher.get_image_path(image_id)
@@ -678,6 +702,9 @@ class ExamSession:
 
     def convert_entry_kind(self, kind: str, target_id: str) -> dict[str, Any]:
         return self._stitcher.convert_entry_kind(kind, target_id)
+
+    def split_entry(self, kind: str, entry_id: str, split_offset: int) -> dict[str, Any]:
+        return self._stitcher.split_entry(kind, entry_id, split_offset)
 
     def split_item(self, item_id: str, split_offset: int) -> dict[str, Any]:
         return self._stitcher.split_item(item_id, split_offset)

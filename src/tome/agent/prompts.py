@@ -47,10 +47,12 @@ def build_system_prompt(
             if parsed_q.select_false
             else "按题意选出所有符合要求的选项。"
         )
-        answer_spec = (
-            "`answer` 为按题意最终应选的全部错误选项字母连写（字母按原顺序，无标点或空格）"
+        judgment_spec = (
+            "其中 `judgments` 逐项标注每个选项表述本身是否成立（`true` 表示表述正确、不选，`false` 表示表述错误或不符合题意、应入选），"
+            "`answer` 必须与 `judgments` 中所有值为 `false` 的选项字母按原顺序严格一致（无标点或空格）"
             if parsed_q.select_false
-            else "`answer` 为按题意最终应选的全部正确选项字母连写（字母按原顺序，无标点或空格）"
+            else "其中 `judgments` 逐项标注每个选项是否完全满足题干要求（`true` 表示完全符合题意、应入选，`false` 表示不符合题意、不选；数值、概念或唯一/最佳匹配题中，仅满足部分性质或非最优的选项必须标 `false`），"
+            "`answer` 必须与 `judgments` 中所有值为 `true` 的选项字母按原顺序严格一致（无标点或空格）"
         )
         return (
             f"你是【{domain}】课程与考试助教，请用中文严谨作答。"
@@ -62,8 +64,7 @@ def build_system_prompt(
             "先用清晰的 Markdown 简述关键依据或推导，并逐项分析各选项。"
             "最后必须附上一个独立的 ```json 代码块（仅一行极简 JSON，代码块之后不要再写任何文字），格式为："
             '`{"judgments": {"A": true, "B": false, ...}, "answer": "A"}`；'
-            "其中 `judgments` 逐项标注每个选项表述本身是否成立（`true` 表示表述正确，`false` 表示表述错误），"
-            f"{answer_spec}。"
+            f"{judgment_spec}。"
         )
 
     custom = str(kb_profile.agent.get("open_system_prompt") or "").strip()
@@ -129,9 +130,15 @@ def build_interrupted_assistant_draft(reasoning: str, content: str) -> str:
 def build_budget_wrapup_prompt(parsed_q: ParsedQuestion, *, has_draft: bool) -> str:
     """Build prompt-only wrap-up instruction when Phase-1 time budget is reached."""
     if parsed_q.is_choice:
+        judgment_rule = (
+            "`judgments` 标 `true` 表示表述正确不选、`false` 表示错误应选，`answer` 须与所有 `false` 项严格一致"
+            if parsed_q.select_false
+            else "`judgments` 标 `true` 表示完全满足题干要求且应入选、`false` 表示不选（仅满足部分性质或非最优须标 `false`），`answer` 须与所有 `true` 项严格一致"
+        )
         tail_fmt = (
             '最后必须附上一个独立的 ```json 代码块：'
-            '`{"judgments": {"A": true, "B": false, ...}, "answer": "<全部选中字母>"}`（之后不要再写其他文字）。'
+            '`{"judgments": {"A": true, "B": false, ...}, "answer": "<全部选中字母>"}`'
+            f"（{judgment_rule}；代码块之后不要再写其他文字）。"
         )
         if has_draft:
             return (

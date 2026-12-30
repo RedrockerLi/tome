@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import datetime
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -50,6 +51,8 @@ class ExamStore:
         self.logs_dir = self.root / "logs"
         self.state_path = self.root / "session.json"
         self.results_path = self.root / "results.jsonl"
+        self.events_path = self.logs_dir / "events.jsonl"
+        self._events_lock = threading.Lock()
 
         self.images_dir.mkdir(parents=True, exist_ok=True)
         self.pdfs_dir.mkdir(parents=True, exist_ok=True)
@@ -139,10 +142,101 @@ class ExamStore:
             norm_bbox = [round(x0, 5), round(y0, 5), round(x1 - x0, 5), round(y1 - y0, 5)]
             return f"crops/{dest_name}", norm_bbox, cropped.width, cropped.height
 
+    def rotate_image_file(self, stored_path: str, angle: int) -> tuple[int, int]:
+        """Rotate an image file in place by a multiple of 90 degrees (positive = clockwise)."""
+        if angle not in (-90, 90, 180, 270):
+            raise ValueError("旋转角度仅支持 -90、90、180 或 270。")
+        norm_cw = angle % 360
+        if norm_cw == 0:
+            raise ValueError("旋转角度不能为 0。")
+
+        try:
+            from PIL import Image, ImageOps
+        except ImportError as exc:
+            raise RuntimeError("缺少 Pillow 依赖，无法旋转图片。") from exc
+
+        path = self.resolve_image_path(stored_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"图片文件不存在: {stored_path}")
+
+        transpose_map = {
+            90: Image.Transpose.ROTATE_270,
+            180: Image.Transpose.ROTATE_180,
+            270: Image.Transpose.ROTATE_90,
+        }
+        with Image.open(path) as src:
+            img = ImageOps.exif_transpose(src)
+            rotated = img.transpose(transpose_map[norm_cw])
+            ext = path.suffix.lower()
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            if ext in (".jpg", ".jpeg"):
+                if "A" in rotated.getbands() or "transparency" in rotated.info:
+                    fg = rotated.convert("RGBA")
+                    bg = Image.new("RGBA", fg.size, (255, 255, 255, 255))
+                    rotated = Image.alpha_composite(bg, fg)
+                rotated = rotated.convert("RGB")
+                rotated.save(tmp, format="JPEG", quality=93, optimize=True)
+            elif ext == ".webp":
+                rotated.save(tmp, format="WEBP", quality=93)
+            elif ext == ".bmp":
+                rotated.convert("RGB").save(tmp, format="BMP")
+            else:
+                rotated.save(tmp, format="PNG")
+            os.replace(tmp, path)
+            return rotated.width, rotated.height
+
     def save_ocr_draft(self, draft: PageDraft) -> Path:
         dest = self.ocr_dir / f"{draft.image_id}.json"
         _atomic_write_text(dest, json.dumps(draft.to_dict(), ensure_ascii=False, indent=2))
         return dest
+
+    def load_ocr_draft(self, image_id: str) -> PageDraft | None:
+        safe_id = _SAFE_NAME_RE.sub("_", str(image_id or "")).strip("_")
+        if not safe_id:
+            return None
+        dest = self.ocr_dir / f"{safe_id}.json"
+        if not dest.is_file():
+            return None
+        try:
+            raw = json.loads(dest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        return PageDraft.from_dict(raw)
+
+    def append_event(self, event_type: str, **payload: Any) -> None:
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": str(event_type),
+            **payload,
+        }
+        line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+        with self._events_lock:
+            try:
+                with open(self.events_path, "a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except OSError:
+                pass
+
+    def read_events_tail(self, limit: int = 200) -> list[dict[str, Any]]:
+        if not self.events_path.is_file():
+            return []
+        try:
+            lines = self.events_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        out: list[dict[str, Any]] = []
+        for raw_line in lines[-max(1, int(limit)) :]:
+            if not raw_line.strip():
+                continue
+            try:
+                obj = json.loads(raw_line)
+                if isinstance(obj, dict):
+                    out.append(obj)
+            except ValueError:
+                continue
+        return out
 
     def save_state(self, state: dict[str, Any]) -> None:
         _atomic_write_text(self.state_path, json.dumps(state, ensure_ascii=False, indent=2))

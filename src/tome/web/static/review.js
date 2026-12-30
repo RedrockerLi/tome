@@ -9,6 +9,8 @@
     escapeHtml,
     showToast,
     api,
+    extractLeadingQuestionLabel,
+    setContextSaveState,
     updateDirtyItem,
     saveDirtyItemIfNeeded,
     saveDirtyContextIfNeeded,
@@ -125,6 +127,51 @@
     if (solving) return "";
     const p = getItemSavePresentation(qid, solving);
     return `<button class="btn btn-primary btn-xs ${p.buttonHidden ? "hidden" : ""}" data-save-item="${escapeHtml(qid)}" ${p.buttonDisabled ? "disabled" : ""}>${p.buttonText}</button>`;
+  }
+
+  function getContextSavePresentation(cid) {
+    const current = state.contextSaveStates.get(cid);
+    const phase = current ? current.phase : state.dirtyContexts.has(cid) ? "pending" : "clean";
+    if (phase === "pending") return { badgeClass: "badge-warn", badgeText: "未保存", badgeTitle: "" };
+    if (phase === "saving") return { badgeClass: "badge-info", badgeText: "保存中…", badgeTitle: "" };
+    if (phase === "saved") return { badgeClass: "badge-success", badgeText: "已保存", badgeTitle: "" };
+    if (phase === "error") {
+      return {
+        badgeClass: "badge-danger",
+        badgeText: "保存失败",
+        badgeTitle: (current && current.message) || "",
+      };
+    }
+    return { badgeClass: "hidden", badgeText: "", badgeTitle: "" };
+  }
+
+  function renderContextSaveStatus(cid) {
+    const p = getContextSavePresentation(cid);
+    return `<span class="badge ${p.badgeClass}" data-ctx-save-status="${escapeHtml(cid)}" title="${escapeHtml(p.badgeTitle)}">${p.badgeText}</span>`;
+  }
+
+  function renderContextSaveState(cid) {
+    const container = $("stream-list");
+    const p = getContextSavePresentation(cid);
+    container.querySelectorAll(`[data-ctx-save-status="${CSS.escape(cid)}"]`).forEach((badge) => {
+      badge.className = `badge ${p.badgeClass}`;
+      badge.textContent = p.badgeText;
+      badge.title = p.badgeTitle;
+    });
+  }
+
+  function renderStructuralToolbar(kind, id, { idx, disabled = false }) {
+    if (disabled) return "";
+    const isCtx = kind === "context";
+    const convertLabel = isCtx ? "转为题目" : "转为材料";
+    const splitTitle = isCtx ? "按当前光标位置将本材料拆为两段材料" : "按当前光标位置将本题拆为两题";
+    const delAttr = isCtx ? `data-del-ctx="${escapeHtml(id)}"` : `data-del-item="${escapeHtml(id)}"`;
+    return `<div class="card-actions card-actions-structural">
+      ${idx > 0 ? `<button class="btn btn-ghost btn-xs" data-merge-up="${escapeHtml(kind)}:${escapeHtml(id)}">↑ 向上合并</button>` : ""}
+      <button class="btn btn-ghost btn-xs" data-split-entry="${escapeHtml(kind)}:${escapeHtml(id)}" title="${splitTitle}">光标拆分</button>
+      <button class="btn btn-ghost btn-xs" data-convert="${escapeHtml(kind)}:${escapeHtml(id)}">${convertLabel}</button>
+      <button class="btn btn-danger-ghost btn-xs" ${delAttr}>删除</button>
+    </div>`;
   }
 
   function renderItemSaveState(qid) {
@@ -301,7 +348,6 @@
         const dirty = state.dirtyContexts.get(ctx.id);
         const titleVal = dirty ? dirty.title : ctx.title;
         const contentVal = dirty ? dirty.content : ctx.content;
-        const isDirty = Boolean(dirty);
         const srcBtns = (ctx.source_image_ids || [])
           .map(
             (iid) =>
@@ -339,8 +385,7 @@
               </div>
               <div class="card-header-right">
                 <button class="btn btn-secondary btn-xs" data-crop-for="context:${escapeHtml(ctx.id)}:${escapeHtml(defaultImgId)}" title="跳到原图并框选图示/代码附加或 VLM 精识">✂ 框选附图</button>
-                ${isDirty ? '<span class="badge badge-warn">未保存</span>' : ""}
-                <button class="btn btn-primary btn-xs" data-save-ctx="${escapeHtml(ctx.id)}">保存材料</button>
+                ${renderContextSaveStatus(ctx.id)}
               </div>
             </div>
             ${
@@ -360,11 +405,10 @@
             <textarea class="card-editor" data-ctx-content="${escapeHtml(ctx.id)}" data-edit-key="ctx-body:${escapeHtml(ctx.id)}">${escapeHtml(contentVal)}</textarea>
             <div class="card-footer">
               <div class="card-actions">
-                ${idx > 0 ? `<button class="btn btn-ghost btn-xs" data-merge-up="context:${escapeHtml(ctx.id)}">↑ 向上合并</button>` : ""}
-                <button class="btn btn-ghost btn-xs" data-convert="context:${escapeHtml(ctx.id)}">转为题目</button>
-                <button class="btn btn-danger-ghost btn-xs" data-del-ctx="${escapeHtml(ctx.id)}">删除材料</button>
+                <button class="btn btn-primary btn-xs" data-save-ctx="${escapeHtml(ctx.id)}" title="保存材料（修改文字或附图后，未开算题目自动同步；已算题标黄待你确认重算）">保存材料</button>
+                ${stale > 0 ? `<button class="btn btn-warn btn-xs" data-rerun-ctx="${escapeHtml(ctx.id)}">重算过期题 (${stale})</button>` : ""}
               </div>
-              <span class="muted">修改文字或附图后，未开算题目自动同步；已算题标黄待你确认重算</span>
+              ${renderStructuralToolbar("context", ctx.id, { idx, disabled: false })}
             </div>
           </article>
         `);
@@ -516,12 +560,7 @@
                 }
                 <button class="btn btn-ghost btn-xs" data-inspect-item="${escapeHtml(it.id)}">查看详情</button>
               </div>
-              <div class="card-actions">
-                ${idx > 0 && !solving ? `<button class="btn btn-ghost btn-xs" data-merge-up="question:${escapeHtml(it.id)}">↑ 向上合并</button>` : ""}
-                ${!solving ? `<button class="btn btn-ghost btn-xs" data-split-item="${escapeHtml(it.id)}" title="按当前光标位置将本题拆为两题">光标拆分</button>` : ""}
-                ${!solving ? `<button class="btn btn-ghost btn-xs" data-convert="question:${escapeHtml(it.id)}">转为材料</button>` : ""}
-                ${!solving ? `<button class="btn btn-danger-ghost btn-xs" data-del-item="${escapeHtml(it.id)}">删除</button>` : ""}
-              </div>
+              ${renderStructuralToolbar("question", it.id, { idx, disabled: solving })}
             </div>
           </article>
         `);
@@ -636,9 +675,34 @@
         if (t.dataset.ctxTitle) prev.title = t.value;
         if (t.dataset.ctxContent) prev.content = t.value;
         state.dirtyContexts.set(cid, prev);
-      } else if (t.dataset.itemLabel || t.dataset.itemText) {
-        const qid = t.dataset.itemLabel || t.dataset.itemText;
-        updateDirtyItem(qid, t.dataset.itemLabel ? { label: t.value } : { text: t.value });
+        setContextSaveState(cid, "pending");
+      } else if (t.dataset.itemLabel) {
+        const qid = t.dataset.itemLabel;
+        if (t.value.trim()) {
+          state.manualLabelItems.add(qid);
+        } else {
+          state.manualLabelItems.delete(qid);
+        }
+        updateDirtyItem(qid, { label: t.value });
+      } else if (t.dataset.itemText) {
+        const qid = t.dataset.itemText;
+        const base = state.data.items[qid];
+        const prevDirty = state.dirtyItems.get(qid);
+        const prevText = prevDirty ? prevDirty.text : base.text;
+        const curLabel = prevDirty ? prevDirty.label : base.label;
+        const prevExt = extractLeadingQuestionLabel(prevText);
+        const nextExt = extractLeadingQuestionLabel(t.value);
+        const changes = { text: t.value };
+        if (
+          nextExt &&
+          nextExt !== curLabel &&
+          (!curLabel || (!state.manualLabelItems.has(qid) && curLabel === prevExt))
+        ) {
+          changes.label = nextExt;
+          const labelInput = streamList.querySelector(`[data-item-label="${CSS.escape(qid)}"]`);
+          if (labelInput) labelInput.value = nextExt;
+        }
+        updateDirtyItem(qid, changes);
       }
     });
 
@@ -790,8 +854,11 @@
             return;
           }
           if (btn.dataset.delCtx) {
-            const resp = await api("DELETE", `/api/contexts/${encodeURIComponent(btn.dataset.delCtx)}`);
-            state.dirtyContexts.delete(btn.dataset.delCtx);
+            const cid = btn.dataset.delCtx;
+            await saveDirtyContextIfNeeded(cid);
+            const resp = await api("DELETE", `/api/contexts/${encodeURIComponent(cid)}`);
+            state.dirtyContexts.delete(cid);
+            state.contextSaveStates.delete(cid);
             applyState(resp.state);
             return;
           }
@@ -856,14 +923,23 @@
             applyState(resp.state);
             return;
           }
-          if (btn.dataset.splitItem) {
-            const qid = btn.dataset.splitItem;
-            const ta = streamList.querySelector(`[data-item-text="${CSS.escape(qid)}"]`);
+          if (btn.dataset.splitEntry) {
+            const [kind, id] = btn.dataset.splitEntry.split(":");
+            const selector =
+              kind === "context"
+                ? `[data-ctx-content="${CSS.escape(id)}"]`
+                : `[data-item-text="${CSS.escape(id)}"]`;
+            const ta = streamList.querySelector(selector);
             const offset = ta ? ta.selectionStart : -1;
-            await saveDirtyItemIfNeeded(qid);
-            const resp = await api("POST", `/api/items/${encodeURIComponent(qid)}/split`, { offset });
+            if (kind === "context") {
+              await saveDirtyContextIfNeeded(id);
+            } else {
+              await saveDirtyItemIfNeeded(id);
+            }
+            const resp = await api("POST", "/api/entries/split", { kind, id, offset });
             applyState(resp.state);
-            showToast(`已拆出新题 ${resp.created.id}`);
+            const createdId = resp.entry && resp.entry.id ? resp.entry.id : "";
+            showToast(kind === "context" ? `已拆出新材料 ${createdId}` : `已拆出新题 ${createdId}`);
             return;
           }
         } catch (err) {
@@ -895,6 +971,7 @@
     });
   }
 
+  ui.renderContextSaveState = renderContextSaveState;
   ui.renderItemSaveState = renderItemSaveState;
   ui.renderStream = renderStream;
   ui.wireReviewEvents = wireReviewEvents;

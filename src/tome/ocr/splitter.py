@@ -76,12 +76,16 @@ _QUESTION_CUE_RE = re.compile(
 # Running headers / footers commonly printed on exam pages.
 _PAGE_FOOTER_RE = re.compile(
     r"^\s*(?:"
-    r"第\s*\d+\s*页(?:\s*/\s*共\s*\d+\s*页)?|"
+    r"共\s*\d+\s*页(?:\s*[/／|\-—·\s]*第\s*\d+\s*页)?|"
+    r"第\s*\d+\s*页(?:\s*[/／|\-—·\s]*共\s*\d+\s*页)?|"
     r"Page\s+\d+(?:\s*(?:of|/)\s*\d+)?|"
     r"[-—–]\s*\d+\s*[-—–]|"
     r"\d+\s*/\s*\d+"
     r")\s*$",
     re.IGNORECASE,
+)
+_LEADING_TINY_NOISE_RE = re.compile(
+    r"^(?:\d{1,2}[.、．]?|[A-Za-zXx×✓✗]|\d{1,2}\.\s*(?:\([A-Za-zVv]\)|[A-Za-z]))$"
 )
 _RUNNING_HEADER_RE = re.compile(
     r"^\s*(?:"
@@ -232,16 +236,44 @@ def extract_material_title(text: str) -> str:
     return ""
 
 
-def strip_page_chrome(lines: list[str]) -> list[str]:
-    """Remove standard page-number footers and single-line running exam headers at page edges."""
+def _is_full_numbered_question_line(line: str) -> bool:
+    m = _QUESTION_LABEL_RE.match(line or "")
+    if not m:
+        return False
+    tail = (line or "")[m.end() :].strip()
+    return len(tail) >= 4
+
+
+def _is_tiny_leading_noise(line: str, *, before_section: bool) -> bool:
+    s = (line or "").strip()
+    if not s or len(s) > 6 or _line_option_letters(line) or _QUESTION_LABEL_RE.match(s) and _is_full_numbered_question_line(s):
+        return False
+    if _LEADING_TINY_NOISE_RE.match(s):
+        return True
+    if before_section and len(s) <= 4 and "？" not in s and "?" not in s:
+        return True
+    return False
+
+
+def strip_page_chrome(
+    lines: list[str],
+    *,
+    removed: list[str] | None = None,
+) -> list[str]:
+    """Remove standard page-number footers, running headers, and tiny leading bleed noise at page edges."""
     if not lines:
         return []
     out = list(lines)
-    # Strip trailing blank lines and page footers (e.g. "第 2 页 / 共 16 页").
+
+    def _record(ln: str) -> None:
+        if removed is not None and ln.strip():
+            removed.append(ln.strip())
+
+    # Strip trailing blank lines and page footers (e.g. "第 2 页 / 共 16 页", "共 26 页  第 13 页").
     while out:
         last = out[-1].strip()
         if not last or _PAGE_FOOTER_RE.match(last):
-            out.pop()
+            _record(out.pop())
         else:
             break
 
@@ -249,13 +281,55 @@ def strip_page_chrome(lines: list[str]) -> list[str]:
     while out:
         first = out[0].strip()
         if not first or _PAGE_FOOTER_RE.match(first):
-            out.pop(0)
+            _record(out.pop(0))
             continue
         if _RUNNING_HEADER_RE.match(first):
             # Only strip running header if there is actual content following it.
             if len(out) > 1:
-                out.pop(0)
+                _record(out.pop(0))
                 continue
+        break
+
+    # Strip up to 2 tiny leading bleed/chrome lines directly before a section heading or full numbered question.
+    stripped_lead = 0
+    while out and stripped_lead < 2:
+        first = out[0].strip()
+        if not first:
+            out.pop(0)
+            continue
+        if len(first) > 6:
+            break
+        nxt_idx = next((i for i in range(1, len(out)) if out[i].strip()), None)
+        if nxt_idx is None:
+            break
+        nxt = out[nxt_idx].strip()
+        # Look ahead past one additional tiny noise line (e.g. "每个。" + "10." before "三、...")
+        after_nxt_idx = next((i for i in range(nxt_idx + 1, len(out)) if out[i].strip()), None)
+        after_nxt = out[after_nxt_idx].strip() if after_nxt_idx is not None else ""
+        nxt_is_section = bool(_SECTION_BREAK_RE.match(nxt))
+        nxt_is_full_q = _is_full_numbered_question_line(nxt)
+        chain_to_section = (
+            stripped_lead == 0
+            and len(nxt) <= 6
+            and bool(after_nxt)
+            and bool(_SECTION_BREAK_RE.match(after_nxt))
+            and _is_tiny_leading_noise(nxt, before_section=True)
+        )
+        chain_to_full_q = (
+            stripped_lead == 0
+            and len(nxt) <= 6
+            and bool(after_nxt)
+            and _is_full_numbered_question_line(after_nxt)
+            and _is_tiny_leading_noise(nxt, before_section=False)
+        )
+        before_sec = nxt_is_section or chain_to_section
+        before_q = nxt_is_full_q or chain_to_full_q
+        if (before_sec or before_q) and _is_tiny_leading_noise(first, before_section=before_sec):
+            _record(out.pop(0))
+            stripped_lead += 1
+            while out and not out[0].strip():
+                out.pop(0)
+            continue
         break
 
     # Also drop standalone page-footer lines embedded near the bottom (within last 3 lines).
@@ -263,6 +337,7 @@ def strip_page_chrome(lines: list[str]) -> list[str]:
     n = len(out)
     for idx, ln in enumerate(out):
         if idx >= max(0, n - 3) and _PAGE_FOOTER_RE.match(ln.strip()):
+            _record(ln)
             continue
         cleaned.append(ln)
     return cleaned
@@ -282,11 +357,65 @@ def apply_ocr_replacements(
 
 
 def extract_question_label(text: str) -> str:
-    first_line = next((ln.strip() for ln in (text or "").splitlines() if ln.strip()), "")
-    m = _QUESTION_LABEL_RE.match(first_line)
-    if not m:
+    non_empty = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not non_empty:
         return ""
-    return (m.group(1) or m.group(2) or m.group(3) or "").strip()
+    m = _QUESTION_LABEL_RE.match(non_empty[0])
+    if m:
+        return (m.group(1) or m.group(2) or m.group(3) or "").strip()
+    if len(non_empty) >= 2 and _SECTION_BREAK_RE.match(non_empty[0]):
+        m2 = _QUESTION_LABEL_RE.match(non_empty[1])
+        if m2:
+            return (m2.group(1) or m2.group(2) or m2.group(3) or "").strip()
+    return ""
+
+
+def normalize_question_block_whitespace(
+    stem_text: str,
+    opt_lines: Sequence[str],
+) -> tuple[str, str]:
+    """Strip accidental leading indentation from numbered stem headers and choice option lines."""
+    norm_stem_lines: list[str] = []
+    in_fence = False
+    first_seen = False
+    first_was_section = False
+    second_checked = False
+    for ln in (stem_text or "").splitlines():
+        if _CODE_FENCE_RE.match(ln):
+            in_fence = not in_fence
+            norm_stem_lines.append(ln)
+            continue
+        if not in_fence and ln.strip():
+            if not first_seen:
+                first_seen = True
+                if _QUESTION_LABEL_RE.match(ln):
+                    norm_stem_lines.append(ln.lstrip())
+                    continue
+                if _SECTION_BREAK_RE.match(ln):
+                    first_was_section = True
+                    norm_stem_lines.append(ln.lstrip())
+                    continue
+            elif first_was_section and not second_checked:
+                second_checked = True
+                if _QUESTION_LABEL_RE.match(ln):
+                    norm_stem_lines.append(ln.lstrip())
+                    continue
+        norm_stem_lines.append(ln)
+
+    norm_opt_lines: list[str] = []
+    in_fence = False
+    for ln in opt_lines:
+        if _CODE_FENCE_RE.match(ln):
+            in_fence = not in_fence
+            norm_opt_lines.append(ln)
+            continue
+        if not in_fence and ln.strip():
+            if _OPT_LINE_RE.match(ln) or not _CODE_LINE_HINT_RE.match(ln):
+                norm_opt_lines.append(ln.lstrip())
+                continue
+        norm_opt_lines.append(ln)
+
+    return "\n".join(norm_stem_lines).strip(), "\n".join(norm_opt_lines).strip()
 
 
 def _is_missing_option_warning(warning: str) -> bool:
@@ -538,7 +667,8 @@ def _extract_leading_continuation_options(pre_lines: list[str]) -> tuple[str, li
         # Multi-line continuation of current option text
         end_idx = idx + 1
 
-    frag = "\n".join(pre_lines[first_idx:end_idx]).strip()
+    frag_lines = pre_lines[first_idx:end_idx]
+    _, frag = normalize_question_block_whitespace("", frag_lines)
     rest = pre_lines[end_idx:]
     return frag, rest
 
@@ -840,12 +970,12 @@ def _split_sourced_lines(
 
         q_span_start = pre_start + split_rel if stem_text else grp.start_line
         q_sources = _sources_for_span(line_sources, q_span_start, grp.end_line)
-        opt_text = "\n".join(opt_lines).strip()
-        q_text = f"{stem_text}\n{opt_text}".strip() if stem_text else opt_text
+        norm_stem, opt_text = normalize_question_block_whitespace(stem_text, opt_lines)
+        q_text = f"{norm_stem}\n{opt_text}".strip() if norm_stem else opt_text
         q_warnings = validate_question_block(q_text)
-        if not stem_text:
+        if not norm_stem:
             q_warnings.insert(0, "题干缺失（可能承接上一页末尾，可一键向上合并）")
-        stem_breaks = (not ctx_text) and has_section_break(stem_text)
+        stem_breaks = (not ctx_text) and has_section_break(norm_stem)
         blocks.append(
             DraftBlock(
                 kind="question",
@@ -854,7 +984,7 @@ def _split_sourced_lines(
                 warnings=q_warnings,
                 uses_context="none" if stem_breaks else "auto",
                 breaks_context=stem_breaks,
-                has_figure=has_figure_cue(stem_text) or has_math_matrix_cue(q_text),
+                has_figure=has_figure_cue(norm_stem) or has_math_matrix_cue(q_text),
                 source_image_ids=q_sources,
             )
         )
@@ -933,7 +1063,8 @@ def split_page_text(
             warnings=page_warnings,
         )
 
-    lines = strip_page_chrome(cleaned.splitlines())
+    removed_chrome: list[str] = []
+    lines = strip_page_chrome(cleaned.splitlines(), removed=removed_chrome)
     cleaned = "\n".join(lines).strip()
     if not cleaned:
         page_warnings.append("本页仅含页眉页脚，未识别到正文。")
@@ -947,7 +1078,7 @@ def split_page_text(
         )
 
     blocks = _split_sourced_lines(lines, [image_id] * len(lines))
-    return PageDraft(
+    draft = PageDraft(
         image_id=image_id,
         raw_text=cleaned,
         blocks=blocks,
@@ -955,3 +1086,6 @@ def split_page_text(
         parser=parser,
         warnings=page_warnings,
     )
+    if removed_chrome:
+        setattr(draft, "_removed_chrome", removed_chrome)
+    return draft

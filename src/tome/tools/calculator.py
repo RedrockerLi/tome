@@ -20,20 +20,6 @@ _MAX_ABS_INT_POW = 10_000_000
 _MAX_BIT_INT = 1 << 64
 _MAX_SHIFT = 64
 
-_BIN_OPS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.FloorDiv: operator.floordiv,
-    ast.Mod: operator.mod,
-}
-
-_UNARY_OPS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
-    ast.UAdd: operator.pos,
-    ast.USub: operator.neg,
-}
-
 
 def _require_num(x: Any) -> int | float:
     if isinstance(x, bool) or not isinstance(x, (int, float)):
@@ -142,6 +128,43 @@ def _ffs(x: Any) -> int:
     return 0 if ix == 0 else (ix & -ix).bit_length()
 
 
+def _bit_invert(x: Any) -> int:
+    ix = _require_int(x)
+    if abs(ix) > _MAX_BIT_INT:
+        raise ValueError("Bitwise operand out of safe range.")
+    return ~ix
+
+
+_BIN_OPS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.LShift: _shl,
+    ast.RShift: _shr,
+    ast.BitAnd: _bit_and,
+    ast.BitOr: _bit_or,
+}
+
+_UNARY_OPS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+    ast.Not: operator.not_,
+    ast.Invert: _bit_invert,
+}
+
+_CMP_OPS: dict[type[ast.cmpop], Callable[[Any, Any], bool]] = {
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+}
+
+
 _SAFE_FUNCS: dict[str, Callable[..., Any]] = {
     "ceil": math.ceil,
     "floor": math.floor,
@@ -158,6 +181,7 @@ _SAFE_FUNCS: dict[str, Callable[..., Any]] = {
     "pow": pow,
     "comb": math.comb,
     "perm": math.perm,
+    "int": lambda x: int(_require_num(x)),
     "f32": _f32,
     "fadd_rn": _fadd_rn,
     "fsub_rn": _fsub_rn,
@@ -190,11 +214,11 @@ def _safe_pow(base: Any, exp: Any) -> Any:
     return base**exp
 
 
-def _eval_node(node: ast.AST, env: dict[str, int | float] | None = None) -> Any:
+def _eval_node(node: ast.AST, env: dict[str, int | float | bool] | None = None) -> Any:
     if isinstance(node, ast.Expression):
         return _eval_node(node.body, env)
     if isinstance(node, ast.Constant):
-        if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+        if not isinstance(node.value, (bool, int, float)):
             raise ValueError(f"Unsupported constant: {node.value!r}")
         return node.value
     if isinstance(node, ast.Name):
@@ -207,16 +231,53 @@ def _eval_node(node: ast.AST, env: dict[str, int | float] | None = None) -> Any:
         op_fn = _UNARY_OPS.get(type(node.op))
         if op_fn is None:
             raise ValueError(f"Unsupported unary operator: {type(node.op).__name__}")
-        return op_fn(_eval_node(node.operand, env))
+        operand = _eval_node(node.operand, env)
+        if isinstance(node.op, (ast.UAdd, ast.USub)):
+            _require_num(operand)
+        return op_fn(operand)
     if isinstance(node, ast.BinOp):
-        left = _eval_node(node.left, env)
-        right = _eval_node(node.right, env)
+        left = _require_num(_eval_node(node.left, env))
+        right = _require_num(_eval_node(node.right, env))
         if isinstance(node.op, ast.Pow):
             return _safe_pow(left, right)
         op_fn = _BIN_OPS.get(type(node.op))
         if op_fn is None:
+            if isinstance(node.op, ast.BitXor):
+                raise ValueError(
+                    "Bitwise XOR operator is not supported as infix because '^' means power; use bit_xor(a, b)."
+                )
             raise ValueError(f"Unsupported binary operator: {type(node.op).__name__}")
         return op_fn(left, right)
+    if isinstance(node, ast.Compare):
+        left = _eval_node(node.left, env)
+        for op, comparator in zip(node.ops, node.comparators):
+            cmp_fn = _CMP_OPS.get(type(op))
+            if cmp_fn is None:
+                raise ValueError(f"Unsupported comparison operator: {type(op).__name__}")
+            right = _eval_node(comparator, env)
+            if not cmp_fn(left, right):
+                return False
+            left = right
+        return True
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            result: Any = True
+            for val_node in node.values:
+                result = _eval_node(val_node, env)
+                if not result:
+                    return result
+            return result
+        if isinstance(node.op, ast.Or):
+            result = False
+            for val_node in node.values:
+                result = _eval_node(val_node, env)
+                if result:
+                    return result
+            return result
+        raise ValueError(f"Unsupported boolean operator: {type(node.op).__name__}")
+    if isinstance(node, ast.IfExp):
+        cond = _eval_node(node.test, env)
+        return _eval_node(node.body if cond else node.orelse, env)
     if isinstance(node, ast.Call):
         if not isinstance(node.func, ast.Name) or node.func.id not in _SAFE_FUNCS:
             raise ValueError("Only whitelisted math functions are allowed.")
@@ -229,8 +290,10 @@ def _eval_node(node: ast.AST, env: dict[str, int | float] | None = None) -> Any:
     raise ValueError(f"Unsupported syntax node: {type(node).__name__}")
 
 
-def _format_num(result: Any) -> int | float:
-    if isinstance(result, bool) or not isinstance(result, (int, float)):
+def _format_num(result: Any) -> int | float | bool:
+    if isinstance(result, bool):
+        return result
+    if not isinstance(result, (int, float)):
         raise ValueError(f"Non-numeric result: {result!r}")
     if isinstance(result, float):
         if math.isnan(result) or math.isinf(result):
@@ -250,9 +313,23 @@ def _normalize_expr(raw: str) -> str:
     return expr.replace("×", "*").replace("÷", "/").replace("−", "-").replace("^", "**")
 
 
-def _eval_step(raw_step: str, env: dict[str, int | float]) -> tuple[str | None, int | float]:
+def _syntax_error_hint(expr: str, exc: SyntaxError) -> ValueError:
+    if "?" in expr and ":" in expr:
+        return ValueError(
+            f"Invalid Python syntax: {exc.msg}. Use Python ternary `a if cond else b` instead of C-style `cond ? a : b`."
+        )
+    return ValueError(
+        f"Invalid Python syntax: {exc.msg}. Supported syntax uses Python expressions "
+        "(e.g. `1 << 20`, `max_idx < n`, `1 if cond else 0`, and `bit_xor(a, b)` for XOR)."
+    )
+
+
+def _eval_step(raw_step: str, env: dict[str, int | float | bool]) -> tuple[str | None, int | float | bool]:
     expr = _normalize_expr(raw_step)
-    mod = ast.parse(expr, mode="exec")
+    try:
+        mod = ast.parse(expr, mode="exec")
+    except SyntaxError as exc:
+        raise _syntax_error_hint(expr, exc) from exc
     if len(mod.body) != 1:
         raise ValueError("Each step must contain exactly one expression or assignment.")
     stmt = mod.body[0]
@@ -286,9 +363,9 @@ def safe_calculate(
             raise ValueError(f"steps count ({len(steps)}) exceeds max_steps ({limit})")
         if sum(len(str(s or "")) for s in steps) > _MAX_TOTAL_STEPS_CHARS:
             raise ValueError(f"total steps length exceeds {_MAX_TOTAL_STEPS_CHARS} characters")
-        env: dict[str, int | float] = {}
+        env: dict[str, int | float | bool] = {}
         step_results: list[dict[str, Any]] = []
-        last_val: int | float = 0
+        last_val: int | float | bool = 0
         for raw_step in steps:
             var_name, val = _eval_step(str(raw_step), env)
             entry: dict[str, Any] = {"step": str(raw_step).strip(), "result": val}
@@ -303,7 +380,10 @@ def safe_calculate(
         }
 
     expr = _normalize_expr(expression)
-    tree = ast.parse(expr, mode="eval")
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError as exc:
+        raise _syntax_error_hint(expr, exc) from exc
     display = _format_num(_eval_node(tree))
     return {"expression": expression, "result": display}
 
@@ -384,30 +464,46 @@ def create_calculator_tool(
 ) -> ToolSpec:
     """Create the optional calculate ToolSpec with batched steps and per-question call quota."""
     quota = int(max_calls)
+    max_failed = max(4, quota * 2) if quota > 0 else 0
     step_limit = max(1, int(max_steps))
-    calls_used = 0
+    successful_calls = 0
+    failed_calls = 0
 
     def _handler(
         expression: str = "",
         steps: list[str] | None = None,
     ) -> dict[str, Any]:
-        nonlocal calls_used
-        if quota > 0 and calls_used >= quota:
+        nonlocal successful_calls, failed_calls
+        if quota > 0 and successful_calls >= quota:
             raise RuntimeError(
                 f"Calculator call quota ({quota}) reached for this question. "
                 "Do not call calculate again; finalize your answer with existing results."
             )
-        calls_used += 1
-        return safe_calculate(expression=expression, steps=steps, max_steps=step_limit)
+        if max_failed > 0 and failed_calls >= max_failed:
+            raise RuntimeError(
+                f"Calculator failure limit ({max_failed}) reached for this question. "
+                "Do not call calculate again; finalize your answer with existing results."
+            )
+        try:
+            res = safe_calculate(expression=expression, steps=steps, max_steps=step_limit)
+        except Exception:
+            failed_calls += 1
+            raise
+        successful_calls += 1
+        return res
 
     return ToolSpec(
         name="calculate",
         description=(
             "Safely evaluate batched multi-step math expressions (`steps`) or a single `expression`. "
-            "Supports arithmetic (+, -, *, /, //, %, **), variable bindings (`a = ...`), "
-            "ceil, floor, round, abs, sqrt, log, log2, log10, gcd, lcm, min, max, pow, comb, perm, pi, e, "
+            "Supports Python arithmetic (+, -, *, /, //, %, **, `^` as power), bitwise (`<<`, `>>`, `&`, `|`, `~`; "
+            "use `bit_xor(a, b)` for XOR), comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`, chained), "
+            "booleans (`and`, `or`, `not`), Python ternary (`a if cond else b`, do NOT use C `?:`), "
+            "variable bindings (`a = ...`), `int`, ceil, floor, round, abs, sqrt, log, log2, log10, "
+            "gcd, lcm, min, max, pow, comb, perm, pi, e, "
             "IEEE binary32 rounding (f32, fadd_rn, fsub_rn, fmul_rn, fdiv_rn, fma_rn, ulp32), "
             "and bitwise helpers (bit_and, bit_or, bit_xor, shl, shr, popc, ffs). "
+            "Failed syntax calls do not consume the successful call quota. "
             "Prefer calling once with all steps packed into `steps` for exact binary32 rounding, "
             "bitmask counting, large-number/unit conversions, or 3+ step chains; "
             "skip calling for trivial mental arithmetic (2-digit ops or simple powers of 2)."

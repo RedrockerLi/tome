@@ -60,6 +60,13 @@ _OPTION_LINE_END_VERDICT_RE = re.compile(
     r"(?:均|都|皆)?(?:为|是)?(不正确|正确|错误)"
     r"[ \t]*[。！!.]?[ \t]*$"
 )
+_OPTION_LINE_END_SYMBOL_RE = re.compile(
+    r"^[ \t]*(?:(?:#{1,4}|[-•+]|\d+[.)、])[ \t]+)?(?:选项[ \t]*)?"
+    r"(?:\(|\[|（)?([A-H])(?:\)|\]|）)?(?:[ \t]*(?:项|选项))?"
+    r"(?:[ \t]*[.、．:：)\]]|[ \t]*[(（])[ \t]*"
+    r".*?"
+    r"[ \t]*(✓|✔|√|✗|✘|×)[ \t]*$"
+)
 _TRAILING_FENCED_JSON_RE = re.compile(
     r"(?:\n|^)[ \t]*```(?:json)?[ \t]*\n?(\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})[ \t]*\n?[ \t]*```[ \t]*\Z",
     re.DOTALL | re.IGNORECASE,
@@ -296,11 +303,17 @@ def _extract_votes(text: str, labels: str) -> dict[str, bool | None]:
     for line in norm.splitlines():
         scan_start = 0
         lm_end = _OPTION_LINE_END_VERDICT_RE.match(line)
+        lm_sym = _OPTION_LINE_END_SYMBOL_RE.match(line)
         lm = _OPTION_LINE_VERDICT_RE.match(line)
         if lm_end:
             letter = lm_end.group(1)
             if letter in allowed:
                 voted.setdefault(letter, set()).add(lm_end.group(2) == "正确")
+            continue
+        if lm_sym:
+            letter = lm_sym.group(1)
+            if letter in allowed:
+                voted.setdefault(letter, set()).add(lm_sym.group(2) in ("✓", "✔", "√"))
             continue
         if lm:
             letter = lm.group(1)
@@ -345,7 +358,22 @@ def normalize_choice_answer(
                 for ch, val in judgments.items()
             ):
                 hint = wanted if complete else "不完整"
-                warning = f"JSON 中 answer({ans_letters}) 与逐项 judgments({hint}) 不一致，请人工复核"
+                prose_votes = _extract_votes(clean_body, labels)
+                prose_complete = (
+                    len(prose_votes) == len(labels)
+                    and len(labels) > 0
+                    and None not in prose_votes.values()
+                )
+                prose_wanted = "".join(
+                    ch for ch in labels if prose_votes.get(ch) == (not select_false)
+                )
+                if prose_complete and prose_wanted == ans_letters:
+                    warning = (
+                        f"JSON 中 answer({ans_letters}) 与逐项 judgments({hint}) 不一致"
+                        "（正文逐项分析与 answer 一致），建议复核"
+                    )
+                else:
+                    warning = f"JSON 中 answer({ans_letters}) 与逐项 judgments({hint}) 不一致，请人工复核"
             formatted = "\n".join(x for x in (clean_body, f"最终答案 {ans_letters}") if x)
             return formatted, ans_letters, warning
 

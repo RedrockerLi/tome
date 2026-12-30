@@ -161,7 +161,14 @@ class ExamScheduler:
         s._emit_snapshot()
         return s.snapshot()
 
+    def _effective_ocr_backend_locked(self, img: ExamImage) -> str:
+        s = self._session
+        pending = (img.pending_ocr_backend or "").strip().lower()
+        return pending if pending in ("cpu", "vlm") else s._ocr_backend_name
+
     def _needs_ocr_backend_locked(self, img: ExamImage) -> bool:
+        if img.force_image_ocr:
+            return True
         if (
             img.source_kind == "pdf_page"
             and bool(img.pdf_path)
@@ -187,18 +194,26 @@ class ExamScheduler:
         targets_have_direct_pdf = any(
             not self._needs_ocr_backend_locked(s._images[iid]) for iid in targets
         )
+        targets_need_vlm = any(
+            self._needs_ocr_backend_locked(s._images[iid])
+            and self._effective_ocr_backend_locked(s._images[iid]) == "vlm"
+            for iid in targets
+        )
         for iid in targets:
             s._images[iid].status = "queued_ocr"
             s._images[iid].error = ""
 
         notify_solver = False
+        prev_phase = s._phase
         if s._phase == "solving":
             should_switch = False
             if targets_need_ocr:
                 if force_switch_when_solving:
                     should_switch = True
-                elif s._ocr_backend_name == "vlm":
-                    should_switch = bool(self.ensure_ocr_backend_object_locked().exclusive_gpu)
+                elif targets_need_vlm:
+                    should_switch = bool(
+                        self.ensure_ocr_backend_object_locked(backend_override="vlm").exclusive_gpu
+                    )
             if should_switch:
                 s._phase = "switching_to_ocr"
                 s._phase_message = switch_message
@@ -217,10 +232,50 @@ class ExamScheduler:
             s._phase_error = ""
             notify_solver = notify_solver_on_ocr_start
 
+        if s._phase != prev_phase:
+            s.store.append_event(
+                "phase_changed",
+                from_phase=prev_phase,
+                to_phase=s._phase,
+                message=s._phase_message,
+            )
         s._persist_locked()
         s._ocr_cv.notify_all()
         if notify_solver:
             s._solver_cv.notify_all()
+
+    def reocr_image(self, image_id: str, *, backend: str | None = None) -> dict[str, Any]:
+        """Queue a single page for re-OCR and rebuild the saved OCR text stream on completion."""
+        s = self._session
+        chosen = (backend or "").strip().lower()
+        if chosen and chosen not in ("cpu", "vlm"):
+            raise ValueError(f"不支持的 OCR 后端: {backend!r}")
+        with s._lock:
+            img = s._images.get(image_id)
+            if img is None:
+                raise KeyError(f"图片不存在: {image_id}")
+            if img.status == "ocr_running":
+                raise RuntimeError("该图片正在 OCR 中，请稍候。")
+            if s._phase in ("switching_to_solver", "switching_to_ocr"):
+                raise RuntimeError("后端正在切换中，请稍候。")
+            eff_backend = chosen or s._ocr_backend_name
+            img.pending_ocr_backend = chosen
+            img.force_image_ocr = True
+            img.rebuild_stream_on_done = True
+            s.store.append_event(
+                "user_edit",
+                action="reocr_image",
+                target={"kind": "image", "id": image_id},
+                backend=eff_backend,
+            )
+            self._queue_ocr_targets_locked(
+                [image_id],
+                force_switch_when_solving=False,
+                switch_message=f"正在等待当前题目结束后切回 {eff_backend.upper()} 重扫本页...",
+                ocr_only_message=f"正在使用 {eff_backend.upper()} 重扫页面 {image_id}...",
+            )
+        s._emit_snapshot()
+        return s.snapshot()
 
     def start_ocr_batch(self, *, image_ids: list[str] | None = None) -> dict[str, Any]:
         """Queue uploaded/errored pages for direct PDF parsing or OCR and enter OCR phase when needed."""
@@ -576,24 +631,31 @@ class ExamScheduler:
     # OCR / VLM backend resolution & on-demand VLM crop OCR
     # ------------------------------------------------------------------
 
-    def ensure_ocr_backend_object_locked(self) -> OCRBackend:
+    def ensure_ocr_backend_object_locked(
+        self,
+        *,
+        backend_override: str | None = None,
+    ) -> OCRBackend:
         s = self._session
         if s._stop_event.is_set():
             raise RuntimeError("会话正在关闭，无法创建 OCR 后端。")
+        wanted = (backend_override or s._ocr_backend_name).strip().lower()
+        if wanted not in ("cpu", "vlm"):
+            wanted = s._ocr_backend_name
         if (
             not s._ocr_reload_pending
             and s._ocr_backend is not None
-            and s._ocr_backend_kind == s._ocr_backend_name
+            and s._ocr_backend_kind == wanted
         ):
             return s._ocr_backend
         if s._ocr_backend is not None:
             self._close_quietly(s._ocr_backend.close)
-        backend = s._ocr_factory(s._ocr_backend_name)
+        backend = s._ocr_factory(wanted)
         if s._stop_event.is_set():
             self._close_quietly(backend.close)
             raise RuntimeError("会话正在关闭，无法创建 OCR 后端。")
         s._ocr_backend = backend
-        s._ocr_backend_kind = s._ocr_backend_name
+        s._ocr_backend_kind = wanted
         s._ocr_reload_pending = False
         return backend
 
@@ -730,6 +792,7 @@ class ExamScheduler:
                     return
                 with s._lock:
                     s._active_solver_service = target_svc
+                s.store.append_event("service_switched", service=target_svc, reason="transition_to_solver")
 
             # Warm up KB + Embedding + LLM client once so first confirmed question starts immediately.
             with s._lock:
@@ -762,6 +825,12 @@ class ExamScheduler:
                     )
                     s._phase_message = f"推理后端与知识库已就绪{svc_label}，自动逐题消费已确认队列。"
                     s._phase_error = ""
+                    s.store.append_event(
+                        "phase_changed",
+                        from_phase="switching_to_solver",
+                        to_phase="solving",
+                        message=s._phase_message,
+                    )
                 s._persist_locked()
                 s._solver_cv.notify_all()
         except Exception as exc:
@@ -785,23 +854,24 @@ class ExamScheduler:
             img = s._images[iid]
             if img.status != "queued_ocr":
                 continue
-            if direct_pdf_only and self._needs_ocr_backend_locked(img):
-                continue
+            if direct_pdf_only:
+                needs_ocr = self._needs_ocr_backend_locked(img)
+                if needs_ocr and self._effective_ocr_backend_locked(img) != "cpu":
+                    continue
             return iid
         return None
 
-    def _flush_pending_drafts_locked(self, pending_drafts: list[PageDraft]) -> None:
-        """Split contiguous rule-based pages as one continuous text stream and ingest into session."""
-        if not pending_drafts:
-            return
+    def _build_stream_batches_from_drafts(
+        self,
+        ordered_drafts: list[PageDraft],
+    ) -> list[tuple[list[Any], str]]:
+        """Group contiguous rule-based pages into one continuous split_pages_text() stream."""
         s = self._session
-        batch = list(pending_drafts)
-        pending_drafts.clear()
-
         order_pos = {iid: idx for idx, iid in enumerate(s._image_order)}
-        ordered = [d for d in batch if d.image_id in order_pos]
+        ordered = [d for d in ordered_drafts if d.image_id in order_pos]
         ordered.sort(key=lambda d: order_pos[d.image_id])
 
+        batches: list[tuple[list[Any], str]] = []
         idx = 0
         while idx < len(ordered):
             draft = ordered[idx]
@@ -819,17 +889,36 @@ class ExamScheduler:
                     else:
                         break
                 blocks = split_pages_text([(d.image_id, d.raw_text) for d in run])
-                if blocks:
-                    s._stitcher.ingest_blocks_locked(
-                        blocks,
-                        default_image_id=run[0].image_id,
-                    )
+                batches.append((blocks, run[0].image_id))
             else:
-                s._stitcher.ingest_blocks_locked(
-                    draft.blocks,
-                    default_image_id=draft.image_id,
-                )
+                batches.append((list(draft.blocks), draft.image_id))
                 idx += 1
+        return batches
+
+    def _flush_pending_drafts_locked(self, pending_drafts: list[PageDraft]) -> None:
+        """Split contiguous rule-based pages as one continuous text stream and ingest into session."""
+        if not pending_drafts:
+            return
+        s = self._session
+        batch = list(pending_drafts)
+        pending_drafts.clear()
+        batches = self._build_stream_batches_from_drafts(batch)
+        total_blocks = 0
+        unlabeled_q = 0
+        for blocks, default_iid in batches:
+            if blocks:
+                total_blocks += len(blocks)
+                unlabeled_q += sum(1 for b in blocks if b.kind == "question" and not (b.label or "").strip())
+                s._stitcher.ingest_blocks_locked(
+                    blocks,
+                    default_image_id=default_iid,
+                )
+        s.store.append_event(
+            "stream_ingested",
+            image_ids=[d.image_id for d in batch],
+            block_count=total_blocks,
+            unlabeled_questions=unlabeled_q,
+        )
 
     def _flush_pending_drafts_for_shutdown_locked(self, pending_drafts: list[PageDraft]) -> None:
         s = self._session
@@ -875,10 +964,13 @@ class ExamScheduler:
                 source_kind = img.source_kind
                 pdf_path = img.pdf_path
                 pdf_page_index = img.pdf_page_index
+                force_image_ocr = bool(img.force_image_ocr)
+                eff_backend_name = self._effective_ocr_backend_locked(img)
+                rebuild_on_done = bool(img.rebuild_stream_on_done)
                 img_path = s.store.resolve_image_path(img.stored_path)
                 pdf_abs_path = (
                     s.store.resolve_image_path(pdf_path)
-                    if (source_kind == "pdf_page" and pdf_path)
+                    if (source_kind == "pdf_page" and pdf_path and not force_image_ocr)
                     else None
                 )
                 replacements = list(s.kb_profile.ocr_replacements)
@@ -886,12 +978,14 @@ class ExamScheduler:
 
             s._emit_snapshot()
 
-            # Try direct PDF text parsing first; fall back to OCR backend only when required.
+            # Try direct PDF text parsing first (unless rotated/forced image OCR); fall back to OCR backend.
             draft: PageDraft | None = None
             requeued_for_switch = False
+            ocr_t0 = time.monotonic()
             try:
                 if (
                     source_kind == "pdf_page"
+                    and not force_image_ocr
                     and pdf_abs_path is not None
                     and pdf_page_index is not None
                 ):
@@ -907,7 +1001,9 @@ class ExamScheduler:
                         if s._stop_event.is_set():
                             self._flush_pending_drafts_for_shutdown_locked(pending_drafts)
                             return
-                        backend = self.ensure_ocr_backend_object_locked()
+                        backend = self.ensure_ocr_backend_object_locked(
+                            backend_override=eff_backend_name
+                        )
                         service_name = backend.service_name
                         exclusive_gpu = backend.exclusive_gpu
                         if s._phase == "solving" and exclusive_gpu and service_name:
@@ -946,12 +1042,23 @@ class ExamScheduler:
                     with s._lock:
                         self._flush_pending_drafts_for_shutdown_locked(pending_drafts)
                     return
+                ocr_elapsed_ms = int(round((time.monotonic() - ocr_t0) * 1000))
+                s.store.append_event(
+                    "ocr_page_error",
+                    image_id=next_img_id,
+                    backend=eff_backend_name,
+                    elapsed_ms=ocr_elapsed_ms,
+                    error=str(exc),
+                )
                 with s._lock:
                     if pending_drafts:
                         self._flush_pending_drafts_locked(pending_drafts)
                     if next_img_id in s._images:
-                        s._images[next_img_id].status = "error"
-                        s._images[next_img_id].error = str(exc)
+                        cur_img = s._images[next_img_id]
+                        cur_img.status = "error"
+                        cur_img.error = str(exc)
+                        cur_img.pending_ocr_backend = ""
+                        cur_img.rebuild_stream_on_done = False
                     if isinstance(exc, ServiceError):
                         s._phase = "error"
                         s._phase_error = str(exc)
@@ -964,7 +1071,25 @@ class ExamScheduler:
                 s._emit_snapshot()
                 continue
 
+            ocr_elapsed_ms = int(round((time.monotonic() - ocr_t0) * 1000))
             s.store.save_ocr_draft(draft)
+            draft_diag = getattr(draft, "_diagnostics", None)
+            removed_chrome = getattr(draft, "_removed_chrome", None)
+            s.store.append_event(
+                "ocr_page_done",
+                image_id=next_img_id,
+                backend=draft.backend,
+                parser=draft.parser,
+                elapsed_ms=ocr_elapsed_ms,
+                block_count=len(draft.blocks),
+                unlabeled_questions=sum(
+                    1 for b in draft.blocks if b.kind == "question" and not (b.label or "").strip()
+                ),
+                warnings=list(draft.warnings),
+                dropped_margin_boxes=(draft_diag or {}).get("dropped_margin_boxes", []) if isinstance(draft_diag, dict) else [],
+                removed_chrome=list(removed_chrome) if isinstance(removed_chrome, list) else [],
+                reocr=rebuild_on_done,
+            )
             should_auto_switch = False
             with s._lock:
                 if next_img_id in s._images:
@@ -973,9 +1098,25 @@ class ExamScheduler:
                     cur_img.warnings = list(draft.warnings)
                     cur_img.backend = draft.backend
                     cur_img.parser = draft.parser
+                    cur_img.pending_ocr_backend = ""
+                    cur_img.rebuild_stream_on_done = False
                     if cur_img.source_kind == "pdf_page":
                         cur_img.pdf_has_text = draft.backend == "pdf_text"
-                    pending_drafts.append(draft)
+                    if rebuild_on_done:
+                        if pending_drafts:
+                            self._flush_pending_drafts_locked(pending_drafts)
+                        rebuild_info = s._stitcher.rebuild_stream_after_reocr_locked(
+                            next_img_id,
+                            draft,
+                            self._build_stream_batches_from_drafts,
+                        )
+                        s.store.append_event(
+                            "stream_rebuilt",
+                            trigger_image_id=next_img_id,
+                            **rebuild_info,
+                        )
+                    else:
+                        pending_drafts.append(draft)
 
                 direct_only_now = s._phase == "solving" and s._ocr_backend_name != "cpu"
                 has_more_runnable = (
@@ -987,14 +1128,24 @@ class ExamScheduler:
 
                 has_more_ocr = self.pick_next_ocr_image_locked() is not None
                 if not has_more_ocr and s._phase == "ocr_running":
-                    if s.exam_cfg.auto_switch_after_ocr:
+                    if s.exam_cfg.auto_switch_after_ocr and not rebuild_on_done:
                         s._phase = "switching_to_solver"
                         s._phase_message = "全部页面解析 / OCR 完成，正在自动切换并预热纯文本推理后端..."
                         s._phase_error = ""
                         should_auto_switch = True
                     else:
                         s._phase = "idle"
-                        s._phase_message = "全部页面解析 / OCR 完成，可手动启动推理。"
+                        s._phase_message = (
+                            f"页面 {next_img_id} 重扫完成，已更新连续文字流并重跑切分。"
+                            if rebuild_on_done
+                            else "全部页面解析 / OCR 完成，可手动启动推理。"
+                        )
+                        s.store.append_event(
+                            "phase_changed",
+                            from_phase="ocr_running",
+                            to_phase=s._phase,
+                            message=s._phase_message,
+                        )
                 if s._stop_event.is_set():
                     self._flush_pending_drafts_for_shutdown_locked(pending_drafts)
                     return
@@ -1119,6 +1270,15 @@ class ExamScheduler:
                     if s._live_reasoning_text and not s._live_reasoning_text.endswith("\n\n"):
                         s._live_reasoning_text += "\n\n"
                     s._live_stream_text = ""
+                s.store.append_event(
+                    "solve_tool_call",
+                    item_id=item_id,
+                    round=ev.get("round"),
+                    name=ev.get("name"),
+                    arguments=ev.get("arguments"),
+                    ok=ev.get("ok"),
+                    result_preview=ev.get("result_preview"),
+                )
                 s._broadcast(
                     {
                         "event": "solve_tool_call",
@@ -1182,6 +1342,24 @@ class ExamScheduler:
                 "result": record.to_dict(),
             }
         )
+        diag_dict = diagnostics if isinstance(diagnostics, dict) else {}
+        s.store.append_event(
+            "solve_finished",
+            item_id=next_qid,
+            status=status_after,
+            pick=record.pick,
+            warning=record.warning,
+            error=record.error,
+            answer_extraction_method=diag_dict.get("answer_extraction_method", ""),
+            raw_trailing_json=diag_dict.get("raw_trailing_json"),
+            tool_error_count=diag_dict.get("tool_error_count", 0),
+            tool_retry_count=diag_dict.get("tool_retry_count", 0),
+            tool_rounds=record.tool_rounds,
+            risk_level=record.risk_level,
+            risk_flags=[f.get("code") for f in record.risk_flags if isinstance(f, dict)],
+            elapsed_sec=record.elapsed_sec,
+            used_vision=record.used_vision,
+        )
         # Wake OCR thread in case user requested switching back to VLM OCR.
         s._ocr_cv.notify_all()
         return item_snapshot
@@ -1239,11 +1417,24 @@ class ExamScheduler:
                         with s._lock:
                             s._active_solver_service = target_svc
                             s._phase_message = f"正在使用 {target_svc} 逐题推理..."
+                        s.store.append_event(
+                            "service_switched",
+                            service=target_svc,
+                            reason="item_needs_vision" if item_needs_vision else "item_text_only",
+                            item_id=next_qid,
+                        )
                         s._emit_snapshot()
                     if s._stop_event.is_set():
                         return
 
                     send_images = crop_paths if item_needs_vision else []
+                    s.store.append_event(
+                        "solve_started",
+                        item_id=next_qid,
+                        service=target_svc or current_svc,
+                        used_vision=bool(send_images),
+                        context_id=turn["ctx_id_snapshot"],
+                    )
                     solve_kwargs: dict[str, Any] = {
                         "stream": turn["stream_enabled"],
                         "on_event": self._make_solve_event_handler(next_qid),

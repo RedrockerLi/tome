@@ -16,6 +16,7 @@
     </div>
     <div class="topbar-right">
       <div id="service-pills" class="service-pills"></div>
+      <button id="btn-open-event-log" class="svc-pill" type="button" title="查看本次考试会话的结构化事件日志 (events.jsonl)">📋 会话日志</button>
       <label class="inline-control" title="选择图片与扫描版 PDF 的批量 OCR 引擎（可解析文字的 PDF 优先直接提取文本，不触发 OCR）">
         <span>OCR:</span>
         <select id="ocr-backend-select">
@@ -103,17 +104,32 @@
 
       <div id="panel-image" class="inspector-panel hidden">
         <div class="image-toolbar">
-          <div class="image-nav">
-            <button id="btn-img-prev" class="btn btn-secondary btn-xs">上一页</button>
-            <span id="img-viewer-title" class="muted">未选择图片</span>
-            <button id="btn-img-next" class="btn btn-secondary btn-xs">下一页</button>
+          <div class="image-toolbar-row">
+            <div class="image-nav">
+              <button id="btn-img-prev" class="btn btn-secondary btn-xs">上一页</button>
+              <span id="img-viewer-title" class="muted">未选择图片</span>
+              <span id="img-viewer-badge" class="badge badge-neutral hidden"></span>
+              <button id="btn-img-next" class="btn btn-secondary btn-xs">下一页</button>
+            </div>
+            <a id="btn-img-open-raw" class="btn btn-ghost btn-xs" href="#" target="_blank" rel="noopener" title="在新标签页打开原始图片">原图↗</a>
           </div>
-          <div class="image-zoom">
-            <button id="btn-crop-mode" class="btn btn-secondary btn-xs" title="在原图上拖拽框选图示、矩阵或代码段">✂ 框选区域</button>
-            <button class="btn btn-ghost btn-xs zoom-btn active" data-zoom="fit">适应</button>
-            <button class="btn btn-ghost btn-xs zoom-btn" data-zoom="100">100%</button>
-            <button class="btn btn-ghost btn-xs zoom-btn" data-zoom="150">150%</button>
-            <button class="btn btn-ghost btn-xs zoom-btn" data-zoom="200">200%</button>
+          <div class="image-toolbar-row">
+            <div class="image-tools">
+              <button id="btn-img-rot-ccw" class="btn btn-secondary btn-xs" title="逆时针旋转 90°">↺ 左转</button>
+              <button id="btn-img-rot-cw" class="btn btn-secondary btn-xs" title="顺时针旋转 90°">↻ 右转</button>
+              <button id="btn-img-rot-180" class="btn btn-secondary btn-xs" title="旋转 180°">↕ 180°</button>
+              <button id="btn-img-reocr" class="btn btn-secondary btn-xs" title="用当前 OCR 引擎重新识别本页，替换连续文字流并重跑切分">🔄 重扫本页</button>
+              <button id="btn-img-reocr-vlm" class="btn btn-secondary btn-xs" title="使用 VLM 重新识别本页，替换连续文字流并重跑切分">✨ VLM重扫</button>
+              <button id="btn-crop-mode" class="btn btn-secondary btn-xs" title="在原图上拖拽框选图示、矩阵或代码段">✂ 框选区域</button>
+            </div>
+            <div class="image-zoom">
+              <button id="btn-zoom-out" class="btn btn-ghost btn-xs" title="缩小">−</button>
+              <button class="btn btn-ghost btn-xs zoom-btn active" data-zoom="fit">适应</button>
+              <button class="btn btn-ghost btn-xs zoom-btn" data-zoom="100">100%</button>
+              <button class="btn btn-ghost btn-xs zoom-btn" data-zoom="150">150%</button>
+              <button class="btn btn-ghost btn-xs zoom-btn" data-zoom="200">200%</button>
+              <button id="btn-zoom-in" class="btn btn-ghost btn-xs" title="放大">+</button>
+            </div>
           </div>
         </div>
 

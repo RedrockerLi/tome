@@ -88,6 +88,7 @@ def extract_solve_diagnostics(result: SolveResult | Mapping[str, Any]) -> dict[s
     if isinstance(result, Mapping):
         wrapup_reason = str(result.get("wrapup_reason") or "")
         wrap_up_triggered = bool(result.get("wrap_up_triggered", False)) or bool(wrapup_reason)
+        raw_tj = result.get("raw_trailing_json")
         return {
             "wrap_up_triggered": wrap_up_triggered,
             "wrapup_reason": wrapup_reason,
@@ -99,6 +100,7 @@ def extract_solve_diagnostics(result: SolveResult | Mapping[str, Any]) -> dict[s
             "tool_retry_count": max(0, _to_int(result.get("tool_retry_count"), 0)),
             "tool_rounds": max(0, _to_int(result.get("tool_rounds"), 0)),
             "warning": str(result.get("warning") or ""),
+            "raw_trailing_json": dict(raw_tj) if isinstance(raw_tj, Mapping) else None,
         }
     raise TypeError(f"Unsupported result type for diagnostics extraction: {type(result).__name__}")
 
@@ -241,7 +243,8 @@ def assess_question_risk(
 
     # Answer consistency warning (e.g., JSON answer disagrees with per-option judgments)
     if warning_text and not empty_answer:
-        is_conflict = ("不一致" in warning_text) or ("冲突" in warning_text)
+        prose_matches_answer = "正文逐项分析与 answer 一致" in warning_text
+        is_conflict = (("不一致" in warning_text) or ("冲突" in warning_text)) and not prose_matches_answer
         flags.append(
             RiskFlag(
                 code="answer_warning",

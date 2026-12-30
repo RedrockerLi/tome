@@ -20,7 +20,10 @@ from tome.ocr import (
 from tome.ocr.splitter import (
     _MATERIAL_HEADING_RE,
     _line_option_letters,
+    extract_material_title,
     extract_question_label,
+    has_figure_cue,
+    has_math_matrix_cue,
 )
 from tome.question import parse_question
 
@@ -111,6 +114,38 @@ class StreamStitcher:
 
     def __init__(self, session: ExamSession) -> None:
         self._session = session
+
+    @staticmethod
+    def _sync_item_label_from_text_locked(
+        item: QuestionItem,
+        old_text: str,
+        new_text: str,
+        explicit_label: str | None,
+    ) -> bool:
+        """Auto-fill or refresh item.label from the leading question number without clobbering custom labels."""
+        old_ext = extract_question_label(old_text)
+        new_ext = extract_question_label(new_text)
+        prev_label = item.label
+        if explicit_label is None:
+            if new_ext and (not prev_label or prev_label == old_ext):
+                item.label = new_ext
+                return item.label != prev_label
+            return False
+
+        cleaned = explicit_label.strip()
+        if not cleaned:
+            if not prev_label and new_ext:
+                item.label = new_ext
+                return True
+            item.label = ""
+            return False
+
+        if cleaned == prev_label == old_ext and new_ext and new_ext != old_ext:
+            item.label = new_ext
+            return True
+
+        item.label = cleaned
+        return False
 
     def refresh_question_review_locked(self) -> None:
         """Refresh option warnings from the current question sequence."""
@@ -283,6 +318,34 @@ class StreamStitcher:
             s._persist_locked()
         s._emit_snapshot()
 
+    def rotate_image(self, image_id: str, angle: int) -> dict[str, Any]:
+        """Rotate an uploaded image file in place, bump revision, and mark it for image OCR."""
+        s = self._session
+        with s._lock:
+            img = s._images.get(image_id)
+            if img is None:
+                raise KeyError(f"图片不存在: {image_id}")
+            if img.status == "ocr_running":
+                raise RuntimeError("该图片正在 OCR 中，暂不可旋转。")
+            width, height = s.store.rotate_image_file(img.stored_path, angle)
+            img.revision += 1
+            img.force_image_ocr = True
+            if img.source_kind == "pdf_page":
+                img.pdf_has_text = False
+            s._persist_locked()
+            s.store.append_event(
+                "user_edit",
+                action="rotate_image",
+                target={"kind": "image", "id": image_id},
+                angle=angle,
+                revision=img.revision,
+                width=width,
+                height=height,
+            )
+            out = img.to_dict()
+        s._emit_snapshot()
+        return out
+
     def get_image_path(self, image_id: str) -> Path:
         s = self._session
         with s._lock:
@@ -409,6 +472,214 @@ class StreamStitcher:
                 s._items[qid] = item
                 s._stream_order.append(StreamEntry("question", qid))
 
+    def rebuild_stream_after_reocr_locked(
+        self,
+        target_image_id: str,
+        fresh_draft: PageDraft,
+        build_batches_fn: Any,
+    ) -> dict[str, Any]:
+        """Replace a page's draft text in the saved OCR stream and rerun cross-page splitting."""
+        s = self._session
+
+        def _is_item_protected(it: QuestionItem) -> bool:
+            return (
+                it.status in ("queued", "solving", "done")
+                or bool(it.crops)
+                or bool(it.user_edited)
+            )
+
+        protected_item_ids = {
+            qid for qid, it in s._items.items() if _is_item_protected(it)
+        }
+        protected_ctx_ids = {
+            s._items[qid].context_id
+            for qid in protected_item_ids
+            if s._items[qid].context_id
+        }
+        for cid, ctx in s._contexts.items():
+            if ctx.crops or ctx.user_edited:
+                protected_ctx_ids.add(cid)
+
+        def _draft_for(iid: str) -> PageDraft | None:
+            if iid == target_image_id:
+                return fresh_draft
+            return s.store.load_ocr_draft(iid)
+
+        def _entry_is_protected(entry: StreamEntry) -> bool:
+            if entry.kind == "question":
+                return entry.id in protected_item_ids
+            return entry.id in protected_ctx_ids
+
+        def _entry_sources(entry: StreamEntry) -> list[str]:
+            if entry.kind == "question":
+                obj_q = s._items.get(entry.id)
+                return list(obj_q.source_image_ids) if obj_q is not None else []
+            obj_c = s._contexts.get(entry.id)
+            return list(obj_c.source_image_ids) if obj_c is not None else []
+
+        # Fast path: no solved/queued/edited/cropped cards exist -> full clean stream rebuild.
+        if not protected_item_ids and not protected_ctx_ids:
+            ordered_drafts: list[PageDraft] = []
+            window_pages: list[str] = []
+            for iid in s._image_order:
+                img = s._images.get(iid)
+                if img is None:
+                    continue
+                if iid != target_image_id and img.status != "done":
+                    continue
+                d = _draft_for(iid)
+                if d is not None:
+                    ordered_drafts.append(d)
+                    window_pages.append(iid)
+            removed_count = len(s._stream_order)
+            s._contexts.clear()
+            s._items.clear()
+            s._stream_order.clear()
+            s._active_context_id = None
+            s._next_context_num = 1
+            s._next_item_num = 1
+            for blocks, default_iid in build_batches_fn(ordered_drafts):
+                if blocks:
+                    self.ingest_blocks_locked(blocks, default_image_id=default_iid)
+            return {
+                "mode": "full_stream_rebuild",
+                "window_pages": window_pages,
+                "removed_count": removed_count,
+                "added_count": len(s._stream_order),
+            }
+
+        # Protected window rebuild: expand contiguous unlocked done pages around target_image_id.
+        if target_image_id not in s._image_order:
+            return {
+                "mode": "window_stream_rebuild",
+                "window_pages": [],
+                "removed_count": 0,
+                "added_count": 0,
+            }
+        order_pos = {iid: i for i, iid in enumerate(s._image_order)}
+        protected_pages: set[str] = set()
+        for entry in s._stream_order:
+            if _entry_is_protected(entry):
+                for sid in _entry_sources(entry):
+                    protected_pages.add(sid)
+
+        target_pos = order_pos[target_image_id]
+        left = target_pos
+        while left > 0:
+            prev_id = s._image_order[left - 1]
+            prev_img = s._images.get(prev_id)
+            if prev_img is not None and prev_img.status == "done" and prev_id not in protected_pages:
+                left -= 1
+            else:
+                break
+        right = target_pos
+        while right + 1 < len(s._image_order):
+            nxt_id = s._image_order[right + 1]
+            nxt_img = s._images.get(nxt_id)
+            if nxt_img is not None and nxt_img.status == "done" and nxt_id not in protected_pages:
+                right += 1
+            else:
+                break
+
+        window_pages = [
+            iid
+            for iid in s._image_order[left : right + 1]
+            if iid == target_image_id
+            or (s._images.get(iid) is not None and s._images[iid].status == "done")
+        ]
+        if target_image_id in protected_pages:
+            # Target page itself owns protected cards; do not tear them down.
+            return {
+                "mode": "skipped_protected",
+                "window_pages": [target_image_id],
+                "removed_count": 0,
+                "added_count": 0,
+            }
+        window_set = set(window_pages)
+
+        remove_indices: list[int] = []
+        for idx, entry in enumerate(s._stream_order):
+            if _entry_is_protected(entry):
+                continue
+            srcs = _entry_sources(entry)
+            if srcs and all(sid in window_set for sid in srcs):
+                remove_indices.append(idx)
+
+        if remove_indices:
+            insert_idx = remove_indices[0]
+        else:
+            insert_idx = len(s._stream_order)
+            for idx, entry in enumerate(s._stream_order):
+                srcs = [order_pos[sid] for sid in _entry_sources(entry) if sid in order_pos]
+                if srcs and min(srcs) > target_pos:
+                    insert_idx = idx
+                    break
+
+        remove_set = set(remove_indices)
+        removed_ctx_ids: set[str] = set()
+        kept_entries: list[StreamEntry] = []
+        shift_before = 0
+        for idx, entry in enumerate(s._stream_order):
+            if idx in remove_set:
+                if idx < insert_idx:
+                    shift_before += 1
+                if entry.kind == "question":
+                    s._items.pop(entry.id, None)
+                else:
+                    removed_ctx_ids.add(entry.id)
+                    s._contexts.pop(entry.id, None)
+            else:
+                kept_entries.append(entry)
+
+        if removed_ctx_ids:
+            for it in s._items.values():
+                if it.context_id in removed_ctx_ids:
+                    it.context_id = None
+
+        insert_pos = max(0, min(len(kept_entries), insert_idx - shift_before))
+        head_entries = kept_entries[:insert_pos]
+        tail_entries = kept_entries[insert_pos:]
+
+        prev_active: str | None = None
+        for entry in reversed(head_entries):
+            if entry.kind == "context":
+                ctx = s._contexts.get(entry.id)
+                if ctx is not None and not ctx.is_global:
+                    prev_active = ctx.id
+                    break
+
+        window_drafts: list[PageDraft] = []
+        for iid in window_pages:
+            d = _draft_for(iid)
+            if d is not None:
+                window_drafts.append(d)
+
+        s._stream_order = head_entries
+        s._active_context_id = prev_active
+        before_len = len(s._stream_order)
+        for blocks, default_iid in build_batches_fn(window_drafts):
+            if blocks:
+                self.ingest_blocks_locked(blocks, default_image_id=default_iid)
+        added_count = len(s._stream_order) - before_len
+        s._stream_order.extend(tail_entries)
+
+        if tail_entries:
+            final_active: str | None = None
+            for entry in reversed(s._stream_order):
+                if entry.kind == "context":
+                    ctx = s._contexts.get(entry.id)
+                    if ctx is not None and not ctx.is_global:
+                        final_active = ctx.id
+                        break
+            s._active_context_id = final_active
+
+        return {
+            "mode": "window_stream_rebuild",
+            "window_pages": window_pages,
+            "removed_count": len(remove_indices),
+            "added_count": added_count,
+        }
+
     def resolve_initial_binding_locked(
         self,
         *,
@@ -495,15 +766,24 @@ class StreamStitcher:
                 raise KeyError(f"共享材料不存在: {context_id}")
             if title is not None and title.strip():
                 ctx.title = title.strip()
+                ctx.user_edited = True
             if content is not None and content != ctx.content:
                 ctx.content = content
                 ctx.version += 1
+                ctx.user_edited = True
             if is_global is not None and bool(is_global) != ctx.is_global:
                 ctx.is_global = bool(is_global)
                 ctx.version += 1
+                ctx.user_edited = True
                 if ctx.is_global and s._active_context_id == context_id:
                     s._active_context_id = None
             s._persist_locked()
+            s.store.append_event(
+                "user_edit",
+                action="update_context",
+                target={"kind": "context", "id": context_id},
+                version=ctx.version,
+            )
             out = ctx.to_dict()
         s._emit_snapshot()
         return out
@@ -527,6 +807,11 @@ class StreamStitcher:
             ]
             self._rebind_context_refs_locked(context_id, None)
             s._persist_locked()
+            s.store.append_event(
+                "user_edit",
+                action="delete",
+                target={"kind": "context", "id": context_id},
+            )
         s._emit_snapshot()
 
     def create_item(
@@ -574,11 +859,18 @@ class StreamStitcher:
                 raise KeyError(f"题目不存在: {item_id}")
             if it.status == "solving":
                 raise RuntimeError("题目正在求解中，暂不可编辑。")
+            old_text = it.text
+            auto_label_applied = False
             if text is not None:
                 it.text = text
                 it.parse_warnings = validate_question_block(text) if text.strip() else []
-            if label is not None:
+                it.user_edited = True
+                auto_label_applied = self._sync_item_label_from_text_locked(
+                    it, old_text, text, label
+                )
+            elif label is not None:
                 it.label = label.strip()
+                it.user_edited = True
             if context_id is not UNSET:
                 self.apply_item_context_locked(
                     item_id,
@@ -586,6 +878,13 @@ class StreamStitcher:
                     cascade=cascade_context,
                 )
             s._persist_locked()
+            s.store.append_event(
+                "user_edit",
+                action="update_item",
+                target={"kind": "question", "id": item_id},
+                label=it.label,
+                auto_label_applied=auto_label_applied,
+            )
             out = it.to_dict(s._contexts)
         s._emit_snapshot()
         return out
@@ -708,6 +1007,11 @@ class StreamStitcher:
                 e for e in s._stream_order if not (e.kind == "question" and e.id == item_id)
             ]
             s._persist_locked()
+            s.store.append_event(
+                "user_edit",
+                action="delete",
+                target={"kind": "question", "id": item_id},
+            )
         s._emit_snapshot()
 
     # ------------------------------------------------------------------
@@ -777,6 +1081,7 @@ class StreamStitcher:
                 ctx.crops.append(crop)
                 ctx.source_image_ids = merge_unique(ctx.source_image_ids, [source_image_id])
                 ctx.version += 1
+                ctx.user_edited = True
             elif kind == "question":
                 it = s._items.get(target_id)
                 if it is None:
@@ -786,6 +1091,7 @@ class StreamStitcher:
                 crop = self.create_crop_object_locked(source_image_id, bbox, label=label)
                 it.crops.append(crop)
                 it.source_image_ids = merge_unique(it.source_image_ids, [source_image_id])
+                it.user_edited = True
             else:
                 raise ValueError(f"未知目标类型: {target_kind!r}")
             s._persist_locked()
@@ -933,19 +1239,21 @@ class StreamStitcher:
                     ctx.crops.append(crop)
                 ctx.source_image_ids = merge_unique(ctx.source_image_ids, [source_image_id])
                 ctx.version += 1
+                ctx.user_edited = True
             applied["attached"] = bool(attach_crop)
             applied["target"] = {"kind": "context", "id": target_id}
         elif mode_norm in ("replace", "append") and kind == "question" and target_id in s._items:
             it = s._items[target_id]
             if it.status != "solving":
+                old_text = it.text
                 it.text = (
                     transcribed
                     if mode_norm == "replace"
                     else "\n\n".join(x for x in (it.text.rstrip(), transcribed) if x)
                 )
                 it.parse_warnings = validate_question_block(it.text) if it.text.strip() else []
-                if not it.label:
-                    it.label = extract_question_label(it.text)
+                self._sync_item_label_from_text_locked(it, old_text, it.text, None)
+                it.user_edited = True
                 if attach_crop:
                     it.crops.append(crop)
                 it.source_image_ids = merge_unique(it.source_image_ids, [source_image_id])
@@ -976,7 +1284,10 @@ class StreamStitcher:
                 q_cur = s._items[cur.id]
                 if q_prev.status == "solving" or q_cur.status == "solving":
                     raise RuntimeError("正在求解中的题目无法合并。")
+                old_text = q_prev.text
                 q_prev.text = _join_block_text(q_prev.text, q_cur.text)
+                self._sync_item_label_from_text_locked(q_prev, old_text, q_prev.text, None)
+                q_prev.user_edited = True
                 _merge_media_into(q_prev, q_cur.source_image_ids, q_cur.crops, q_cur.has_figure)
                 q_prev.parse_warnings = validate_question_block(q_prev.text)
                 del s._items[q_cur.id]
@@ -988,6 +1299,7 @@ class StreamStitcher:
                 c_cur = s._contexts[cur.id]
                 c_prev.content = _join_block_text(c_prev.content, c_cur.content)
                 c_prev.version += 1
+                c_prev.user_edited = True
                 _merge_media_into(c_prev, c_cur.source_image_ids, c_cur.crops, c_cur.has_figure)
                 self._rebind_context_refs_locked(c_cur.id, c_prev.id)
                 del s._contexts[c_cur.id]
@@ -1001,6 +1313,7 @@ class StreamStitcher:
                     raise RuntimeError("正在求解中的题目无法合并。")
                 c_prev.content = _join_block_text(c_prev.content, q_cur.text)
                 c_prev.version += 1
+                c_prev.user_edited = True
                 _merge_media_into(c_prev, q_cur.source_image_ids, q_cur.crops, q_cur.has_figure)
                 del s._items[q_cur.id]
                 del s._stream_order[idx]
@@ -1011,7 +1324,10 @@ class StreamStitcher:
                 c_cur = s._contexts[cur.id]
                 if q_prev.status == "solving":
                     raise RuntimeError("正在求解中的题目无法合并。")
+                old_text = q_prev.text
                 q_prev.text = _join_block_text(q_prev.text, c_cur.content)
+                self._sync_item_label_from_text_locked(q_prev, old_text, q_prev.text, None)
+                q_prev.user_edited = True
                 _merge_media_into(q_prev, c_cur.source_image_ids, c_cur.crops, c_cur.has_figure)
                 q_prev.parse_warnings = validate_question_block(q_prev.text)
                 self._rebind_context_refs_locked(c_cur.id, q_prev.context_id)
@@ -1022,6 +1338,12 @@ class StreamStitcher:
                 raise ValueError("不支持的合并类型。")
 
             s._persist_locked()
+            s.store.append_event(
+                "user_edit",
+                action="merge_up",
+                target={"kind": kind, "id": target_id},
+                merged_into=merged_ref,
+            )
         s._emit_snapshot()
         return merged_ref
 
@@ -1044,6 +1366,7 @@ class StreamStitcher:
                     source_image_ids=list(q.source_image_ids),
                     has_figure=q.has_figure,
                     crops=list(q.crops),
+                    user_edited=True,
                 )
                 del s._items[target_id]
                 s._contexts[cid] = ctx
@@ -1064,6 +1387,7 @@ class StreamStitcher:
                     parse_warnings=validate_question_block(ctx.content) if ctx.content.strip() else [],
                     has_figure=ctx.has_figure,
                     crops=list(ctx.crops),
+                    user_edited=True,
                 )
                 del s._contexts[target_id]
                 self._rebind_context_refs_locked(target_id, None)
@@ -1073,44 +1397,108 @@ class StreamStitcher:
                 ref = {"kind": "question", "id": qid}
             else:
                 raise ValueError(f"未知卡片类型: {kind!r}")
+            s.store.append_event(
+                "user_edit",
+                action="convert",
+                target={"kind": kind, "id": target_id},
+                converted_to=ref,
+            )
         s._emit_snapshot()
         return ref
 
-    def split_item(self, item_id: str, split_offset: int) -> dict[str, Any]:
-        """Split a QuestionItem into two consecutive items at character offset."""
+    def split_entry(self, kind: str, entry_id: str, split_offset: int) -> dict[str, Any]:
+        """Split a QuestionItem or ContextBlock into two consecutive cards of the same kind."""
         s = self._session
+        kind_norm = str(kind or "").strip().lower()
         with s._lock:
-            idx = self.find_stream_index_locked("question", item_id)
-            it = s._items[item_id]
-            if it.status == "solving":
-                raise RuntimeError("正在求解中的题目无法拆分。")
-            if split_offset <= 0 or split_offset >= len(it.text):
-                raise ValueError("拆分位置必须在文本内部。")
-            left = it.text[:split_offset].strip()
-            right = it.text[split_offset:].strip()
-            if not left or not right:
-                raise ValueError("拆分后两端内容都不能为空。")
+            if kind_norm == "question":
+                idx = self.find_stream_index_locked("question", entry_id)
+                it = s._items[entry_id]
+                if it.status == "solving":
+                    raise RuntimeError("正在求解中的题目无法拆分。")
+                if split_offset <= 0 or split_offset >= len(it.text):
+                    raise ValueError("拆分位置必须在文本内部。")
+                old_text = it.text
+                left = it.text[:split_offset].strip()
+                right = it.text[split_offset:].strip()
+                if not left or not right:
+                    raise ValueError("拆分后两端内容都不能为空。")
 
-            it.text = left
-            it.parse_warnings = validate_question_block(left)
+                it.text = left
+                it.parse_warnings = validate_question_block(left)
+                it.user_edited = True
+                self._sync_item_label_from_text_locked(it, old_text, left, None)
 
-            new_id = f"Q{s._next_item_num}"
-            s._next_item_num += 1
-            new_item = QuestionItem(
-                id=new_id,
-                label=extract_question_label(right),
-                text=right,
-                context_id=it.context_id,
-                source_image_ids=list(it.source_image_ids),
-                status="draft",
-                parse_warnings=validate_question_block(right),
-            )
-            s._items[new_id] = new_item
-            s._stream_order.insert(idx + 1, StreamEntry("question", new_id))
-            s._persist_locked()
-            out = new_item.to_dict(s._contexts)
+                new_id = f"Q{s._next_item_num}"
+                s._next_item_num += 1
+                new_item = QuestionItem(
+                    id=new_id,
+                    label=extract_question_label(right),
+                    text=right,
+                    context_id=it.context_id,
+                    source_image_ids=list(it.source_image_ids),
+                    status="draft",
+                    parse_warnings=validate_question_block(right),
+                    user_edited=True,
+                )
+                s._items[new_id] = new_item
+                s._stream_order.insert(idx + 1, StreamEntry("question", new_id))
+                s._persist_locked()
+                s.store.append_event(
+                    "user_edit",
+                    action="split",
+                    target={"kind": "question", "id": entry_id},
+                    created={"kind": "question", "id": new_id},
+                    offset=split_offset,
+                )
+                out = {"kind": "question", "entry": new_item.to_dict(s._contexts)}
+            elif kind_norm == "context":
+                idx = self.find_stream_index_locked("context", entry_id)
+                ctx = s._contexts[entry_id]
+                if split_offset <= 0 or split_offset >= len(ctx.content):
+                    raise ValueError("拆分位置必须在文本内部。")
+                left = ctx.content[:split_offset].strip()
+                right = ctx.content[split_offset:].strip()
+                if not left or not right:
+                    raise ValueError("拆分后两端内容都不能为空。")
+
+                ctx.content = left
+                ctx.version += 1
+                ctx.user_edited = True
+
+                new_cid = f"C{s._next_context_num}"
+                s._next_context_num += 1
+                new_title = extract_material_title(right) or f"共享材料 {new_cid}"
+                new_ctx = ContextBlock(
+                    id=new_cid,
+                    title=new_title,
+                    content=right,
+                    version=1,
+                    source_image_ids=list(ctx.source_image_ids),
+                    is_global=ctx.is_global,
+                    has_figure=has_figure_cue(right) or has_math_matrix_cue(right),
+                    user_edited=True,
+                )
+                _fill_context_scope(new_ctx)
+                s._contexts[new_cid] = new_ctx
+                s._stream_order.insert(idx + 1, StreamEntry("context", new_cid))
+                s._persist_locked()
+                s.store.append_event(
+                    "user_edit",
+                    action="split",
+                    target={"kind": "context", "id": entry_id},
+                    created={"kind": "context", "id": new_cid},
+                    offset=split_offset,
+                )
+                out = {"kind": "context", "entry": new_ctx.to_dict()}
+            else:
+                raise ValueError(f"未知卡片类型: {kind!r}")
         s._emit_snapshot()
         return out
+
+    def split_item(self, item_id: str, split_offset: int) -> dict[str, Any]:
+        """Split a QuestionItem into two consecutive items at character offset."""
+        return self.split_entry("question", item_id, split_offset)["entry"]
 
     def find_stream_index_locked(self, kind: str, target_id: str) -> int:
         for idx, entry in enumerate(self._session._stream_order):

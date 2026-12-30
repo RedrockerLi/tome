@@ -340,3 +340,89 @@ def test_web_api_files_encrypted_pdf_password_flow(tmp_path: Path) -> None:
         assert all(im["backend"] == "pdf_text" for im in final_state["images"])
         all_texts = "\n".join(it["text"] for it in final_state["items"].values())
         assert "CUDA streams" in all_texts and "tensor cores" in all_texts
+
+
+def test_web_api_event_logs_entry_split_rotate_and_reocr(tmp_path: Path) -> None:
+    from PIL import Image
+    import io
+    from tome.ocr import split_page_text
+
+    im = Image.new("RGB", (60, 30), (255, 255, 255))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    png_data = buf.getvalue()
+
+    calls = {"n": 0}
+
+    class _CounterOcr:
+        name = "cpu"
+        service_name = ""
+        exclusive_gpu = False
+
+        def recognize(self, image_path: Path, *, image_id: str):
+            calls["n"] += 1
+            return split_page_text(
+                f"1. Scan #{calls['n']}?\nA. 1\nB. 2\nC. 3\nD. 4",
+                image_id=image_id,
+                backend="cpu",
+                parser="rapidocr_rules",
+            )
+
+        def close(self) -> None:
+            pass
+
+    session = ExamSession(
+        kb_profile=make_kb_profile(tmp_path),
+        store=ExamStore(tmp_path / "run_new_api"),
+        exam_cfg=ExamConfig(auto_switch_after_ocr=False),
+        ocr_backend_name="cpu",
+        ocr_factory=lambda _k: _CounterOcr(),
+        solver_factory=lambda: (StubSolver(), lambda: None),
+        service_manager=FakeServiceManager(),
+    )
+
+    with TestClient(create_exam_app(session, close_on_shutdown=True)) as client:
+        r_idx = client.get("/")
+        for dom_id in (
+            'id="btn-open-event-log"',
+            'id="btn-img-rot-ccw"',
+            'id="btn-img-rot-cw"',
+            'id="btn-img-rot-180"',
+            'id="btn-img-reocr"',
+            'id="btn-img-reocr-vlm"',
+            'id="btn-img-open-raw"',
+        ):
+            assert dom_id in r_idx.text
+
+        # Context split via /api/entries/split keeps both entries as context
+        c_res = client.post("/api/contexts", json={"content": "前半材料\n\n后半材料"}).json()
+        cid = c_res["context"]["id"]
+        s_res = client.post("/api/entries/split", json={"kind": "context", "id": cid, "offset": 5})
+        assert s_res.status_code == 200
+        assert s_res.json()["kind"] == "context"
+
+        # Upload -> OCR -> rotate -> re-OCR
+        up = client.post("/api/files", files=[("files", ("p1.png", png_data, "image/png"))]).json()
+        fid = up["added"][0]["id"]
+        assert client.post("/api/ocr/start", json={}).status_code == 200
+        wait_until(lambda: client.get("/api/state").json()["counts"]["images_done"] == 1)
+
+        rot = client.post(f"/api/files/{fid}/rotate", json={"angle": 90})
+        assert rot.status_code == 200
+        assert rot.json()["image"]["revision"] == 1
+
+        reocr = client.post(f"/api/files/{fid}/reocr", json={"backend": "cpu"})
+        assert reocr.status_code == 200
+        wait_until(
+            lambda: (
+                client.get("/api/state").json()["images"][0]["status"] == "done"
+                and not client.get("/api/state").json()["images"][0]["rebuild_stream_on_done"]
+            )
+        )
+        assert calls["n"] >= 2
+
+        logs = client.get("/api/logs/events?lines=100")
+        assert logs.status_code == 200
+        payload = logs.json()
+        assert any(e["event"] == "stream_rebuilt" for e in payload["events"])
+        assert "stream_rebuilt" in payload["log"]

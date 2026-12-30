@@ -31,8 +31,10 @@
     autoFollow: true,
     answerRawMode: false,
     dirtyContexts: new Map(), // context_id -> { title, content }
+    contextSaveStates: new Map(), // context_id -> { phase, message }
     dirtyItems: new Map(), // item_id -> { label, text }
     itemSaveStates: new Map(), // item_id -> { phase, message }
+    manualLabelItems: new Set(), // item_ids whose label was edited directly
     dragImageId: null,
     // Interactive region cropper state
     cropMode: false,
@@ -41,8 +43,9 @@
     cropBusy: false,
     cropDragging: false,
     cropAnchor: null, // { x, y }
-    // Service log modal
+    // Service / session log modal
     logModalService: null,
+    logModalMode: "service", // "service" | "events"
   };
 
   const ui = {};
@@ -224,14 +227,50 @@
     return run;
   }
 
+  const _Q_LABEL_RE =
+    /^\s*(?:第\s*(\d+(?:\.\d+)?)\s*题|([A-Za-z]?\d+(?:\.\d+)?)\s*[.、．:：)）]|[（(\[【]\s*(\d+(?:\.\d+)?)\s*[）)\]】])/;
+  const _SECTION_BREAK_RE =
+    /^\s*(?:[一二三四五六七八九十]+[、.．]\s*\S|第[一二三四五六七八九十\d]+[大部节章]\s*|(?:Part|Section)\s+[A-Z0-9IVX]+(?:[.:：\s]|$)|#{2,3}\s+\S)/i;
+
+  function extractLeadingQuestionLabel(text) {
+    const nonEmpty = String(text || "")
+      .split(/\r?\n/)
+      .map((ln) => ln.trim())
+      .filter(Boolean);
+    if (!nonEmpty.length) return "";
+    const m1 = nonEmpty[0].match(_Q_LABEL_RE);
+    if (m1) return (m1[1] || m1[2] || m1[3] || "").trim();
+    if (nonEmpty.length >= 2 && _SECTION_BREAK_RE.test(nonEmpty[0])) {
+      const m2 = nonEmpty[1].match(_Q_LABEL_RE);
+      if (m2) return (m2[1] || m2[2] || m2[3] || "").trim();
+    }
+    return "";
+  }
+
+  function setContextSaveState(ctxId, phase, message = "") {
+    if (!phase || phase === "clean") {
+      state.contextSaveStates.delete(ctxId);
+    } else {
+      state.contextSaveStates.set(ctxId, { phase, message });
+    }
+    if (ui.renderContextSaveState) ui.renderContextSaveState(ctxId);
+  }
+
   async function saveDirtyContextIfNeeded(ctxId) {
     const dirty = state.dirtyContexts.get(ctxId);
     if (!dirty) return;
-    await api("PATCH", `/api/contexts/${encodeURIComponent(ctxId)}`, {
-      title: dirty.title,
-      content: dirty.content,
-    });
-    state.dirtyContexts.delete(ctxId);
+    setContextSaveState(ctxId, "saving");
+    try {
+      await api("PATCH", `/api/contexts/${encodeURIComponent(ctxId)}`, {
+        title: dirty.title,
+        content: dirty.content,
+      });
+      state.dirtyContexts.delete(ctxId);
+      setContextSaveState(ctxId, "clean");
+    } catch (err) {
+      setContextSaveState(ctxId, "error", err.message);
+      throw err;
+    }
   }
 
   async function saveDirtyContext(ctxId) {
@@ -240,13 +279,27 @@
     const payload = dirty
       ? { title: dirty.title, content: dirty.content }
       : { title: ctx.title, content: ctx.content };
-    const resp = await api("PATCH", `/api/contexts/${encodeURIComponent(ctxId)}`, payload);
-    state.dirtyContexts.delete(ctxId);
-    applyState(resp.state);
-    showToast(`已保存共享材料 ${ctxId}`);
+    setContextSaveState(ctxId, "saving");
+    try {
+      const resp = await api("PATCH", `/api/contexts/${encodeURIComponent(ctxId)}`, payload);
+      state.dirtyContexts.delete(ctxId);
+      setContextSaveState(ctxId, "saved");
+      applyState(resp.state);
+      showToast(`已保存共享材料 ${ctxId}`);
+      setTimeout(() => {
+        const cur = state.contextSaveStates.get(ctxId);
+        if (cur && cur.phase === "saved" && !state.dirtyContexts.has(ctxId)) {
+          setContextSaveState(ctxId, "clean");
+        }
+      }, ITEM_SAVED_DISPLAY_MS);
+    } catch (err) {
+      setContextSaveState(ctxId, "error", err.message);
+      throw err;
+    }
   }
 
   async function openServiceLogModal(svcName) {
+    state.logModalMode = "service";
     state.logModalService = svcName;
     $("log-modal-title").textContent = `服务日志 · ${svcName}`;
     $("log-modal-body").textContent = "加载中...";
@@ -257,6 +310,21 @@
       $("log-modal-body").scrollTop = $("log-modal-body").scrollHeight;
     } catch (err) {
       $("log-modal-body").textContent = `读取日志失败: ${err.message}`;
+    }
+  }
+
+  async function openSessionLogModal() {
+    state.logModalMode = "events";
+    state.logModalService = null;
+    $("log-modal-title").textContent = "会话事件日志 · events.jsonl";
+    $("log-modal-body").textContent = "加载中...";
+    $("log-modal").classList.remove("hidden");
+    try {
+      const resp = await api("GET", "/api/logs/events?lines=200");
+      $("log-modal-body").textContent = resp.log || "（暂无事件日志）";
+      $("log-modal-body").scrollTop = $("log-modal-body").scrollHeight;
+    } catch (err) {
+      $("log-modal-body").textContent = `读取会话日志失败: ${err.message}`;
     }
   }
 
@@ -319,11 +387,14 @@
     escapeHtml,
     showToast,
     api,
+    extractLeadingQuestionLabel,
+    setContextSaveState,
     updateDirtyItem,
     saveDirtyItemIfNeeded,
     saveDirtyContextIfNeeded,
     saveDirtyContext,
     openServiceLogModal,
+    openSessionLogModal,
     applyState,
     renderAll,
   };

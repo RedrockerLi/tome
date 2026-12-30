@@ -80,6 +80,10 @@ class ExamImage:
     pdf_path: str = ""  # relative path inside session dir, e.g. "pdfs/pdf_001_exam.pdf"
     pdf_page_index: int | None = None
     pdf_has_text: bool | None = None
+    revision: int = 0
+    force_image_ocr: bool = False
+    pending_ocr_backend: str = ""
+    rebuild_stream_on_done: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -96,6 +100,10 @@ class ExamImage:
             "pdf_path": self.pdf_path,
             "pdf_page_index": self.pdf_page_index,
             "pdf_has_text": self.pdf_has_text,
+            "revision": self.revision,
+            "force_image_ocr": self.force_image_ocr,
+            "pending_ocr_backend": self.pending_ocr_backend,
+            "rebuild_stream_on_done": self.rebuild_stream_on_done,
         }
 
     @classmethod
@@ -127,6 +135,10 @@ class ExamImage:
             pdf_path=str(data.get("pdf_path") or ""),
             pdf_page_index=pdf_page_index,
             pdf_has_text=pdf_has_text,
+            revision=max(0, int(data.get("revision", 0) or 0)),
+            force_image_ocr=bool(data.get("force_image_ocr", False)),
+            pending_ocr_backend=str(data.get("pending_ocr_backend") or ""),
+            rebuild_stream_on_done=bool(data.get("rebuild_stream_on_done", False)),
         )
 
 
@@ -142,6 +154,7 @@ class ContextBlock:
     is_global: bool = False
     has_figure: bool = False
     crops: list[ImageCrop] = field(default_factory=list)
+    user_edited: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -155,6 +168,7 @@ class ContextBlock:
             "is_global": self.is_global,
             "has_figure": self.has_figure,
             "crops": [c.to_dict() for c in self.crops],
+            "user_edited": self.user_edited,
         }
 
     @classmethod
@@ -193,6 +207,7 @@ class ContextBlock:
             is_global=bool(data.get("is_global", False)),
             has_figure=bool(data.get("has_figure", False)),
             crops=crops,
+            user_edited=bool(data.get("user_edited", False)),
         )
 
 
@@ -216,6 +231,7 @@ class QuestionResultRecord:
     risk_score: int = 0
     risk_flags: list[dict[str, Any]] = field(default_factory=list)
     solve_diagnostics: dict[str, Any] | None = None
+    user_edited: bool = False
 
     def apply_risk_assessment(
         self,
@@ -252,6 +268,7 @@ class QuestionResultRecord:
             "risk_score": self.risk_score,
             "risk_flags": [dict(f) for f in self.risk_flags],
             "solve_diagnostics": dict(self.solve_diagnostics) if self.solve_diagnostics is not None else None,
+            "user_edited": self.user_edited,
         }
 
     @classmethod
@@ -303,6 +320,7 @@ class QuestionItem:
     risk_score: int = 0
     risk_flags: list[dict[str, Any]] = field(default_factory=list)
     solve_diagnostics: dict[str, Any] | None = None
+    user_edited: bool = False
 
     def apply_risk_assessment(
         self,
@@ -388,6 +406,7 @@ class QuestionItem:
             "risk_score": self.risk_score,
             "risk_flags": [dict(f) for f in self.risk_flags],
             "solve_diagnostics": dict(self.solve_diagnostics) if self.solve_diagnostics is not None else None,
+            "user_edited": self.user_edited,
         }
 
     @classmethod
@@ -444,6 +463,7 @@ class QuestionItem:
             risk_score=risk_score,
             risk_flags=risk_flags,
             solve_diagnostics=solve_diagnostics,
+            user_edited=bool(data.get("user_edited", False)),
         )
 
 

@@ -160,6 +160,7 @@ class SolveResult:
     answer_extraction_method: str = ""
     tool_error_count: int = 0
     tool_retry_count: int = 0
+    raw_trailing_json: dict[str, Any] | None = None
 
     def all_sources(self) -> list[dict[str, Any]]:
         seen: set[str] = set()
@@ -185,6 +186,7 @@ class SolveResult:
             "tool_retry_count": self.tool_retry_count,
             "tool_rounds": self.tool_rounds,
             "warning": self.warning,
+            "raw_trailing_json": dict(self.raw_trailing_json) if self.raw_trailing_json is not None else None,
         }
 
 

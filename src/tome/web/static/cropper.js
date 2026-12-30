@@ -167,14 +167,63 @@
       return;
     }
     const im = d.images[idx];
+    const rev = im.revision || 0;
+    const isBusy = im.status === "queued_ocr" || im.status === "ocr_running";
+    const isSwitching = d.phase === "switching_to_solver" || d.phase === "switching_to_ocr";
     $("img-viewer-title").textContent = `#${idx + 1}/${d.images.length} · ${im.filename}`;
     $("btn-img-prev").disabled = idx <= 0;
     $("btn-img-next").disabled = idx >= d.images.length - 1;
 
+    const badge = $("img-viewer-badge");
+    if (badge) {
+      let badgeText = "";
+      let badgeClass = "badge badge-neutral";
+      if (im.status === "queued_ocr") {
+        badgeText = "排队中";
+        badgeClass = "badge badge-info";
+      } else if (im.status === "ocr_running") {
+        badgeText = "识别中…";
+        badgeClass = "badge badge-info";
+      } else if (im.status === "error") {
+        badgeText = "识别失败";
+        badgeClass = "badge badge-danger";
+      } else if (im.backend === "pdf_text") {
+        badgeText = "PDF文本";
+        badgeClass = "badge badge-success";
+      } else if (im.backend === "vlm") {
+        badgeText = "VLM";
+        badgeClass = "badge badge-success";
+      } else if (im.backend === "cpu") {
+        badgeText = "CPU";
+        badgeClass = "badge badge-success";
+      } else if (im.status === "uploaded") {
+        badgeText = "待扫";
+      }
+      badge.className = badgeText ? badgeClass : "hidden";
+      badge.textContent = badgeText;
+    }
+
+    const wantSrc = `/api/files/${encodeURIComponent(im.id)}?v=${rev}`;
+    const openRaw = $("btn-img-open-raw");
+    if (openRaw) openRaw.href = wantSrc;
+
+    ["btn-img-rot-ccw", "btn-img-rot-cw", "btn-img-rot-180"].forEach((id) => {
+      const el = $(id);
+      if (el) el.disabled = isBusy;
+    });
+    ["btn-img-reocr", "btn-img-reocr-vlm"].forEach((id) => {
+      const el = $(id);
+      if (el) el.disabled = isBusy || isSwitching;
+    });
+
     const existingImg = document.getElementById("viewer-img");
-    const wantSrc = `/api/files/${encodeURIComponent(im.id)}`;
     const stageEl = document.getElementById("crop-stage");
-    if (existingImg && existingImg.dataset.imgId === im.id && stageEl) {
+    if (
+      existingImg &&
+      existingImg.dataset.imgId === im.id &&
+      existingImg.dataset.imgRev === String(rev) &&
+      stageEl
+    ) {
       // Update zoom & crop mode in-place without flashing or breaking pointer drag.
       stageEl.classList.toggle("crop-mode", state.cropMode);
       if (state.imageZoom === "fit") {
@@ -196,7 +245,7 @@
         : `style="width: ${state.imageZoom}%; max-width: none;"`;
     body.innerHTML = `
       <div id="crop-stage" class="crop-stage ${state.cropMode ? "crop-mode" : ""}">
-        <img id="viewer-img" data-img-id="${escapeHtml(im.id)}" src="${wantSrc}" alt="${escapeHtml(im.filename)}" draggable="false" ${zoomAttr} />
+        <img id="viewer-img" data-img-id="${escapeHtml(im.id)}" data-img-rev="${rev}" src="${wantSrc}" alt="${escapeHtml(im.filename)}" draggable="false" ${zoomAttr} />
         <div id="crop-overlay" class="crop-overlay">
           <div id="crop-box" class="crop-box hidden"><span class="crop-box-tag"></span></div>
         </div>
@@ -259,6 +308,68 @@
         renderImageViewer();
       });
     });
+
+    const zoomSteps = ["fit", "100", "150", "200"];
+    const setZoomStep = (delta) => {
+      let idx = zoomSteps.indexOf(String(state.imageZoom));
+      if (idx < 0) idx = 0;
+      const next = Math.max(0, Math.min(zoomSteps.length - 1, idx + delta));
+      state.imageZoom = zoomSteps[next];
+      document.querySelectorAll(".zoom-btn").forEach((x) => {
+        x.classList.toggle("active", x.dataset.zoom === state.imageZoom);
+      });
+      renderImageViewer();
+    };
+    const btnZoomOut = $("btn-zoom-out");
+    const btnZoomIn = $("btn-zoom-in");
+    if (btnZoomOut) btnZoomOut.addEventListener("click", () => setZoomStep(-1));
+    if (btnZoomIn) btnZoomIn.addEventListener("click", () => setZoomStep(1));
+
+    const rotateCurrent = async (angle) => {
+      if (!state.selectedImageId) return;
+      try {
+        const resp = await api(
+          "POST",
+          `/api/files/${encodeURIComponent(state.selectedImageId)}/rotate`,
+          { angle }
+        );
+        state.cropBbox = null;
+        applyState(resp.state);
+        showToast(`已旋转图片 (${angle > 0 ? "+" : ""}${angle}°)`);
+      } catch (err) {
+        showToast(`旋转失败: ${err.message}`);
+      }
+    };
+    const rotCcw = $("btn-img-rot-ccw");
+    const rotCw = $("btn-img-rot-cw");
+    const rot180 = $("btn-img-rot-180");
+    if (rotCcw) rotCcw.addEventListener("click", () => rotateCurrent(-90));
+    if (rotCw) rotCw.addEventListener("click", () => rotateCurrent(90));
+    if (rot180) rot180.addEventListener("click", () => rotateCurrent(180));
+
+    const reocrCurrent = async (backend) => {
+      if (!state.selectedImageId) return;
+      try {
+        const resp = await api(
+          "POST",
+          `/api/files/${encodeURIComponent(state.selectedImageId)}/reocr`,
+          backend ? { backend } : {}
+        );
+        state.cropBbox = null;
+        applyState(resp.state);
+        showToast(
+          backend
+            ? `已将本页加入 ${backend.toUpperCase()} 重扫队列，完成后将重建连续文字流`
+            : "已将本页加入重扫队列，完成后将重建连续文字流"
+        );
+      } catch (err) {
+        showToast(`重扫失败: ${err.message}`);
+      }
+    };
+    const btnReocr = $("btn-img-reocr");
+    const btnReocrVlm = $("btn-img-reocr-vlm");
+    if (btnReocr) btnReocr.addEventListener("click", () => reocrCurrent(null));
+    if (btnReocrVlm) btnReocrVlm.addEventListener("click", () => reocrCurrent("vlm"));
 
     $("btn-crop-mode").addEventListener("click", () => {
       state.cropMode = !state.cropMode;

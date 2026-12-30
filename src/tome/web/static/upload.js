@@ -10,6 +10,7 @@
     showToast,
     api,
     openServiceLogModal,
+    openSessionLogModal,
     applyState,
   } = window.TomeApp;
 
@@ -100,7 +101,7 @@
           stText = im.backend === "pdf_text" ? "已解析" : "完成";
         }
         return `<div class="thumb-card ${escapeHtml(im.status)}" draggable="true" data-img-id="${escapeHtml(im.id)}" title="${escapeHtml(im.filename)}${im.error ? "\n错误: " + im.error : ""}">
-          <img src="/api/files/${encodeURIComponent(im.id)}" alt="${escapeHtml(im.filename)}" />
+          <img src="/api/files/${encodeURIComponent(im.id)}?v=${im.revision || 0}" alt="${escapeHtml(im.filename)}" />
           <button class="thumb-del" data-del-img="${escapeHtml(im.id)}" title="删除">×</button>
           <div class="thumb-meta">
             <span class="thumb-name">#${idx + 1} ${escapeHtml(im.filename)}</span>
@@ -316,9 +317,18 @@
       if (btn) openServiceLogModal(btn.dataset.openLog);
     });
 
+    const btnEventLog = $("btn-open-event-log");
+    if (btnEventLog) {
+      btnEventLog.addEventListener("click", () => openSessionLogModal());
+    }
+
     $("btn-log-close").addEventListener("click", () => $("log-modal").classList.add("hidden"));
     $("btn-log-refresh").addEventListener("click", () => {
-      if (state.logModalService) openServiceLogModal(state.logModalService);
+      if (state.logModalMode === "events") {
+        openSessionLogModal();
+      } else if (state.logModalService) {
+        openServiceLogModal(state.logModalService);
+      }
     });
     $("log-modal").addEventListener("click", (e) => {
       if (e.target === $("log-modal")) $("log-modal").classList.add("hidden");

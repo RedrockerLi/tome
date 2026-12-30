@@ -398,6 +398,7 @@ class TomeSolver:
         answer_text = raw_answer_text
         pick = ""
         warning = ""
+        trailing_json_obj: dict[str, Any] | None = None
         if parsed_q.is_choice:
             _, trailing_json_obj = _extract_trailing_json(raw_answer_text)
             answer_text, pick, warning = normalize_choice_answer(
@@ -451,6 +452,7 @@ class TomeSolver:
             answer_extraction_method=answer_extraction_method,
             tool_error_count=state.tool_error_count,
             tool_retry_count=state.tool_retry_count,
+            raw_trailing_json=dict(trailing_json_obj) if isinstance(trailing_json_obj, dict) else None,
         )
 
     def solve(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import statistics
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Sequence
 
 from .splitter import _QUESTION_LABEL_RE, _line_option_letters, has_math_matrix_cue
 
@@ -79,6 +79,62 @@ def reorder_inline_matrix_rows(
     return ordered_rows
 
 
+def filter_margin_bleed_items(
+    items: Sequence[VisualLine],
+    page_size: tuple[float, float] | None,
+) -> tuple[list[VisualLine], list[VisualLine]]:
+    """Filter isolated adjacent-page bleed fragments along image edges and corners."""
+    if not page_size or len(items) < 4:
+        return list(items), []
+    W, H = float(page_size[0]), float(page_size[1])
+    if W <= 0.0 or H <= 0.0:
+        return list(items), []
+
+    med_h = statistics.median(it.height for it in items)
+    char_w = max(4.0, med_h * 0.55)
+    body_xs = sorted(it.x0 for it in items if it.x0 > 0.04 * W)
+    body_left = (
+        body_xs[max(0, int(len(body_xs) * 0.15))]
+        if body_xs
+        else min(it.x0 for it in items)
+    )
+
+    kept: list[VisualLine] = []
+    dropped: list[VisualLine] = []
+    for it in items:
+        txt = (it.text or "").strip()
+        is_short = len(txt) <= 6 and not _line_option_letters(txt)
+        is_left_bleed = (
+            is_short
+            and it.x0 <= 0.025 * W
+            and it.x1 <= 0.07 * W
+            and (body_left - it.x1) >= max(2.0 * char_w, 0.025 * W)
+        )
+        is_right_bleed = (
+            is_short
+            and it.x1 >= 0.975 * W
+            and it.x0 >= 0.92 * W
+            and (
+                it.y0 <= 0.15 * H
+                or it.y1 >= 0.85 * H
+                or it.height > max(1.0, it.x1 - it.x0) * 1.15
+            )
+        )
+        is_corner_bleed = (
+            is_short
+            and (it.y0 <= 0.025 * H or it.y1 >= 0.975 * H)
+            and (it.x1 <= 0.08 * W or it.x0 >= 0.92 * W)
+        )
+        if is_left_bleed or is_right_bleed or is_corner_bleed:
+            dropped.append(it)
+        else:
+            kept.append(it)
+
+    if len(kept) < 2:
+        return list(items), []
+    return kept, dropped
+
+
 def reconstruct_visual_rows(
     items: Sequence[VisualLine],
     *,
@@ -86,16 +142,32 @@ def reconstruct_visual_rows(
     line_tol_ratio: float,
     min_char_w: float,
     allow_tight_join: bool,
+    page_size: tuple[float, float] | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> str:
     """Cluster positioned text items into visual rows preserving indentation and paragraph spacing."""
     if not items:
         return ""
 
-    ordered = sorted(items, key=lambda it: (it.y_mid, it.x0))
+    kept_items, dropped_items = filter_margin_bleed_items(items, page_size)
+    if diagnostics is not None and dropped_items:
+        diagnostics["dropped_margin_boxes"] = [it.text for it in dropped_items]
+
+    ordered = sorted(kept_items, key=lambda it: (it.y_mid, it.x0))
     med_h = statistics.median(it.height for it in ordered)
     line_tol = max(min_line_tol, med_h * line_tol_ratio)
-    min_x = min(it.x0 for it in ordered)
     char_w = max(min_char_w, med_h * 0.55)
+
+    # Guard global min_x against a single short left-edge outlier box.
+    by_x = sorted(ordered, key=lambda it: it.x0)
+    if (
+        len(by_x) >= 4
+        and (by_x[1].x0 - by_x[0].x0) > char_w * 4.0
+        and len(by_x[0].text.strip()) <= 4
+    ):
+        min_x = by_x[1].x0
+    else:
+        min_x = by_x[0].x0
 
     rows: list[list[VisualLine]] = []
     for it in ordered:
@@ -119,11 +191,15 @@ def reconstruct_visual_rows(
             out_lines.append("")
         prev_bottom = row_bottom
 
-        indent_pt = max(0.0, row[0].x0 - min_x)
-        indent_spaces = min(16, int(round(indent_pt / char_w)))
-        prefix = " " * indent_spaces if indent_spaces >= 3 else ""
+        first_text = row[0].text
+        if _line_option_letters(first_text) or _QUESTION_LABEL_RE.match(first_text):
+            prefix = ""
+        else:
+            indent_pt = max(0.0, row[0].x0 - min_x)
+            indent_spaces = min(16, int(round(indent_pt / char_w)))
+            prefix = " " * indent_spaces if indent_spaces >= 3 else ""
 
-        parts: list[str] = [row[0].text]
+        parts: list[str] = [first_text]
         for prev_it, cur_it in zip(row, row[1:]):
             gap = cur_it.x0 - prev_it.x1
             if gap > char_w * 2.2:

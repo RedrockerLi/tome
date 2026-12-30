@@ -48,7 +48,12 @@ def normalize_rapidocr_output(raw_out: Any) -> list[tuple[Any, str, float]]:
     return out
 
 
-def reconstruct_lines_from_boxes(records: Sequence[Any]) -> str:
+def reconstruct_lines_from_boxes(
+    records: Sequence[Any],
+    *,
+    page_size: tuple[float, float] | None = None,
+    diagnostics: dict[str, Any] | None = None,
+) -> str:
     """Reconstruct readable text with approximate indentation from RapidOCR detections."""
     items: list[VisualLine] = []
     for rec in records or []:
@@ -70,6 +75,8 @@ def reconstruct_lines_from_boxes(records: Sequence[Any]) -> str:
         line_tol_ratio=0.55,
         min_char_w=4.0,
         allow_tight_join=False,
+        page_size=page_size,
+        diagnostics=diagnostics,
     )
 
 
@@ -131,8 +138,13 @@ class RapidOcrBackend:
             raise OcrError(f"RapidOCR 识别失败: {exc}") from exc
 
         records = normalize_rapidocr_output(raw_out)
-        text = reconstruct_lines_from_boxes(records)
-        return split_page_text(
+        diag: dict[str, Any] = {}
+        text = reconstruct_lines_from_boxes(
+            records,
+            page_size=(prepared.width, prepared.height),
+            diagnostics=diag,
+        )
+        draft = split_page_text(
             text,
             image_id=image_id,
             backend="cpu",
@@ -140,6 +152,10 @@ class RapidOcrBackend:
             replacements=self.replacements,
             extra_warnings=prepared.warnings,
         )
+        # Attach lightweight non-serialized diagnostics for event logging when present.
+        if diag:
+            setattr(draft, "_diagnostics", diag)
+        return draft
 
     def close(self) -> None:
         self._engine = None
