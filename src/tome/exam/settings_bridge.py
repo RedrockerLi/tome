@@ -22,8 +22,28 @@ from tome.config import (
     update_yaml_sections,
 )
 
+from tome.tools.python_calc import SUPPORTED_LIBRARIES, get_library_catalog
+
 if TYPE_CHECKING:
     from .session import ExamSession
+
+
+def _require_float_range(
+    value: Any,
+    label: str,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+) -> float:
+    v = float(value)
+    if min_val is not None and max_val is not None:
+        if v < min_val or v > max_val:
+            raise ValueError(f"{label} 必须在 {min_val:g} 到 {max_val:g} 之间。")
+    elif min_val is not None and v < min_val:
+        raise ValueError(f"{label} 不能小于 {min_val:g}。")
+    elif max_val is not None and v > max_val:
+        raise ValueError(f"{label} 不能大于 {max_val:g}。")
+    return v
 
 
 def _require_non_negative_float(value: Any, label: str) -> float:
@@ -87,6 +107,7 @@ class SettingsBridge:
                     "concurrency": int(s.exam_cfg.concurrency),
                 },
                 "tools": self._serialize_tools(kb),
+                "python_calc_library_catalog": [dict(item) for item in get_library_catalog()],
                 "agent": self._serialize_agent(kb),
                 "retrieval": self._serialize_retrieval(kb),
             }
@@ -196,20 +217,30 @@ class SettingsBridge:
     def _serialize_tools(kb: Any) -> dict[str, Any]:
         raw_tools = copy.deepcopy(kb.tools if isinstance(kb.tools, dict) else DEFAULT_TOOLS)
         sk_cfg = raw_tools.get("search_knowledge") if isinstance(raw_tools.get("search_knowledge"), dict) else {}
-        calc_cfg = raw_tools.get("calculator") if isinstance(raw_tools.get("calculator"), dict) else {}
-        calc_mode = normalize_tool_mode(calc_cfg.get("enabled", False))
+        pc_cfg = raw_tools.get("python_calc") if isinstance(raw_tools.get("python_calc"), dict) else {}
+        pc_mode = normalize_tool_mode(pc_cfg.get("enabled", False))
+        default_libs = list(DEFAULT_TOOLS["python_calc"]["libraries"])
+        raw_libs = pc_cfg.get("libraries")
+        libs_out = (
+            [str(x).strip() for x in raw_libs if str(x).strip()]
+            if isinstance(raw_libs, list)
+            else default_libs
+        )
         return {
             "search_knowledge": {
                 "enabled": normalize_tool_mode(sk_cfg.get("enabled", True)) != "off",
                 "default_top_k": int(sk_cfg.get("default_top_k", 5)),
                 "max_top_k": int(sk_cfg.get("max_top_k", 12)),
             },
-            "calculator": {
-                "enabled": calc_mode,
-                "max_calls": int(calc_cfg.get("max_calls", 2)),
-                "max_steps": int(calc_cfg.get("max_steps", 24)),
+            "python_calc": {
+                "enabled": pc_mode,
+                "max_calls": int(pc_cfg.get("max_calls", 2)),
+                "timeout_sec": float(pc_cfg.get("timeout_sec", 5.0)),
+                "memory_limit_mb": int(pc_cfg.get("memory_limit_mb", 1024)),
+                "max_output_chars": int(pc_cfg.get("max_output_chars", 2000)),
+                "libraries": libs_out,
                 "gate_extra_keywords": [
-                    str(x) for x in (calc_cfg.get("gate_extra_keywords") or []) if str(x).strip()
+                    str(x) for x in (pc_cfg.get("gate_extra_keywords") or []) if str(x).strip()
                 ],
             },
         }
@@ -471,31 +502,55 @@ class SettingsBridge:
                     raise ValueError("search_knowledge.max_top_k 不能小于 default_top_k。")
             if sk_patch:
                 tools_patch["search_knowledge"] = sk_patch
-        if isinstance(raw_tools.get("calculator"), dict):
-            calc = raw_tools["calculator"]
-            calc_patch: dict[str, Any] = {}
-            if "enabled" in calc:
-                mode = normalize_tool_mode(calc["enabled"])
-                calc_patch["enabled"] = "auto" if mode == "auto" else (mode == "always")
-            if "max_calls" in calc:
-                calc_patch["max_calls"] = _require_int_range(
-                    calc["max_calls"], "calculator.max_calls", min_val=1, max_val=20
+        if isinstance(raw_tools.get("python_calc"), dict):
+            pc = raw_tools["python_calc"]
+            pc_patch: dict[str, Any] = {}
+            if "enabled" in pc:
+                mode = normalize_tool_mode(pc["enabled"])
+                pc_patch["enabled"] = "auto" if mode == "auto" else (mode == "always")
+            if "max_calls" in pc:
+                pc_patch["max_calls"] = _require_int_range(
+                    pc["max_calls"], "python_calc.max_calls", min_val=1, max_val=20
                 )
-            if "max_steps" in calc:
-                calc_patch["max_steps"] = _require_int_range(
-                    calc["max_steps"], "calculator.max_steps", min_val=1, max_val=200
+            if "timeout_sec" in pc:
+                pc_patch["timeout_sec"] = _require_float_range(
+                    pc["timeout_sec"], "python_calc.timeout_sec", min_val=1.0, max_val=30.0
                 )
-            if "gate_extra_keywords" in calc:
-                kws = calc["gate_extra_keywords"]
+            if "memory_limit_mb" in pc:
+                pc_patch["memory_limit_mb"] = _require_int_range(
+                    pc["memory_limit_mb"], "python_calc.memory_limit_mb", min_val=256, max_val=4096
+                )
+            if "max_output_chars" in pc:
+                pc_patch["max_output_chars"] = _require_int_range(
+                    pc["max_output_chars"], "python_calc.max_output_chars", min_val=200, max_val=8000
+                )
+            if "libraries" in pc:
+                raw_libs = pc["libraries"]
+                if not isinstance(raw_libs, list):
+                    raise ValueError("python_calc.libraries 必须为字符串列表。")
+                valid_names = {lib.name for lib in SUPPORTED_LIBRARIES}
+                selected: set[str] = set()
+                for entry in raw_libs:
+                    name = str(entry).strip()
+                    if not name:
+                        continue
+                    if name not in valid_names:
+                        raise ValueError(
+                            f"python_calc.libraries 包含不支持的库: '{name}'。可选: {', '.join(sorted(valid_names))}。"
+                        )
+                    selected.add(name)
+                pc_patch["libraries"] = [lib.name for lib in SUPPORTED_LIBRARIES if lib.name in selected]
+            if "gate_extra_keywords" in pc:
+                kws = pc["gate_extra_keywords"]
                 if isinstance(kws, str):
                     kw_list = [x.strip() for x in re.split(r"[,，\n]+", kws) if x.strip()]
                 elif isinstance(kws, list):
                     kw_list = [str(x).strip() for x in kws if str(x).strip()]
                 else:
-                    raise ValueError("calculator.gate_extra_keywords 必须为列表或逗号分隔字符串。")
-                calc_patch["gate_extra_keywords"] = kw_list
-            if calc_patch:
-                tools_patch["calculator"] = calc_patch
+                    raise ValueError("python_calc.gate_extra_keywords 必须为列表或逗号分隔字符串。")
+                pc_patch["gate_extra_keywords"] = kw_list
+            if pc_patch:
+                tools_patch["python_calc"] = pc_patch
         return tools_patch
 
     @staticmethod

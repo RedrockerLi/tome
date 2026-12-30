@@ -49,7 +49,7 @@ def compute_summary(records: list[dict[str, Any]], meta: dict[str, Any]) -> dict
     total_tokens = 0
     total_tool_calls = 0
     used_tool_items = 0
-    calc_exposed_items = 0
+    pycalc_exposed_items = 0
 
     for r in records:
         by_suite_map[str(r.get("suite") or "default")].append(r)
@@ -67,8 +67,8 @@ def compute_summary(records: list[dict[str, Any]], meta: dict[str, Any]) -> dict
         completion_tokens += int(usage.get("completion_tokens") or 0)
         total_tokens += int(usage.get("total_tokens") or 0)
 
-        if r.get("calculator_exposed"):
-            calc_exposed_items += 1
+        if r.get("python_calc_exposed"):
+            pycalc_exposed_items += 1
 
         t_rounds = int(r.get("tool_rounds") or 0)
         rounds_dist[str(t_rounds)] += 1
@@ -98,8 +98,8 @@ def compute_summary(records: list[dict[str, Any]], meta: dict[str, Any]) -> dict
             "avg_tool_calls": round(total_tool_calls / n, 3) if n else 0.0,
             "by_tool": dict(tool_name_counts.most_common()),
             "by_tool_items": dict(tool_item_counts.most_common()),
-            "calculator_exposed_items": calc_exposed_items,
-            "calculator_exposed_rate": round(calc_exposed_items / n, 4) if n else 0.0,
+            "python_calc_exposed_items": pycalc_exposed_items,
+            "python_calc_exposed_rate": round(pycalc_exposed_items / n, 4) if n else 0.0,
             "rounds_dist": dict(sorted(rounds_dist.items(), key=lambda kv: int(kv[0]))),
         },
         "latency": {
@@ -132,13 +132,13 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         f"- Embedding: `{meta.get('embedding_model', '')}`",
         f"- Concurrency: {meta.get('concurrency', 1)} | Max Retries: {meta.get('max_retries', 0)}"
         + (
-            f" | Calculator: `{meta.get('calculator_mode', 'off')}`"
+            f" | Python Calc: `{meta.get('python_calc_mode', 'off')}`"
             + (
-                f" (max_calls={meta.get('calculator_max_calls')})"
-                if meta.get("calculator_mode") in ("auto", "always")
+                f" (max_calls={meta.get('python_calc_max_calls')})"
+                if meta.get("python_calc_mode") in ("auto", "always")
                 else ""
             )
-            if "calculator_mode" in meta
+            if "python_calc_mode" in meta
             else ""
         ),
         "",
@@ -152,8 +152,8 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         f"- Tokens: prompt {tok.get('prompt_tokens', 0):,} | completion {tok.get('completion_tokens', 0):,} | total {tok.get('total_tokens', 0):,}",
         f"- Tool Calling: rate **{tools.get('tool_call_rate', 0.0) * 100:.1f}%** | avg {tools.get('avg_tool_calls', 0.0)} calls/item | total {tools.get('total_tool_calls', 0)}"
         + (
-            f" | calculator_exposed {tools.get('calculator_exposed_items', 0)}/{ov.get('total', 0)} ({tools.get('calculator_exposed_rate', 0.0) * 100:.1f}%)"
-            if meta.get("calculator_mode") in ("auto", "always")
+            f" | python_calc_exposed {tools.get('python_calc_exposed_items', 0)}/{ov.get('total', 0)} ({tools.get('python_calc_exposed_rate', 0.0) * 100:.1f}%)"
+            if meta.get("python_calc_mode") in ("auto", "always")
             else ""
         ),
         "",

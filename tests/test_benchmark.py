@@ -568,11 +568,11 @@ def test_benchmark_records_budget_meta_and_wrapup_summary(tmp_path: Path) -> Non
     assert "budget_wrapups 1" in report
 
 
-def test_benchmark_records_calculator_mode_exposure_and_by_tool_table(tmp_path: Path) -> None:
+def test_benchmark_records_python_calc_mode_exposure_and_by_tool_table(tmp_path: Path) -> None:
     gcfg, profile, ds, llm_prof = _setup_kb_and_dataset(tmp_path)
     tools_cfg = {
         "search_knowledge": {"enabled": True, "default_top_k": 5, "max_top_k": 12},
-        "calculator": {"enabled": "auto", "max_calls": 2, "max_steps": 24},
+        "python_calc": {"enabled": "auto", "max_calls": 2, "libraries": ["numpy"]},
     }
     solver = MockSolver(
         {
@@ -581,9 +581,9 @@ def test_benchmark_records_calculator_mode_exposure_and_by_tool_table(tmp_path: 
                     status="done",
                     answer="ok",
                     pick="A",
-                    calculator_exposed=True,
+                    python_calc_exposed=True,
                     tool_rounds=1,
-                    tool_calls=[ToolTraceEntry(1, "c1", "calculate", '{"steps":["1+1"]}', '{"result":2}', True)],
+                    tool_calls=[ToolTraceEntry(1, "c1", "python_calc", '{"code":"1+1"}', '{"result":2}', True)],
                 )
             ],
             "Q2": [
@@ -591,12 +591,12 @@ def test_benchmark_records_calculator_mode_exposure_and_by_tool_table(tmp_path: 
                     status="done",
                     answer="ok",
                     pick="B",
-                    calculator_exposed=False,
+                    python_calc_exposed=False,
                     tool_rounds=1,
                     tool_calls=[ToolTraceEntry(1, "s1", "search_knowledge", '{"query":"q"}', '{}', True)],
                 )
             ],
-            "Q3": [SolveResult(status="done", answer="ok", pick="AC", calculator_exposed=True)],
+            "Q3": [SolveResult(status="done", answer="ok", pick="AC", python_calc_exposed=True)],
         }
     )
     out = run_benchmark(
@@ -611,17 +611,18 @@ def test_benchmark_records_calculator_mode_exposure_and_by_tool_table(tmp_path: 
     )
     run_dir = Path(out["run_dir"])
     meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
-    assert meta["calculator_enabled"] is True
-    assert meta["calculator_mode"] == "auto"
-    assert meta["calculator_max_calls"] == 2
+    assert meta["python_calc_enabled"] is True
+    assert meta["python_calc_mode"] == "auto"
+    assert meta["python_calc_max_calls"] == 2
+    assert meta["python_calc_libraries"] == ["numpy"]
 
     summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
-    assert summary["tools"]["calculator_exposed_items"] == 2
-    assert summary["tools"]["by_tool"] == {"calculate": 1, "search_knowledge": 1}
-    assert summary["tools"]["by_tool_items"] == {"calculate": 1, "search_knowledge": 1}
+    assert summary["tools"]["python_calc_exposed_items"] == 2
+    assert summary["tools"]["by_tool"] == {"python_calc": 1, "search_knowledge": 1}
+    assert summary["tools"]["by_tool_items"] == {"python_calc": 1, "search_knowledge": 1}
 
     report = (run_dir / "report.md").read_text(encoding="utf-8")
-    assert "Calculator: `auto` (max_calls=2)" in report
-    assert "calculator_exposed 2/3" in report
+    assert "Python Calc: `auto` (max_calls=2)" in report
+    assert "python_calc_exposed 2/3" in report
     assert "## By Tool" in report
-    assert "| calculate | 1 | 1 | 33.3% |" in report
+    assert "| python_calc | 1 | 1 | 33.3% |" in report

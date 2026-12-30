@@ -90,9 +90,10 @@ def _sanitize_meta(
         "embedding_model": embedding_model,
         "collections": dict(collections),
         "prefetch_enabled": bool(kb_profile.retrieval.get("prefetch_enabled", True)),
-        "calculator_enabled": _tool_enabled(tools_cfg, "calculator"),
-        "calculator_mode": _tool_mode(tools_cfg, "calculator"),
-        "calculator_max_calls": int((tools_cfg.get("calculator") or {}).get("max_calls", 2)),
+        "python_calc_enabled": _tool_enabled(tools_cfg, "python_calc"),
+        "python_calc_mode": _tool_mode(tools_cfg, "python_calc"),
+        "python_calc_max_calls": int((tools_cfg.get("python_calc") or {}).get("max_calls", 2)),
+        "python_calc_libraries": list((tools_cfg.get("python_calc") or {}).get("libraries", [])),
         "max_tool_rounds": int(kb_profile.agent.get("max_tool_rounds", 4)),
         "time_budget_sec": kb_profile.agent.get("time_budget_sec", 200.0),
         "wrapup_reserve_sec": kb_profile.agent.get("wrapup_reserve_sec", 40.0),
@@ -147,7 +148,7 @@ def _solve_one_with_meta(
         "usage": result.usage.to_dict() if result else {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
         "elapsed_sec": elapsed,
         "wrapup_reason": result.wrapup_reason if result else "",
-        "calculator_exposed": bool(result.calculator_exposed) if result else False,
+        "python_calc_exposed": bool(result.python_calc_exposed) if result else False,
         "error": error,
         "attempts": 1,
         **graded,
@@ -271,7 +272,7 @@ def run_benchmark(
         log(f"API Key Present : {bool(llm_profile and llm_profile.api_key)}")
         log(
             f"Tools           : search_knowledge={_tool_enabled(eff_tools, 'search_knowledge')}, "
-            f"calculator={_tool_mode(eff_tools, 'calculator')} (max_calls={meta['calculator_max_calls']})"
+            f"python_calc={_tool_mode(eff_tools, 'python_calc')} (max_calls={meta['python_calc_max_calls']})"
         )
         log(f"Dataset         : {dataset_path}")
         log(f"Items Loaded    : {len(items)} | Suites: {suite_counts}")

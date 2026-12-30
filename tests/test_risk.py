@@ -522,27 +522,27 @@ def test_solver_telemetry_weak_retrieval_score_via_mock_retriever(tmp_path: Path
 
 def test_solver_telemetry_tool_errors_and_retries(tmp_path: Path) -> None:
     _, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=True, max_rounds=4)
-    profile.tools["calculator"]["max_calls"] = 5
+    profile.tools["python_calc"]["max_calls"] = 5
     try:
-        # Round 1: calculator syntax error (tool_error_count=1) + search_knowledge empty query soft error (tool_error_count=2)
-        # Round 2: retry calculate after prior error (tool_retry_count=1)
-        # Round 3: duplicate identical calculate call (tool_retry_count=2)
+        # Round 1: python_calc syntax error (tool_error_count=1) + search_knowledge empty query soft error (tool_error_count=2)
+        # Round 2: retry python_calc after prior error (tool_retry_count=1)
+        # Round 3: duplicate identical python_calc call (tool_retry_count=2)
         llm = FakeLLM(
             [
                 ChatResponse(
                     tool_calls=[
-                        ToolCall(id="c1", name="calculate", arguments_json=json.dumps({"expression": "1 +* 2"})),
+                        ToolCall(id="c1", name="python_calc", arguments_json=json.dumps({"code": "1 +* 2"})),
                         ToolCall(id="s1", name="search_knowledge", arguments_json=json.dumps({"query": "   "})),
                     ]
                 ),
                 ChatResponse(
                     tool_calls=[
-                        ToolCall(id="c2", name="calculate", arguments_json=json.dumps({"expression": "2 + 3"})),
+                        ToolCall(id="c2", name="python_calc", arguments_json=json.dumps({"code": "2 + 3"})),
                     ]
                 ),
                 ChatResponse(
                     tool_calls=[
-                        ToolCall(id="c3", name="calculate", arguments_json=json.dumps({"expression": "2 + 3"})),
+                        ToolCall(id="c3", name="python_calc", arguments_json=json.dumps({"code": "2 + 3"})),
                     ]
                 ),
                 ChatResponse(
@@ -564,9 +564,9 @@ def test_solver_telemetry_tool_errors_and_retries(tmp_path: Path) -> None:
         # Pure repeated duplicate calls with 0 errors -> tool_error_count=0, tool_retry_count=2
         llm_dup = FakeLLM(
             [
-                ChatResponse(tool_calls=[ToolCall(id="d1", name="calculate", arguments_json='{"expression": "2+3"}')]),
-                ChatResponse(tool_calls=[ToolCall(id="d2", name="calculate", arguments_json='{"expression": "2+3"}')]),
-                ChatResponse(tool_calls=[ToolCall(id="d3", name="calculate", arguments_json='{"expression": "2+3"}')]),
+                ChatResponse(tool_calls=[ToolCall(id="d1", name="python_calc", arguments_json='{"code": "2+3"}')]),
+                ChatResponse(tool_calls=[ToolCall(id="d2", name="python_calc", arguments_json='{"code": "2+3"}')]),
+                ChatResponse(tool_calls=[ToolCall(id="d3", name="python_calc", arguments_json='{"code": "2+3"}')]),
                 ChatResponse(
                     content='A 正确，B 错误。\n```json\n{"judgments": {"A": true, "B": false}, "answer": "A"}\n```'
                 ),
@@ -619,7 +619,7 @@ def test_question_item_backward_compatible_deserialization() -> None:
             "sources": [],
             "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
             "wrapup_reason": "",
-            "calculator_exposed": False,
+            "python_calc_exposed": False,
             "used_vision": False,
         },
     }

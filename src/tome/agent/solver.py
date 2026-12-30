@@ -22,9 +22,10 @@ from tome.models import (
 from tome.question import _extract_trailing_json, normalize_choice_answer, parse_question
 from tome.tools import (
     ToolRegistry,
-    create_calculator_tool,
+    create_python_calc_tool,
     create_search_knowledge_tool,
-    should_enable_calculator,
+    resolve_enabled_libraries,
+    should_enable_python_calc,
 )
 
 from .prompts import (
@@ -140,7 +141,7 @@ class TomeSolver:
         tool_sources: list[dict[str, Any]],
         *,
         seen_chunk_ids: set[str] | None = None,
-    ) -> tuple[ToolRegistry, bool]:
+    ) -> tuple[ToolRegistry, bool, list[str]]:
         registry = ToolRegistry()
         if self._tool_enabled("search_knowledge"):
             registry.register(
@@ -152,24 +153,34 @@ class TomeSolver:
                     seen_chunk_ids=seen_chunk_ids,
                 )
             )
-        calc_exposed = False
-        calc_mode = self._tool_mode("calculator")
-        calc_cfg = self.tools_cfg.get("calculator") or {}
-        if calc_mode == "always":
-            calc_exposed = True
-        elif calc_mode == "auto":
-            extra_kw = calc_cfg.get("gate_extra_keywords")
-            calc_exposed, _ = should_enable_calculator(
+        python_calc_exposed = False
+        pc_mode = self._tool_mode("python_calc")
+        pc_cfg = self.tools_cfg.get("python_calc") or {}
+        if pc_mode == "always":
+            python_calc_exposed = True
+        elif pc_mode == "auto":
+            extra_kw = pc_cfg.get("gate_extra_keywords")
+            python_calc_exposed, _ = should_enable_python_calc(
                 parsed_q,
                 extra_keywords=extra_kw if isinstance(extra_kw, list) else None,
             )
-        if calc_exposed:
-            max_calls = int(calc_cfg.get("max_calls", 2))
-            max_steps = int(calc_cfg.get("max_steps", 24))
+        raw_libs = pc_cfg.get("libraries")
+        active_libs = resolve_enabled_libraries(raw_libs if isinstance(raw_libs, list) else None)
+        if python_calc_exposed:
+            max_calls = int(pc_cfg.get("max_calls", 2))
+            timeout_sec = float(pc_cfg.get("timeout_sec", 5.0))
+            memory_limit_mb = int(pc_cfg.get("memory_limit_mb", 1024))
+            max_output_chars = int(pc_cfg.get("max_output_chars", 2000))
             registry.register(
-                create_calculator_tool(max_calls=max_calls, max_steps=max_steps)
+                create_python_calc_tool(
+                    max_calls=max_calls,
+                    timeout_sec=timeout_sec,
+                    memory_limit_mb=memory_limit_mb,
+                    max_output_chars=max_output_chars,
+                    libraries=active_libs,
+                )
             )
-        return registry, calc_exposed
+        return registry, python_calc_exposed, active_libs
 
     def _execute_tool_calls(
         self,
@@ -391,7 +402,7 @@ class TomeSolver:
         parsed_q: ParsedQuestion,
         prefetch_sources: list[dict[str, Any]],
         tool_sources: list[dict[str, Any]],
-        calculator_exposed: bool,
+        python_calc_exposed: bool,
         t0: float,
     ) -> SolveResult:
         raw_answer_text = state.final_content.strip()
@@ -444,7 +455,7 @@ class TomeSolver:
             usage=state.total_usage,
             elapsed_sec=round(self._monotonic() - t0, 3),
             wrapup_reason=state.wrapup_reason,
-            calculator_exposed=calculator_exposed,
+            python_calc_exposed=python_calc_exposed,
             wrap_up_triggered=bool(state.wrapup_reason),
             retrieval_attempted=state.retrieval_attempted,
             retrieval_hit_count=len(combined_sources),
@@ -483,7 +494,7 @@ class TomeSolver:
 
         tool_sources: list[dict[str, Any]] = []
         seen_chunk_ids = {str(s["chunk_id"]) for s in prefetch_sources if s.get("chunk_id")}
-        registry, calculator_exposed = self._build_registry(
+        registry, python_calc_exposed, active_libs = self._build_registry(
             parsed_q, tool_sources, seen_chunk_ids=seen_chunk_ids
         )
         openai_tools = registry.openai_tools()
@@ -498,6 +509,7 @@ class TomeSolver:
                     parsed_q,
                     registry.names(),
                     has_images=bool(image_paths),
+                    python_calc_libraries=active_libs,
                 ),
             },
             {"role": "user", "content": user_content},
@@ -544,6 +556,6 @@ class TomeSolver:
             parsed_q=parsed_q,
             prefetch_sources=prefetch_sources,
             tool_sources=tool_sources,
-            calculator_exposed=calculator_exposed,
+            python_calc_exposed=python_calc_exposed,
             t0=t0,
         )

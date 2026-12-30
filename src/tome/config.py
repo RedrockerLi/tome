@@ -42,10 +42,13 @@ DEFAULT_TOOLS: dict[str, Any] = {
         "default_top_k": 5,
         "max_top_k": 12,
     },
-    "calculator": {
+    "python_calc": {
         "enabled": False,
         "max_calls": 2,
-        "max_steps": 24,
+        "timeout_sec": 5.0,
+        "memory_limit_mb": 1024,
+        "max_output_chars": 2000,
+        "libraries": ["numpy", "sympy", "mpmath", "networkx"],
         "gate_extra_keywords": [],
     },
 }

@@ -218,10 +218,13 @@ tools:
     enabled: true
     default_top_k: 5
     max_top_k: 12
-  calculator:
+  python_calc:
     enabled: auto
     max_calls: 2
-    max_steps: 24
+    timeout_sec: 5.0
+    memory_limit_mb: 1024
+    max_output_chars: 2000
+    libraries: [numpy, sympy, mpmath, networkx]
     gate_extra_keywords: []
 
 retrieval:
@@ -280,10 +283,13 @@ synonyms:
 | `tools.search_knowledge.enabled` | bool | `true` | 是否向模型开放 `search_knowledge` 工具 |
 | `tools.search_knowledge.default_top_k` | int | `5` | 工具默认返回条数 |
 | `tools.search_knowledge.max_top_k` | int | `12` | 工具允许请求的最大返回条数 |
-| `tools.calculator.enabled` | bool \| `"auto"` | `false` | `false` 关闭、`true` 始终开放、`"auto"` 按题面计算特征自动门控开放 `calculate` |
-| `tools.calculator.max_calls` | int | `2` | 单题 `calculate` 最大调用次数（`<= 0` 表示不限） |
-| `tools.calculator.max_steps` | int | `24` | 单次 `steps` 批量计算允许的最大表达式步数 |
-| `tools.calculator.gate_extra_keywords` | string[] | `[]` | `auto` 门控模式下该学科的额外触发关键词 |
+| `tools.python_calc.enabled` | bool \| `"auto"` | `false` | `false` 关闭、`true` 始终开放、`"auto"` 按题面计算特征自动门控开放 `python_calc` |
+| `tools.python_calc.max_calls` | int | `2` | 单题 `python_calc` 最大成功调用次数（`<= 0` 表示不限；失败调用不消耗成功配额） |
+| `tools.python_calc.timeout_sec` | float | `5.0` | 单次子进程执行硬超时秒数（`1.0`–`30.0`） |
+| `tools.python_calc.memory_limit_mb` | int | `1024` | 子进程 `RLIMIT_AS` 内存上限 MB（`256`–`4096`） |
+| `tools.python_calc.max_output_chars` | int | `2000` | 单次输出字符截断上限（`200`–`8000`） |
+| `tools.python_calc.libraries` | string[] | `["numpy", "sympy", "mpmath", "networkx"]` | 预注入的第三方计算库列表（支持 `numpy`/`sympy`/`mpmath`/`networkx`/`scipy`，仅注入已安装项） |
+| `tools.python_calc.gate_extra_keywords` | string[] | `[]` | `auto` 门控模式下该学科的额外触发关键词 |
 
 #### `retrieval`
 
@@ -327,12 +333,12 @@ tome config show --kb gpu_exam --key tools
 # 设置点分键（不传 --kb 修改 config.yaml，传 --kb 修改对应 profile.yaml）
 tome config set models.profiles.qwen4-text.max_tokens 16384
 tome config set retrieval.prefetch_top_k 10 --kb gpu_exam
-tome config set tools.calculator.enabled auto --kb gpu_exam
+tome config set tools.python_calc.enabled auto --kb gpu_exam
 
 # 开关工具（修改指定学科 kb/<name>/profile.yaml 中的 tools.<tool_name>.enabled）
-tome config toggle-tool --kb gpu_exam calculator on
-tome config toggle-tool --kb gpu_exam calculator auto
-tome config toggle-tool --kb gpu_exam calculator off
+tome config toggle-tool --kb gpu_exam python_calc on
+tome config toggle-tool --kb gpu_exam python_calc auto
+tome config toggle-tool --kb gpu_exam python_calc off
 
 # 切换角色绑定的模型 profile
 tome config use-llm qwen4-text

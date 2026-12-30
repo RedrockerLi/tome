@@ -154,7 +154,7 @@ runs/exam_gpu_exam_20261229_150000/
 | --- | --- | --- |
 | **模型配置** | `config.yaml` (`models`) | `solver_text` / `vision` / `embedding` 角色绑定、Chat 与 Embedding Profile 增删改、`base_url`、`model`、`api_key_env`（仅显示是否配置，不返回密钥明文）、绑定本地 `service`、`temperature`、`max_tokens`、`extra_body`、`batch_size` 等 |
 | **本地服务** | `config.yaml` (`services`) | 各本地服务 `start_command`、`stop_command`、`health_url`、启停超时、`exclusive_gpu`；提供在线「探测 / 启动 / 重启 / 停止 / 日志」操作 |
-| **解题与检索** | `kb/<name>/profile.yaml` (`tools`, `agent`, `retrieval`) | `search_knowledge` 与 `calculator`（`off`/`auto`/`always`、配额、门控词）、`max_tool_rounds`、`time_budget_sec`、`wrapup_reserve_sec`、附加系统提示词、预检索开关/预算及 RRF 权重 |
+| **解题与检索** | `kb/<name>/profile.yaml` (`tools`, `agent`, `retrieval`) | `search_knowledge` 与 `python_calc`（`off`/`auto`/`always`、配额、超时/内存/输出上限、预注入计算库列表、门控词）、`max_tool_rounds`、`time_budget_sec`、`wrapup_reserve_sec`、附加系统提示词、预检索开关/预算及 RRF 权重 |
 | **常规** | `config.yaml` (`ocr`, `exam`) 与当前会话 | 默认批量 OCR 引擎、图片最大边长、并发答题数、OCR 后自动预热、SSE 流式开关、Web 监听 `host`/`port` |
 
 点击「保存并应用」（`PUT /api/settings`）后的生效机制：

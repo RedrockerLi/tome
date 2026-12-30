@@ -224,7 +224,7 @@ class QuestionResultRecord:
     sources: list[dict[str, Any]] = field(default_factory=list)
     usage: dict[str, int] = field(default_factory=dict)
     wrapup_reason: str = ""
-    calculator_exposed: bool = False
+    python_calc_exposed: bool = False
     used_vision: bool = False
     needs_review: bool = False
     risk_level: str = "none"
@@ -261,7 +261,7 @@ class QuestionResultRecord:
             "sources": list(self.sources),
             "usage": dict(self.usage),
             "wrapup_reason": self.wrapup_reason,
-            "calculator_exposed": self.calculator_exposed,
+            "python_calc_exposed": self.python_calc_exposed,
             "used_vision": self.used_vision,
             "needs_review": self.needs_review,
             "risk_level": self.risk_level,
@@ -287,7 +287,7 @@ class QuestionResultRecord:
             sources=list(data.get("sources") or []),
             usage={str(k): int(v) for k, v in (data.get("usage") or {}).items()},
             wrapup_reason=str(data.get("wrapup_reason") or ""),
-            calculator_exposed=bool(data.get("calculator_exposed", False)),
+            python_calc_exposed=bool(data.get("python_calc_exposed", False)),
             used_vision=bool(data.get("used_vision", False)),
             needs_review=bool(data.get("needs_review", False)),
             risk_level=_normalize_risk_level(data.get("risk_level")),

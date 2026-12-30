@@ -9,6 +9,48 @@ from typing import Any, Sequence
 from tome.config import KBProfile
 from tome.models import ParsedQuestion
 from tome.ocr.preprocess import prepare_image
+from tome.tools.python_calc import resolve_enabled_libraries
+
+_LIBRARY_PROMPT_CAPABILITIES: dict[str, tuple[str, str]] = {
+    "numpy": ("np", "矩阵/线性代数、float16/float32 数值模拟与访存索引计算"),
+    "sympy": ("sp", "符号推导、解方程/方程组、微积分与逻辑真值表"),
+    "mpmath": ("mp", "任意精度浮点计算"),
+    "networkx": ("nx", "图论算法与控制流支配/后支配分析"),
+    "scipy": ("scipy", "线性规划/数值优化、概率分布与统计检验"),
+}
+
+
+def _build_python_calc_prompt_hint(
+    kb_profile: KBProfile,
+    python_calc_libraries: Sequence[str] | None,
+) -> str:
+    if python_calc_libraries is not None:
+        active_libs = resolve_enabled_libraries(python_calc_libraries)
+    else:
+        pc_cfg = kb_profile.tools.get("python_calc")
+        raw_libs = pc_cfg.get("libraries") if isinstance(pc_cfg, dict) else None
+        active_libs = resolve_enabled_libraries(raw_libs if isinstance(raw_libs, list) else None)
+
+    lib_parts: list[str] = []
+    for name in active_libs:
+        info = _LIBRARY_PROMPT_CAPABILITIES.get(name)
+        if info:
+            alias, desc = info
+            lib_parts.append(f"`{alias}`（{desc}）")
+
+    if lib_parts:
+        lib_clause = "，并已启用第三方库 " + "、".join(lib_parts)
+    else:
+        lib_clause = "（当前未启用第三方科学计算库，仅含标准库与内置 helper）"
+
+    return (
+        "涉及逐次 IEEE binary32 浮点舍入（`fadd_rn`/`fmul_rn`/`f32`/`ulp32`）、位掩码统计（`popc`/`ffs`）、"
+        "循环/访存/warp 模拟、大数或多位小数单位换算以及多步数值推导时，可调用 `python_calc` 一次性编写简洁的标准 Python 3 脚本验证；"
+        "`python_calc` 严禁写 `import` / `from ... import`，所有模块与函数已预注入全局作用域（含 `math`/`Fraction`/`Decimal`/`struct` 等标准库、"
+        "`f32`/`popc`/`ffs` 等 helper"
+        f"{lib_clause}）；幂用 `**`、异或用 `^`，用 `print(...)` 或末尾表达式输出结果；"
+        "简单口算（两位数四则运算、常见 2 的幂整除）不要调用 `python_calc`"
+    )
 
 
 def build_system_prompt(
@@ -17,6 +59,7 @@ def build_system_prompt(
     enabled_tools: list[str],
     *,
     has_images: bool = False,
+    python_calc_libraries: Sequence[str] | None = None,
 ) -> str:
     domain = kb_profile.domain or kb_profile.name
     tool_hint = ""
@@ -24,12 +67,8 @@ def build_system_prompt(
         parts = []
         if "search_knowledge" in enabled_tools:
             parts.append("参考资料不足或需核对特定概念、公式、条款或选项细节时，可调用 `search_knowledge` 补充检索")
-        if "calculate" in enabled_tools:
-            parts.append(
-                "涉及逐次 IEEE binary32 浮点舍入（可用 `fadd_rn`/`fmul_rn`/`f32`/`ulp32`）、位掩码统计（`popc`/`ffs`）、"
-                "大数或多位小数单位换算、以及 3 步以上链式数值推导时，优先将全部待算步骤一次性打包写入 `calculate` 的 `steps` 参数验证；"
-                "简单口算（两位数四则运算、常见 2 的幂整除）不要调用 `calculate`"
-            )
+        if "python_calc" in enabled_tools:
+            parts.append(_build_python_calc_prompt_hint(kb_profile, python_calc_libraries))
         if parts:
             tool_hint = "；".join(parts) + "。"
     image_hint = (

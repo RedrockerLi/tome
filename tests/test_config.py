@@ -77,15 +77,15 @@ def test_init_and_load_kb_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert (profile.kb_dir / "index").is_dir()
     assert (profile.kb_dir / "benchmarks").is_dir()
     assert profile.tool_enabled("search_knowledge") is True
-    assert profile.tool_enabled("calculator") is False
+    assert profile.tool_enabled("python_calc") is False
     assert profile.agent["time_budget_sec"] == 200.0
     assert profile.agent["wrapup_reserve_sec"] == 40.0
     assert "tools" in profile.raw
 
-    set_yaml_value(profile.profile_path, "tools.calculator.enabled", True)
+    set_yaml_value(profile.profile_path, "tools.python_calc.enabled", True)
     reloaded = load_kb_profile("os_exam", root=tmp_path)
-    assert reloaded.tool_enabled("calculator") is True
-    assert get_yaml_value(profile.profile_path, "tools.calculator.enabled") is True
+    assert reloaded.tool_enabled("python_calc") is True
+    assert get_yaml_value(profile.profile_path, "tools.python_calc.enabled") is True
 
 
 def test_cli_config_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -102,15 +102,15 @@ def test_cli_config_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ca
     )
     monkeypatch.chdir(tmp_path)
     assert cli_main(["kb-init", "bio_exam", "--domain", "Cell Biology"]) == 0
-    assert cli_main(["config", "toggle-tool", "--kb", "bio_exam", "calculator", "on"]) == 0
-    assert cli_main(["config", "show", "--kb", "bio_exam", "--key", "tools.calculator.enabled"]) == 0
+    assert cli_main(["config", "toggle-tool", "--kb", "bio_exam", "python_calc", "on"]) == 0
+    assert cli_main(["config", "show", "--kb", "bio_exam", "--key", "tools.python_calc.enabled"]) == 0
     out = capsys.readouterr().out
     assert "True" in out or "true" in out
-    assert cli_main(["config", "toggle-tool", "--kb", "bio_exam", "calculator", "auto"]) == 0
+    assert cli_main(["config", "toggle-tool", "--kb", "bio_exam", "python_calc", "auto"]) == 0
     reloaded_auto = load_kb_profile("bio_exam", root=tmp_path)
-    assert reloaded_auto.tool_mode("calculator") == "auto"
-    assert reloaded_auto.tool_enabled("calculator") is True
-    assert reloaded_auto.tools["calculator"]["max_calls"] == 2
+    assert reloaded_auto.tool_mode("python_calc") == "auto"
+    assert reloaded_auto.tool_enabled("python_calc") is True
+    assert reloaded_auto.tools["python_calc"]["max_calls"] == 2
     assert cli_main(["config", "use-llm", "b"]) == 0
     assert load_global_config(root=tmp_path).role_profile_name("solver_text") == "b"
     assert cli_main(["config", "use-model", "vision", "b"]) == 0

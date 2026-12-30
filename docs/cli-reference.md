@@ -121,7 +121,7 @@ tome bench --kb gpu_exam --dataset kb/gpu_exam/benchmarks/gpu_603.jsonl --limit 
 | `src/tome/llm/client.py` | OpenAI-compatible 同步/SSE 客户端与错误分类 |
 | `src/tome/embeddings/` | 统一 OpenAI-compatible 向量后端（支持绑定本地 `ServiceManager`）与模型下载校验器 |
 | `src/tome/kb/` | `tokenizer`、`chunkers`、`store`、`builder`、`retriever` |
-| `src/tome/tools/` | `registry`、`knowledge`、`calculator` |
+| `src/tome/tools/` | `registry`、`knowledge`、`python_calc`、`_python_worker` |
 | `src/tome/agent/` | `prompts`、`solver` |
 | `src/tome/benchmark/` | `schema`、`grading`、`metrics`、`runner` |
 | `src/tome/services/` | 模型服务进程托管（启动命令、健康检查、独占 GPU 切换与退出清理） |

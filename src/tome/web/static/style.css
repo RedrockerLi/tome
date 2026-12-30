@@ -1432,6 +1432,74 @@ body {
   line-height: 1.4;
 }
 
+.settings-lib-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 8px;
+}
+
+.settings-lib-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  cursor: pointer;
+}
+
+.settings-lib-item:hover {
+  border-color: var(--primary);
+}
+
+.settings-lib-item.unavailable {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+
+.settings-lib-item input[type="checkbox"] {
+  margin-top: 3px;
+}
+
+.settings-lib-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-lib-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.settings-lib-alias {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.settings-lib-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--panel-muted, #f1f5f9);
+  color: var(--muted);
+}
+
+.settings-lib-badge.ok {
+  color: #166534;
+  background: #dcfce7;
+}
+
+.settings-lib-badge.missing {
+  color: #9a3412;
+  background: #ffedd5;
+}
+
 .settings-toolbar-row {
   display: flex;
   align-items: center;

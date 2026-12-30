@@ -56,7 +56,8 @@ def _setup_kb(tmp_path: Path, *, calc_enabled: bool = True, max_rounds: int = 4)
     write_minimal_config(tmp_path, solver_text="fake")
     gcfg = load_global_config(root=tmp_path)
     profile = init_kb("math_exam", domain="Discrete Math", global_cfg=gcfg)
-    set_yaml_value(profile.profile_path, "tools.calculator.enabled", calc_enabled)
+    set_yaml_value(profile.profile_path, "tools.python_calc.enabled", calc_enabled)
+    set_yaml_value(profile.profile_path, "tools.python_calc.libraries", [])
     set_yaml_value(profile.profile_path, "agent.max_tool_rounds", max_rounds)
     gcfg = load_global_config(root=tmp_path)
     cards = profile.sources_dir / "formulas"
@@ -99,12 +100,12 @@ def test_solver_direct_answer(tmp_path: Path) -> None:
         # Calculator must not be exposed when disabled.
         tool_names = [t["function"]["name"] for t in (llm.calls[0]["tools"] or [])]
         assert "search_knowledge" in tool_names
-        assert "calculate" not in tool_names
+        assert "python_calc" not in tool_names
     finally:
         store.close()
 
 
-def test_solver_search_and_calculator_tools(tmp_path: Path) -> None:
+def test_solver_search_and_python_calc_tools(tmp_path: Path) -> None:
     gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=True)
     try:
         llm = FakeLLM(
@@ -118,8 +119,8 @@ def test_solver_search_and_calculator_tools(tmp_path: Path) -> None:
                         ),
                         ToolCall(
                             id="t2",
-                            name="calculate",
-                            arguments_json=json.dumps({"expression": "comb(5, 2)"}),
+                            name="python_calc",
+                            arguments_json=json.dumps({"code": "comb(5, 2)"}),
                         ),
                     ],
                     usage=ChatUsage(20, 10, 30),
@@ -147,7 +148,7 @@ def test_solver_max_tool_rounds_wrapup(tmp_path: Path) -> None:
     gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=True, max_rounds=2)
     try:
         loop_call = ChatResponse(
-            tool_calls=[ToolCall(id="x", name="calculate", arguments_json='{"expression":"1+1"}')],
+            tool_calls=[ToolCall(id="x", name="python_calc", arguments_json='{"code":"1+1"}')],
             usage=ChatUsage(5, 2, 7),
         )
         llm = FakeLLM(
@@ -211,7 +212,7 @@ def test_solver_retries_later_round_without_rerunning_round_one(tmp_path: Path) 
         calls["n"] += 1
         if calls["n"] == 1:
             body = (
-                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t1","function":{"name":"calculate","arguments":"{\\"expression\\":\\"2+3\\"}"}}]}}]}\n\n'
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t1","function":{"name":"python_calc","arguments":"{\\"code\\":\\"2+3\\"}"}}]}}]}\n\n'
                 'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n'
                 "data: [DONE]\n\n"
             )
@@ -325,7 +326,7 @@ def test_solver_tool_calling_budget_gate_skips_further_rounds(tmp_path: Path) ->
             [
                 ChatResponse(
                     tool_calls=[
-                        ToolCall(id="t1", name="calculate", arguments_json='{"expression":"2+2"}')
+                        ToolCall(id="t1", name="python_calc", arguments_json='{"code":"2+2"}')
                     ],
                     usage=ChatUsage(10, 5, 15),
                 ),
@@ -441,29 +442,29 @@ def test_solver_time_budget_disabled_passes_none_deadline(tmp_path: Path) -> Non
         store.close()
 
 
-def test_solver_auto_calculator_gating_and_quota_preserves_kv_prefix(tmp_path: Path) -> None:
+def test_solver_auto_python_calc_gating_and_quota_preserves_kv_prefix(tmp_path: Path) -> None:
     gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=False, max_rounds=4)
-    set_yaml_value(profile.profile_path, "tools.calculator.enabled", "auto")
-    set_yaml_value(profile.profile_path, "tools.calculator.max_calls", 1)
+    set_yaml_value(profile.profile_path, "tools.python_calc.enabled", "auto")
+    set_yaml_value(profile.profile_path, "tools.python_calc.max_calls", 1)
     profile = load_kb_profile("math_exam", root=tmp_path, global_cfg=gcfg)
     try:
-        # 1. Pure conceptual question: calculator must NOT be exposed.
+        # 1. Pure conceptual question: python_calc must NOT be exposed.
         llm_concept = FakeLLM([ChatResponse(content="A 正确，B 错误。\n最终答案 A")])
         solver = TomeSolver(profile, retriever, llm_concept, tools_cfg=profile.tools)  # type: ignore[arg-type]
         res_c = solver.solve("Which formula defines C(n,k)?\nA. Binomial\nB. Exponential")
-        assert res_c.calculator_exposed is False
+        assert res_c.python_calc_exposed is False
         names_c = [t["function"]["name"] for t in (llm_concept.calls[0]["tools"] or [])]
-        assert "calculate" not in names_c
+        assert "python_calc" not in names_c
 
-        # 2. Quantitative question: calculator exposed, quota=1 enforced without mutating `tools` prefix.
+        # 2. Quantitative question: python_calc exposed, quota=1 enforced without mutating `tools` prefix.
         llm_calc = FakeLLM(
             [
                 ChatResponse(
-                    tool_calls=[ToolCall("c1", "calculate", json.dumps({"steps": ["x = 12000 * 4", "x / 1000"]}))],
+                    tool_calls=[ToolCall("c1", "python_calc", json.dumps({"code": "x = 12000 * 4\nx / 1000"}))],
                     usage=ChatUsage(20, 10, 30),
                 ),
                 ChatResponse(
-                    tool_calls=[ToolCall("c2", "calculate", json.dumps({"expression": "1 + 1"}))],
+                    tool_calls=[ToolCall("c2", "python_calc", json.dumps({"code": "1 + 1"}))],
                     usage=ChatUsage(30, 10, 40),
                 ),
                 ChatResponse(
@@ -474,7 +475,7 @@ def test_solver_auto_calculator_gating_and_quota_preserves_kv_prefix(tmp_path: P
         )
         solver2 = TomeSolver(profile, retriever, llm_calc, tools_cfg=profile.tools)  # type: ignore[arg-type]
         res_q = solver2.solve("数组长度 12000，每项 4 B，总字节数是多少？\nA. 48000 B\nB. 24000 B")
-        assert res_q.calculator_exposed is True
+        assert res_q.python_calc_exposed is True
         assert res_q.pick == "A"
         assert len(res_q.tool_calls) == 2
         assert res_q.tool_calls[0].ok is True

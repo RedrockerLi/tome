@@ -1457,7 +1457,7 @@ class ExamScheduler:
                     sources=res.all_sources(),
                     usage=res.usage.to_dict(),
                     wrapup_reason=res.wrapup_reason,
-                    calculator_exposed=res.calculator_exposed,
+                    python_calc_exposed=res.python_calc_exposed,
                     used_vision=bool(send_images),
                 )
                 record.apply_risk_assessment(assessment, diagnostics=diagnostics)

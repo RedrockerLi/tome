@@ -152,7 +152,7 @@ class SolveResult:
     elapsed_sec: float = 0.0
     error: str = ""
     wrapup_reason: str = ""
-    calculator_exposed: bool = False
+    python_calc_exposed: bool = False
     wrap_up_triggered: bool = False
     retrieval_attempted: bool = False
     retrieval_hit_count: int = 0

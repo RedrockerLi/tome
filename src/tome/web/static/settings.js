@@ -367,12 +367,43 @@
     const d = ui.draft;
     const tools = d.tools || {};
     const sk = tools.search_knowledge || {};
-    const calc = tools.calculator || {};
+    const pc = tools.python_calc || {};
     const agent = d.agent || {};
     const ret = d.retrieval || {};
-    const extraKwStr = Array.isArray(calc.gate_extra_keywords)
-      ? calc.gate_extra_keywords.join(", ")
+    const extraKwStr = Array.isArray(pc.gate_extra_keywords)
+      ? pc.gate_extra_keywords.join(", ")
       : "";
+    const selectedLibs = new Set(Array.isArray(pc.libraries) ? pc.libraries : []);
+    const libCatalog = Array.isArray(d.python_calc_library_catalog)
+      ? d.python_calc_library_catalog
+      : [];
+    const libItemsHtml = libCatalog
+      .map((lib) => {
+        const installed = Boolean(lib.installed);
+        const checked = installed && selectedLibs.has(lib.name);
+        const aliasText = Array.isArray(lib.aliases) && lib.aliases.length
+          ? lib.aliases.join("/")
+          : lib.name;
+        const badgeText = installed ? `v${lib.version || "installed"}` : "未安装";
+        return `
+          <label class="settings-lib-item ${installed ? "" : "unavailable"}">
+            <input type="checkbox"
+                   data-bind-lib="tools.python_calc.libraries"
+                   data-lib-name="${esc(lib.name)}"
+                   ${checked ? "checked" : ""}
+                   ${installed ? "" : "disabled"} />
+            <div class="settings-lib-meta">
+              <div class="settings-lib-title">
+                <strong>${esc(lib.name)}</strong>
+                <span class="mono settings-lib-alias">${esc(aliasText)}</span>
+                <span class="settings-lib-badge ${installed ? "ok" : "missing"}">${esc(badgeText)}</span>
+              </div>
+              <div class="settings-hint">${esc(lib.description || "")}</div>
+            </div>
+          </label>
+        `;
+      })
+      .join("");
 
     return `
       <div class="settings-section">
@@ -389,11 +420,11 @@
             </label>
           </div>
           <div class="settings-field">
-            <label>计算器工具策略 (calculator)</label>
-            <select data-bind="tools.calculator.enabled">
-              <option value="off" ${calc.enabled === "off" ? "selected" : ""}>关闭 (off)</option>
-              <option value="auto" ${calc.enabled === "auto" ? "selected" : ""}>自动按需门控 (auto，推荐)</option>
-              <option value="always" ${calc.enabled === "always" ? "selected" : ""}>始终暴露 (always)</option>
+            <label>受控 Python 计算策略 (python_calc)</label>
+            <select data-bind="tools.python_calc.enabled">
+              <option value="off" ${pc.enabled === "off" ? "selected" : ""}>关闭 (off)</option>
+              <option value="auto" ${pc.enabled === "auto" ? "selected" : ""}>自动按需门控 (auto，推荐)</option>
+              <option value="always" ${pc.enabled === "always" ? "selected" : ""}>始终暴露 (always)</option>
             </select>
           </div>
           <div class="settings-field">
@@ -405,16 +436,29 @@
             <input type="number" min="1" max="50" step="1" data-bind="tools.search_knowledge.max_top_k" data-type="int" value="${esc(sk.max_top_k ?? 12)}" />
           </div>
           <div class="settings-field">
-            <label>计算器单题最多调用次数 (max_calls)</label>
-            <input type="number" min="1" max="20" step="1" data-bind="tools.calculator.max_calls" data-type="int" value="${esc(calc.max_calls ?? 2)}" />
+            <label>Python 计算单题最多调用次数 (max_calls)</label>
+            <input type="number" min="1" max="20" step="1" data-bind="tools.python_calc.max_calls" data-type="int" value="${esc(pc.max_calls ?? 2)}" />
           </div>
           <div class="settings-field">
-            <label>计算器单次最大步数 (max_steps)</label>
-            <input type="number" min="1" max="200" step="1" data-bind="tools.calculator.max_steps" data-type="int" value="${esc(calc.max_steps ?? 24)}" />
+            <label>单次超时秒数 (timeout_sec)</label>
+            <input type="number" min="1" max="30" step="0.5" data-bind="tools.python_calc.timeout_sec" data-type="float" value="${esc(pc.timeout_sec ?? 5.0)}" />
+          </div>
+          <div class="settings-field">
+            <label>子进程内存上限 MB (memory_limit_mb)</label>
+            <input type="number" min="256" max="4096" step="64" data-bind="tools.python_calc.memory_limit_mb" data-type="int" value="${esc(pc.memory_limit_mb ?? 1024)}" />
+          </div>
+          <div class="settings-field">
+            <label>单次输出字符上限 (max_output_chars)</label>
+            <input type="number" min="200" max="8000" step="100" data-bind="tools.python_calc.max_output_chars" data-type="int" value="${esc(pc.max_output_chars ?? 2000)}" />
           </div>
           <div class="settings-field span-2">
-            <label>计算器门控额外触发词（逗号分隔，可留空）</label>
-            <input type="text" data-bind-csv="tools.calculator.gate_extra_keywords" value="${esc(extraKwStr)}" placeholder="例如: 带宽, 吞吐量, FLOPS" />
+            <label>预注入第三方计算库（禁止 import，仅预注入勾选项并动态同步到工具定义与提示词）</label>
+            <div class="settings-lib-grid">${libItemsHtml}</div>
+            <div class="settings-hint">未安装的库可通过 <code>pip install -e ".[compute]"</code> 安装后刷新设置页启用。标准库（math/fractions/decimal/statistics/itertools/struct 等）与 IEEE binary32/位运算 helper 始终预注入。</div>
+          </div>
+          <div class="settings-field span-2">
+            <label>自动门控额外触发词（逗号分隔，可留空）</label>
+            <input type="text" data-bind-csv="tools.python_calc.gate_extra_keywords" value="${esc(extraKwStr)}" placeholder="例如: 带宽, 吞吐量, FLOPS" />
           </div>
         </div>
       </div>
@@ -630,6 +674,19 @@
         .map((s) => s.trim())
         .filter(Boolean);
       setByPath(ui.draft, target.dataset.bindCsv, list);
+      markDirty();
+      return;
+    }
+
+    if (target.dataset.bindLib) {
+      const path = target.dataset.bindLib;
+      const body = $("settings-body");
+      const checkedLibs = Array.from(
+        body.querySelectorAll(`input[data-bind-lib="${path}"]:checked`)
+      )
+        .map((el) => el.dataset.libName)
+        .filter(Boolean);
+      setByPath(ui.draft, path, checkedLibs);
       markDirty();
       return;
     }
