@@ -18,8 +18,23 @@ from fastapi.staticfiles import StaticFiles
 from tome.doctor import run_doctor
 from tome.exam import ExamSession
 from tome.ocr import PdfPasswordRequiredError
+from tome.tools.python_calc import list_module_symbols, probe_python_environment
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
+_NO_CACHE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate",
+    "Pragma": "no-cache",
+}
+
+
+class NoCacheStaticFiles(StaticFiles):
+    """StaticFiles mount that disables browser caching for local workbench assets."""
+
+    async def get_response(self, path: str, scope: Any):  # type: ignore[override]
+        response = await super().get_response(path, scope)
+        for k, v in _NO_CACHE_HEADERS.items():
+            response.headers[k] = v
+        return response
 
 
 def _handle_session_error(exc: Exception) -> HTTPException:
@@ -67,7 +82,7 @@ def _register_core_routes(
 ) -> None:
     @app.get("/")
     async def index() -> FileResponse:
-        return FileResponse(_STATIC_DIR / "index.html")
+        return FileResponse(_STATIC_DIR / "index.html", headers=_NO_CACHE_HEADERS)
 
     @app.get("/api/state")
     async def get_state(probe: bool = Query(default=False)) -> dict[str, Any]:
@@ -163,6 +178,38 @@ def _register_core_routes(
     @app.put("/api/settings")
     async def update_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         return await asyncio.to_thread(session.update_settings, payload)
+
+    @app.post("/api/tools/python-calc/probe")
+    async def probe_python_calc(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        exe = str(payload.get("python_executable") or "").strip()
+        raw_libs = payload.get("libraries")
+        libs = [str(x).strip() for x in raw_libs if str(x).strip()] if isinstance(raw_libs, list) else []
+        raw_custom = payload.get("custom_injections")
+        custom = raw_custom if isinstance(raw_custom, list) else []
+        return await asyncio.to_thread(
+            probe_python_environment,
+            python_executable=exe,
+            libraries=libs,
+            custom_injections=custom,
+        )
+
+    @app.post("/api/tools/python-calc/inspect-module")
+    async def inspect_python_calc_module(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        exe = str(payload.get("python_executable") or "").strip()
+        mod_name = str(payload.get("module") or "").strip()
+        query = str(payload.get("query") or "").strip()
+        raw_limit = payload.get("limit", 80)
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"limit 必须为整数: {exc}") from exc
+        return await asyncio.to_thread(
+            list_module_symbols,
+            mod_name,
+            python_executable=exe,
+            query=query,
+            limit=limit,
+        )
 
     @app.post("/api/ocr/backend")
     async def set_ocr_backend(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -524,7 +571,7 @@ def create_exam_app(
     app = FastAPI(title="tome exam", lifespan=_lifespan)
     app.state.shutdown_event = threading.Event()
     if _STATIC_DIR.is_dir():
-        app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+        app.mount("/static", NoCacheStaticFiles(directory=str(_STATIC_DIR)), name="static")
 
     async def _session_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
         http_exc = _handle_session_error(exc)

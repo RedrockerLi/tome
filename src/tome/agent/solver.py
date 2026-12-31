@@ -24,6 +24,7 @@ from tome.tools import (
     ToolRegistry,
     create_python_calc_tool,
     create_search_knowledge_tool,
+    normalize_custom_injections,
     resolve_enabled_libraries,
     should_enable_python_calc,
 )
@@ -141,7 +142,7 @@ class TomeSolver:
         tool_sources: list[dict[str, Any]],
         *,
         seen_chunk_ids: set[str] | None = None,
-    ) -> tuple[ToolRegistry, bool, list[str]]:
+    ) -> tuple[ToolRegistry, bool, list[str], list[dict[str, str]]]:
         registry = ToolRegistry()
         if self._tool_enabled("search_knowledge"):
             registry.register(
@@ -164,8 +165,19 @@ class TomeSolver:
                 parsed_q,
                 extra_keywords=extra_kw if isinstance(extra_kw, list) else None,
             )
+        python_executable = str(pc_cfg.get("python_executable") or "").strip()
         raw_libs = pc_cfg.get("libraries")
-        active_libs = resolve_enabled_libraries(raw_libs if isinstance(raw_libs, list) else None)
+        active_libs = resolve_enabled_libraries(
+            raw_libs if isinstance(raw_libs, list) else None,
+            check_installed=not bool(python_executable),
+        )
+        raw_custom = pc_cfg.get("custom_injections")
+        try:
+            custom_injections = normalize_custom_injections(
+                raw_custom if isinstance(raw_custom, list) else None
+            )
+        except ValueError:
+            custom_injections = []
         if python_calc_exposed:
             max_calls = int(pc_cfg.get("max_calls", 2))
             timeout_sec = float(pc_cfg.get("timeout_sec", 5.0))
@@ -178,9 +190,11 @@ class TomeSolver:
                     memory_limit_mb=memory_limit_mb,
                     max_output_chars=max_output_chars,
                     libraries=active_libs,
+                    custom_injections=custom_injections,
+                    python_executable=python_executable,
                 )
             )
-        return registry, python_calc_exposed, active_libs
+        return registry, python_calc_exposed, active_libs, custom_injections
 
     def _execute_tool_calls(
         self,
@@ -494,7 +508,7 @@ class TomeSolver:
 
         tool_sources: list[dict[str, Any]] = []
         seen_chunk_ids = {str(s["chunk_id"]) for s in prefetch_sources if s.get("chunk_id")}
-        registry, python_calc_exposed, active_libs = self._build_registry(
+        registry, python_calc_exposed, active_libs, custom_injections = self._build_registry(
             parsed_q, tool_sources, seen_chunk_ids=seen_chunk_ids
         )
         openai_tools = registry.openai_tools()
@@ -510,6 +524,7 @@ class TomeSolver:
                     registry.names(),
                     has_images=bool(image_paths),
                     python_calc_libraries=active_libs,
+                    python_calc_custom_injections=custom_injections,
                 ),
             },
             {"role": "user", "content": user_content},

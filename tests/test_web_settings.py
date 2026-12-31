@@ -109,11 +109,25 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
         assert body["models"]["profiles"]["qwen-text"]["api_key_configured"] is True
         assert body["models"]["profiles"]["qwen-emb"]["service"] == "embedding_local"
         assert body["tools"]["python_calc"]["enabled"] == "auto"
+        assert body["tools"]["python_calc"]["python_executable"] == ""
+        assert body["tools"]["python_calc"]["custom_injections"] == []
+        assert "python_calc_environments" in body
+        assert len(body["python_calc_environments"]) >= 1
         assert "python_calc_library_catalog" in body
         assert "python_calc_library_catalog" not in body["tools"]
         catalog_names = [item["name"] for item in body["python_calc_library_catalog"]]
         assert "numpy" in catalog_names
         assert "scipy" in catalog_names
+
+        # Static and index responses must disable browser caching so UI updates always show immediately.
+        r_index = client.get("/")
+        assert r_index.status_code == 200
+        assert "no-cache" in r_index.headers.get("cache-control", "").lower()
+        r_js = client.get("/static/settings.js")
+        assert r_js.status_code == 200
+        assert "no-cache" in r_js.headers.get("cache-control", "").lower()
+        assert "工具配置" in r_index.text
+        assert "renderToolsTab" in r_js.text
 
         # 2. Warm up solver once, then PUT partial updates across global & KB settings.
         assert client.post("/api/phase/switch-solver").status_code == 200
@@ -181,9 +195,67 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
         assert saved_prof["tools"]["python_calc"]["libraries"] == ["numpy", "sympy"]
         assert saved_prof["tools"]["python_calc"]["gate_extra_keywords"] == ["带宽", "FLOPS"]
 
-        # Reject invalid library name.
+        # Reject invalid library name, blacklisted custom injection, and nonexistent interpreter.
         r_bad = client.put("/api/settings", json={"tools": {"python_calc": {"libraries": ["nonexistent_lib"]}}})
         assert r_bad.status_code == 400
+        r_bad_inj = client.put(
+            "/api/settings",
+            json={"tools": {"python_calc": {"custom_injections": [{"kind": "module", "target": "os"}]}}},
+        )
+        assert r_bad_inj.status_code == 400
+        r_bad_exe = client.put(
+            "/api/settings",
+            json={"tools": {"python_calc": {"python_executable": "/nonexistent/python_xyz"}}},
+        )
+        assert r_bad_exe.status_code == 400
+
+        # Persist valid custom injection & verify probe + inspect-module endpoints.
+        r_inj = client.put(
+            "/api/settings",
+            json={
+                "tools": {
+                    "python_calc": {
+                        "custom_injections": [
+                            {"kind": "symbol", "target": "math.gcd", "alias": "my_gcd", "hint": "最大公约数"}
+                        ]
+                    }
+                }
+            },
+        )
+        assert r_inj.status_code == 200
+        saved_prof = yaml.safe_load(prof_path.read_text(encoding="utf-8"))
+        assert saved_prof["tools"]["python_calc"]["custom_injections"] == [
+            {"kind": "symbol", "target": "math.gcd", "alias": "my_gcd", "hint": "最大公约数"}
+        ]
+
+        r_probe = client.post(
+            "/api/tools/python-calc/probe",
+            json={
+                "python_executable": "",
+                "libraries": ["numpy"],
+                "custom_injections": [
+                    {"kind": "symbol", "target": "math.gcd", "alias": "my_gcd"},
+                    {"kind": "module", "target": "missing_pkg_12345"},
+                ],
+            },
+        )
+        assert r_probe.status_code == 200
+        probe_data = r_probe.json()
+        assert probe_data["python_version"]
+        assert [x["status"] for x in probe_data["custom_results"]] == ["ok", "missing_module"]
+
+        r_insp = client.post(
+            "/api/tools/python-calc/inspect-module",
+            json={"python_executable": "", "module": "math", "query": "gcd", "limit": 10},
+        )
+        assert r_insp.status_code == 200
+        assert any(s["name"] == "gcd" for s in r_insp.json()["symbols"])
+
+        r_insp_blk = client.post(
+            "/api/tools/python-calc/inspect-module",
+            json={"python_executable": "", "module": "os"},
+        )
+        assert r_insp_blk.status_code == 400
         assert saved_prof["agent"]["time_budget_sec"] == 150.0
         assert saved_prof["retrieval"]["prefetch_top_k"] == 10
 

@@ -17,6 +17,27 @@
     original: null,
     draft: null,
     extraBodyText: {}, // profileName -> raw JSON string
+    pyProbe: {
+      loading: false,
+      error: "",
+      python_executable: "",
+      python_version: "",
+      library_catalog: null,
+      custom_results: [],
+      hasProbed: false,
+    },
+    pyEnvCustomMode: false,
+    symbolBrowser: {
+      open: false,
+      module: "networkx",
+      query: "",
+      loading: false,
+      error: "",
+      version: "",
+      total: 0,
+      truncated: false,
+      symbols: [],
+    },
   };
 
   function deepClone(obj) {
@@ -52,6 +73,42 @@
     }
     const preferred = (data.models && data.models.solver_text) || "";
     ui.selectedProfile = profiles[preferred] ? preferred : Object.keys(profiles)[0] || "";
+
+    const pc = (data.tools && data.tools.python_calc) || {};
+    const curExe = String(pc.python_executable || "").trim();
+    const envs = Array.isArray(data.python_calc_environments) ? data.python_calc_environments : [];
+    const matchedEnv = envs.some((ev) => ev && ev.executable === curExe);
+    ui.pyEnvCustomMode = Boolean(curExe && !matchedEnv);
+
+    const serverProbe = data.python_calc_env_probe;
+    if (serverProbe && typeof serverProbe === "object") {
+      ui.pyProbe = {
+        loading: false,
+        error: serverProbe.error || "",
+        python_executable: serverProbe.python_executable || curExe,
+        python_version: serverProbe.python_version || "",
+        library_catalog:
+          Array.isArray(serverProbe.library_catalog) && serverProbe.library_catalog.length
+            ? serverProbe.library_catalog
+            : Array.isArray(data.python_calc_library_catalog)
+              ? data.python_calc_library_catalog
+              : null,
+        custom_results: Array.isArray(serverProbe.custom_results) ? serverProbe.custom_results : [],
+        hasProbed: !serverProbe.error,
+      };
+    } else {
+      ui.pyProbe = {
+        loading: false,
+        error: "",
+        python_executable: curExe,
+        python_version: "",
+        library_catalog: Array.isArray(data.python_calc_library_catalog)
+          ? data.python_calc_library_catalog
+          : null,
+        custom_results: [],
+        hasProbed: false,
+      };
+    }
   }
 
   function serviceNames() {
@@ -363,28 +420,78 @@
     `;
   }
 
-  function renderSolverKbTab() {
+  function activePyLibCatalog() {
+    const curExe = String(
+      (ui.draft && ui.draft.tools && ui.draft.tools.python_calc && ui.draft.tools.python_calc.python_executable) || ""
+    ).trim();
+    if (ui.pyProbe && Array.isArray(ui.pyProbe.library_catalog) && ui.pyProbe.python_executable === curExe) {
+      return ui.pyProbe.library_catalog;
+    }
+    return Array.isArray(ui.draft && ui.draft.python_calc_library_catalog)
+      ? ui.draft.python_calc_library_catalog
+      : [];
+  }
+
+  function renderToolsTab() {
     const d = ui.draft;
     const tools = d.tools || {};
     const sk = tools.search_knowledge || {};
     const pc = tools.python_calc || {};
-    const agent = d.agent || {};
-    const ret = d.retrieval || {};
+    if (!Array.isArray(pc.custom_injections)) pc.custom_injections = [];
+    const skEnabled = Boolean(sk.enabled);
+    const pcMode = pc.enabled === "auto" || pc.enabled === "always" ? pc.enabled : "off";
+    const pcDotState = pcMode === "always" ? "running" : pcMode === "auto" ? "starting" : "stopped";
+    const pcBadgeText =
+      pcMode === "always" ? "始终暴露" : pcMode === "auto" ? "自动按需门控" : "已关闭";
     const extraKwStr = Array.isArray(pc.gate_extra_keywords)
       ? pc.gate_extra_keywords.join(", ")
       : "";
+
+    const envs = Array.isArray(d.python_calc_environments) ? d.python_calc_environments : [];
+    const curExe = String(pc.python_executable || "").trim();
+    const matchedEnv = envs.some((ev) => ev && ev.executable === curExe);
+    const selectVal = ui.pyEnvCustomMode || (curExe && !matchedEnv) ? "__custom__" : curExe;
+    const envOptions = [
+      `<option value="" ${selectVal === "" ? "selected" : ""}>当前 tome 运行环境（默认）</option>`,
+      ...envs
+        .filter((ev) => ev && !ev.is_current)
+        .map(
+          (ev) =>
+            `<option value="${esc(ev.executable)}" ${selectVal === ev.executable ? "selected" : ""}>${esc(ev.label)} (${esc(ev.executable)})</option>`
+        ),
+      `<option value="__custom__" ${selectVal === "__custom__" ? "selected" : ""}>自定义解释器路径…</option>`,
+    ].join("");
+
+    let envStatusHtml = "";
+    if (ui.pyProbe.loading) {
+      envStatusHtml = `<span class="badge badge-neutral">正在探测环境…</span>`;
+    } else if (ui.pyProbe.error) {
+      envStatusHtml = `<span class="settings-lib-badge missing" title="${esc(ui.pyProbe.error)}">探测失败: ${esc(ui.pyProbe.error)}</span>`;
+    } else if (ui.pyProbe.hasProbed && ui.pyProbe.python_version) {
+      envStatusHtml = `<span class="settings-lib-badge ok" title="${esc(ui.pyProbe.python_executable)}">Python ${esc(ui.pyProbe.python_version)} · 已检验</span>`;
+    } else if (curExe) {
+      envStatusHtml = `<span class="settings-lib-badge pending">待检验</span>`;
+    }
+
     const selectedLibs = new Set(Array.isArray(pc.libraries) ? pc.libraries : []);
-    const libCatalog = Array.isArray(d.python_calc_library_catalog)
-      ? d.python_calc_library_catalog
-      : [];
+    const libCatalog = activePyLibCatalog();
+    const unprobedExternal = Boolean(curExe && !ui.pyProbe.hasProbed && !ui.pyProbe.error);
     const libItemsHtml = libCatalog
       .map((lib) => {
-        const installed = Boolean(lib.installed);
+        const installed = unprobedExternal ? true : Boolean(lib.installed);
         const checked = installed && selectedLibs.has(lib.name);
         const aliasText = Array.isArray(lib.aliases) && lib.aliases.length
           ? lib.aliases.join("/")
           : lib.name;
-        const badgeText = installed ? `v${lib.version || "installed"}` : "未安装";
+        const badgeClass = unprobedExternal ? "pending" : installed ? "ok" : "missing";
+        const badgeText = unprobedExternal
+          ? "待检验"
+          : installed
+            ? `v${lib.version || "installed"}`
+            : "未安装";
+        const apiHintHtml = lib.api_hint
+          ? `<div class="settings-hint mono">${esc(lib.api_hint)}</div>`
+          : "";
         return `
           <label class="settings-lib-item ${installed ? "" : "unavailable"}">
             <input type="checkbox"
@@ -396,73 +503,266 @@
               <div class="settings-lib-title">
                 <strong>${esc(lib.name)}</strong>
                 <span class="mono settings-lib-alias">${esc(aliasText)}</span>
-                <span class="settings-lib-badge ${installed ? "ok" : "missing"}">${esc(badgeText)}</span>
+                <span class="settings-lib-badge ${badgeClass}">${esc(badgeText)}</span>
               </div>
               <div class="settings-hint">${esc(lib.description || "")}</div>
+              ${apiHintHtml}
             </div>
           </label>
         `;
       })
       .join("");
 
+    const probeResultsByIdx = new Map();
+    for (const r of ui.pyProbe.custom_results || []) {
+      if (r && typeof r.index === "number") probeResultsByIdx.set(r.index, r);
+    }
+
+    const customRowsHtml = pc.custom_injections.length
+      ? pc.custom_injections
+          .map((item, idx) => {
+            const kind = item.kind === "symbol" ? "symbol" : "module";
+            const pr = probeResultsByIdx.get(idx);
+            let stClass = "pending";
+            let stLabel = "待检验";
+            let stDetail = "";
+            if (pr && pr.target === String(item.target || "").trim() && pr.kind === kind) {
+              stDetail = pr.detail || "";
+              if (pr.status === "ok") {
+                stClass = "ok";
+                stLabel = "✓ 可用";
+              } else if (pr.status === "blocked") {
+                stClass = "blocked";
+                stLabel = "⛔ 安全拦截";
+              } else if (pr.status === "missing_module") {
+                stClass = "missing";
+                stLabel = "✗ 模块缺失";
+              } else if (pr.status === "missing_symbol") {
+                stClass = "missing";
+                stLabel = "✗ 符号缺失";
+              } else {
+                stClass = "missing";
+                stLabel = "✗ 异常";
+              }
+            }
+            const targetPlaceholder =
+              kind === "symbol"
+                ? "如 networkx.immediate_dominators"
+                : "如 scipy.optimize 或 sympy.ntheory";
+            return `
+              <div class="injection-row" data-inj-idx="${idx}">
+                <div class="injection-row-main">
+                  <select data-inj-field="kind" data-inj-idx="${idx}">
+                    <option value="module" ${kind === "module" ? "selected" : ""}>模块</option>
+                    <option value="symbol" ${kind === "symbol" ? "selected" : ""}>函数/符号</option>
+                  </select>
+                  <input type="text" class="mono" data-inj-field="target" data-inj-idx="${idx}" value="${esc(item.target || "")}" placeholder="${esc(targetPlaceholder)}" />
+                  <input type="text" class="mono" data-inj-field="alias" data-inj-idx="${idx}" value="${esc(item.alias || "")}" placeholder="别名 (可选)" />
+                  <input type="text" data-inj-field="hint" data-inj-idx="${idx}" value="${esc(item.hint || "")}" placeholder="签名/用途提示 (同步给模型)" />
+                  <span class="settings-lib-badge injection-status ${stClass}" title="${esc(stDetail)}">${esc(stLabel)}</span>
+                  <button type="button" class="btn btn-danger btn-xs" data-inj-del="${idx}">删除</button>
+                </div>
+                ${stDetail ? `<div class="injection-detail ${stClass === "ok" ? "muted" : ""}">${esc(stDetail)}</div>` : ""}
+              </div>
+            `;
+          })
+          .join("")
+      : `<div class="settings-hint">尚未添加自定义注入项。点击「+ 添加模块」「+ 添加函数」或「浏览模块函数」从当前环境挑选。</div>`;
+
+    const sb = ui.symbolBrowser;
+    const quickMods = [
+      "math",
+      "statistics",
+      "itertools",
+      "numpy",
+      "numpy.linalg",
+      "sympy",
+      "networkx",
+      "scipy.optimize",
+      "scipy.stats",
+    ];
+    const quickModChips = quickMods
+      .map(
+        (m) =>
+          `<button type="button" class="btn btn-ghost btn-xs mono" data-sb-mod="${esc(m)}">${esc(m)}</button>`
+      )
+      .join("");
+    const sbRowsHtml = sb.loading
+      ? `<div class="settings-hint">正在读取模块导出符号…</div>`
+      : sb.error
+        ? `<div class="settings-hint" style="color: var(--danger);">${esc(sb.error)}</div>`
+        : sb.symbols.length
+          ? sb.symbols
+              .map((sym) => {
+                const fullTarget = `${sb.module}.${sym.name}`;
+                const alreadyAdded = pc.custom_injections.some(
+                  (it) => it && it.kind === "symbol" && it.target === fullTarget
+                );
+                return `
+                  <div class="sb-item">
+                    <div class="sb-item-meta">
+                      <div class="sb-item-title">
+                        <span class="settings-lib-badge pending">${esc(sym.kind)}</span>
+                        <span class="mono"><strong>${esc(sym.name)}</strong>${esc(sym.signature || "")}</span>
+                      </div>
+                      ${sym.doc ? `<div class="settings-hint">${esc(sym.doc)}</div>` : ""}
+                    </div>
+                    <button type="button" class="btn ${alreadyAdded ? "btn-ghost" : "btn-secondary"} btn-xs"
+                            data-sb-inject="${esc(sym.name)}"
+                            data-sb-sig="${esc(sym.signature || "")}"
+                            ${alreadyAdded ? "disabled" : ""}>${alreadyAdded ? "已添加" : "+ 注入"}</button>
+                  </div>
+                `;
+              })
+              .join("")
+          : `<div class="settings-hint">点击「查询」加载模块中的安全公开符号。</div>`;
+
+    const symbolBrowserHtml = sb.open
+      ? `
+        <div class="symbol-browser">
+          <div class="settings-toolbar-row">
+            <strong>浏览模块函数 / 符号</strong>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-sb-close">收起</button>
+          </div>
+          <div class="sb-chips">${quickModChips}</div>
+          <div class="sb-controls">
+            <input type="text" class="mono" id="sb-module-input" value="${esc(sb.module)}" placeholder="模块名，如 networkx 或 sympy.ntheory" />
+            <input type="text" id="sb-query-input" value="${esc(sb.query)}" placeholder="按名称筛选（可选，如 dom）" />
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-sb-query" ${sb.loading ? "disabled" : ""}>查询</button>
+          </div>
+          ${sb.version ? `<div class="settings-hint">模块 <code>${esc(sb.module)}</code> v${esc(sb.version)} · 共 ${sb.total} 项${sb.truncated ? "（已截断显示前 " + sb.symbols.length + " 项）" : ""}</div>` : ""}
+          <div class="sb-list">${sbRowsHtml}</div>
+        </div>
+      `
+      : "";
+
     return `
       <div class="settings-section">
         <div class="settings-section-head">
-          <h3>工具调用配置（当前知识库: ${esc(d.kb_name)}）</h3>
-          <span class="muted">写入 kb/${esc(d.kb_name)}/profile.yaml · 保存后立即热刷新</span>
+          <h3>工具配置（当前知识库: ${esc(d.kb_name)}）</h3>
+          <span class="muted">写入 kb/${esc(d.kb_name)}/profile.yaml · 与「本地服务」一致的卡片配置模型 · 保存后立即热刷新</span>
         </div>
-        <div class="settings-grid">
-          <div class="settings-field">
-            <label>知识库检索工具 (search_knowledge)</label>
-            <label class="settings-check">
-              <input type="checkbox" data-bind="tools.search_knowledge.enabled" ${sk.enabled ? "checked" : ""} />
-              <span>允许模型在推理中主动调用 search_knowledge</span>
-            </label>
+
+        <div class="tool-card">
+          <div class="service-card-head">
+            <div class="service-card-title">
+              <span class="svc-dot ${skEnabled ? "running" : "stopped"}"></span>
+              <span>知识库检索 (search_knowledge)</span>
+              <span class="badge ${skEnabled ? "badge-success" : "badge-neutral"}">${skEnabled ? "已启用" : "已关闭"}</span>
+            </div>
+            <div class="service-card-actions">
+              <select data-bind="tools.search_knowledge.enabled" data-type="bool" aria-label="知识库检索工具策略">
+                <option value="true" ${skEnabled ? "selected" : ""}>启用</option>
+                <option value="false" ${!skEnabled ? "selected" : ""}>关闭</option>
+              </select>
+            </div>
           </div>
-          <div class="settings-field">
-            <label>受控 Python 计算策略 (python_calc)</label>
-            <select data-bind="tools.python_calc.enabled">
-              <option value="off" ${pc.enabled === "off" ? "selected" : ""}>关闭 (off)</option>
-              <option value="auto" ${pc.enabled === "auto" ? "selected" : ""}>自动按需门控 (auto，推荐)</option>
-              <option value="always" ${pc.enabled === "always" ? "selected" : ""}>始终暴露 (always)</option>
-            </select>
+          <div class="settings-grid">
+            <div class="settings-field">
+              <label>检索默认返回条数 (default_top_k)</label>
+              <input type="number" min="1" max="50" step="1" data-bind="tools.search_knowledge.default_top_k" data-type="int" value="${esc(sk.default_top_k ?? 5)}" />
+            </div>
+            <div class="settings-field">
+              <label>检索最大返回条数 (max_top_k)</label>
+              <input type="number" min="1" max="50" step="1" data-bind="tools.search_knowledge.max_top_k" data-type="int" value="${esc(sk.max_top_k ?? 12)}" />
+            </div>
           </div>
-          <div class="settings-field">
-            <label>检索默认返回条数 (default_top_k)</label>
-            <input type="number" min="1" max="50" step="1" data-bind="tools.search_knowledge.default_top_k" data-type="int" value="${esc(sk.default_top_k ?? 5)}" />
+        </div>
+
+        <div class="tool-card">
+          <div class="service-card-head">
+            <div class="service-card-title">
+              <span class="svc-dot ${pcDotState}"></span>
+              <span>受控 Python 计算 (python_calc)</span>
+              <span class="badge ${pcMode === "off" ? "badge-neutral" : "badge-info"}">${esc(pcBadgeText)}</span>
+            </div>
+            <div class="service-card-actions">
+              <select data-bind="tools.python_calc.enabled" aria-label="受控 Python 计算策略">
+                <option value="off" ${pcMode === "off" ? "selected" : ""}>关闭 (off)</option>
+                <option value="auto" ${pcMode === "auto" ? "selected" : ""}>自动按需门控 (auto，推荐)</option>
+                <option value="always" ${pcMode === "always" ? "selected" : ""}>始终暴露 (always)</option>
+              </select>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-pycalc-probe" ${ui.pyProbe.loading ? "disabled" : ""}>${ui.pyProbe.loading ? "检验中…" : "检验环境与注入项"}</button>
+            </div>
           </div>
-          <div class="settings-field">
-            <label>检索最大返回条数 (max_top_k)</label>
-            <input type="number" min="1" max="50" step="1" data-bind="tools.search_knowledge.max_top_k" data-type="int" value="${esc(sk.max_top_k ?? 12)}" />
+
+          <div class="pycalc-subblock">
+            <div class="settings-toolbar-row">
+              <strong>Python 执行环境与沙箱配额</strong>
+              ${envStatusHtml}
+            </div>
+            <div class="settings-grid">
+              <div class="settings-field">
+                <label>选择执行环境</label>
+                <select id="pycalc-env-select">${envOptions}</select>
+              </div>
+              <div class="settings-field">
+                <label>解释器路径（留空 = 当前 tome 环境）</label>
+                <input type="text" class="mono" data-bind="tools.python_calc.python_executable" value="${esc(curExe)}" placeholder="留空使用当前 Python 环境，或输入解释器绝对路径" />
+              </div>
+            </div>
+            <div class="settings-grid">
+              <div class="settings-field">
+                <label>单题最多成功调用次数 (max_calls)</label>
+                <input type="number" min="1" max="20" step="1" data-bind="tools.python_calc.max_calls" data-type="int" value="${esc(pc.max_calls ?? 2)}" />
+              </div>
+              <div class="settings-field">
+                <label>单次超时秒数 (timeout_sec)</label>
+                <input type="number" min="1" max="30" step="0.5" data-bind="tools.python_calc.timeout_sec" data-type="float" value="${esc(pc.timeout_sec ?? 5.0)}" />
+              </div>
+              <div class="settings-field">
+                <label>子进程内存上限 MB (memory_limit_mb)</label>
+                <input type="number" min="256" max="4096" step="64" data-bind="tools.python_calc.memory_limit_mb" data-type="int" value="${esc(pc.memory_limit_mb ?? 1024)}" />
+              </div>
+              <div class="settings-field">
+                <label>单次输出字符上限 (max_output_chars)</label>
+                <input type="number" min="200" max="8000" step="100" data-bind="tools.python_calc.max_output_chars" data-type="int" value="${esc(pc.max_output_chars ?? 2000)}" />
+              </div>
+              <div class="settings-field span-2">
+                <label>自动门控额外触发词（逗号分隔，可留空）</label>
+                <input type="text" data-bind-csv="tools.python_calc.gate_extra_keywords" value="${esc(extraKwStr)}" placeholder="例如: 带宽, 吞吐量, FLOPS" />
+              </div>
+            </div>
           </div>
-          <div class="settings-field">
-            <label>Python 计算单题最多调用次数 (max_calls)</label>
-            <input type="number" min="1" max="20" step="1" data-bind="tools.python_calc.max_calls" data-type="int" value="${esc(pc.max_calls ?? 2)}" />
-          </div>
-          <div class="settings-field">
-            <label>单次超时秒数 (timeout_sec)</label>
-            <input type="number" min="1" max="30" step="0.5" data-bind="tools.python_calc.timeout_sec" data-type="float" value="${esc(pc.timeout_sec ?? 5.0)}" />
-          </div>
-          <div class="settings-field">
-            <label>子进程内存上限 MB (memory_limit_mb)</label>
-            <input type="number" min="256" max="4096" step="64" data-bind="tools.python_calc.memory_limit_mb" data-type="int" value="${esc(pc.memory_limit_mb ?? 1024)}" />
-          </div>
-          <div class="settings-field">
-            <label>单次输出字符上限 (max_output_chars)</label>
-            <input type="number" min="200" max="8000" step="100" data-bind="tools.python_calc.max_output_chars" data-type="int" value="${esc(pc.max_output_chars ?? 2000)}" />
-          </div>
-          <div class="settings-field span-2">
-            <label>预注入第三方计算库（禁止 import，仅预注入勾选项并动态同步到工具定义与提示词）</label>
+
+          <div class="pycalc-subblock">
+            <div class="settings-toolbar-row">
+              <strong>基础计算库（快速选择）</strong>
+              <div class="pycalc-preset-bar">
+                <button type="button" class="btn btn-ghost btn-xs" data-pylib-preset="stdlib">仅标准库</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-pylib-preset="core">数理常用</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-pylib-preset="all">全选已安装</button>
+              </div>
+            </div>
             <div class="settings-lib-grid">${libItemsHtml}</div>
-            <div class="settings-hint">未安装的库可通过 <code>pip install -e ".[compute]"</code> 安装后刷新设置页启用。标准库（math/fractions/decimal/statistics/itertools/struct 等）与 IEEE binary32/位运算 helper 始终预注入。</div>
+            <div class="settings-hint">标准库（math/fractions/decimal/statistics/itertools/struct 等）与 IEEE binary32/位运算 helper 始终预注入；代码内仅允许白名单内预注入模块/符号的 import。</div>
           </div>
-          <div class="settings-field span-2">
-            <label>自动门控额外触发词（逗号分隔，可留空）</label>
-            <input type="text" data-bind-csv="tools.python_calc.gate_extra_keywords" value="${esc(extraKwStr)}" placeholder="例如: 带宽, 吞吐量, FLOPS" />
+
+          <div class="pycalc-subblock">
+            <div class="settings-toolbar-row">
+              <strong>自定义注入（模块 / 函数）</strong>
+              <div class="settings-toolbar-group">
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-inj-add-module">+ 添加模块</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-inj-add-symbol">+ 添加函数</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-sb-toggle">${sb.open ? "收起符号浏览" : "浏览模块函数"}</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-inj-probe" ${ui.pyProbe.loading ? "disabled" : ""}>检验全部</button>
+              </div>
+            </div>
+            <div class="settings-hint">所有自定义注入项仍受安全门控保护：禁止系统/网络/I/O/反射模块黑名单、禁止 dunder 与 read_/write_ 属性，并在独立子进程资源限额与 audit hook 下执行。</div>
+            ${symbolBrowserHtml}
+            <div class="injection-list">${customRowsHtml}</div>
           </div>
         </div>
       </div>
+    `;
+  }
 
+  function renderSolverKbTab() {
+    const d = ui.draft;
+    const agent = d.agent || {};
+    const ret = d.retrieval || {};
+
+    return `
       <div class="settings-section">
         <div class="settings-section-head">
           <h3>解题 Agent 预算与提示词（当前知识库: ${esc(d.kb_name)}）</h3>
@@ -618,6 +918,7 @@
     const body = $("settings-body");
     if (ui.tab === "models") body.innerHTML = renderModelsTab();
     else if (ui.tab === "services") body.innerHTML = renderServicesTab();
+    else if (ui.tab === "tools") body.innerHTML = renderToolsTab();
     else if (ui.tab === "solver_kb") body.innerHTML = renderSolverKbTab();
     else if (ui.tab === "general") body.innerHTML = renderGeneralTab();
 
@@ -640,6 +941,7 @@
   function parseInputValue(el) {
     if (el.type === "checkbox") return Boolean(el.checked);
     const dtype = el.dataset.type;
+    if (dtype === "bool") return el.value === "true";
     if (dtype === "int") {
       const n = parseInt(el.value, 10);
       return Number.isNaN(n) ? el.value : n;
@@ -661,10 +963,66 @@
       return;
     }
 
+    if (target.id === "pycalc-env-select") {
+      const val = target.value;
+      if (val === "__custom__") {
+        ui.pyEnvCustomMode = true;
+      } else {
+        ui.pyEnvCustomMode = false;
+        setByPath(ui.draft, "tools.python_calc.python_executable", val);
+        ui.pyProbe = {
+          loading: false,
+          error: "",
+          python_executable: val,
+          python_version: "",
+          library_catalog: val ? null : (Array.isArray(ui.draft.python_calc_library_catalog) ? ui.draft.python_calc_library_catalog : null),
+          custom_results: [],
+          hasProbed: false,
+        };
+        markDirty();
+      }
+      renderBody();
+      return;
+    }
+
+    if (target.id === "sb-module-input") {
+      ui.symbolBrowser.module = target.value;
+      return;
+    }
+    if (target.id === "sb-query-input") {
+      ui.symbolBrowser.query = target.value;
+      return;
+    }
+
+    if (target.dataset.injField !== undefined && target.dataset.injIdx !== undefined) {
+      const idx = parseInt(target.dataset.injIdx, 10);
+      const field = target.dataset.injField;
+      const list = ui.draft.tools && ui.draft.tools.python_calc && ui.draft.tools.python_calc.custom_injections;
+      if (Array.isArray(list) && list[idx]) {
+        list[idx][field] = target.value;
+        markDirty();
+        if (field === "kind") renderBody();
+      }
+      return;
+    }
+
     if (target.dataset.bind) {
       setByPath(ui.draft, target.dataset.bind, parseInputValue(target));
       markDirty();
-      if (target.dataset.bind.startsWith("models.")) renderBody();
+      if (target.dataset.bind === "tools.python_calc.python_executable") {
+        ui.pyProbe.hasProbed = false;
+        ui.pyProbe.error = "";
+        ui.pyProbe.python_version = "";
+        ui.pyProbe.custom_results = [];
+        return;
+      }
+      if (
+        target.dataset.bind.startsWith("models.") ||
+        target.dataset.bind === "tools.search_knowledge.enabled" ||
+        target.dataset.bind === "tools.python_calc.enabled"
+      ) {
+        renderBody();
+      }
       return;
     }
 
@@ -774,10 +1132,181 @@
     renderBody();
   }
 
+  async function runPyCalcProbe() {
+    if (!ui.draft || ui.pyProbe.loading) return;
+    const pc = (ui.draft.tools && ui.draft.tools.python_calc) || {};
+    ui.pyProbe.loading = true;
+    ui.pyProbe.error = "";
+    setStatus("正在检验 Python 执行环境与注入项…", "dirty");
+    renderBody();
+    try {
+      const resp = await wb().api("POST", "/api/tools/python-calc/probe", {
+        python_executable: pc.python_executable || "",
+        libraries: Array.isArray(pc.libraries) ? pc.libraries : [],
+        custom_injections: Array.isArray(pc.custom_injections) ? pc.custom_injections : [],
+      });
+      ui.pyProbe = {
+        loading: false,
+        error: "",
+        python_executable: resp.python_executable || pc.python_executable || "",
+        python_version: resp.python_version || "",
+        library_catalog: Array.isArray(resp.library_catalog) ? resp.library_catalog : null,
+        custom_results: Array.isArray(resp.custom_results) ? resp.custom_results : [],
+        hasProbed: true,
+      };
+      const results = ui.pyProbe.custom_results;
+      const badCount = results.filter((r) => r && r.status !== "ok").length;
+      if (badCount > 0) {
+        setStatus(`环境探测完成（Python ${resp.python_version || "?"}），有 ${badCount} 个自定义注入项未通过检验`, "error");
+      } else {
+        setStatus(`环境探测通过（Python ${resp.python_version || "?"}），所有注入项可用`, "ok");
+      }
+    } catch (err) {
+      ui.pyProbe.loading = false;
+      ui.pyProbe.hasProbed = false;
+      ui.pyProbe.error = err.message;
+      setStatus(`环境探测失败: ${err.message}`, "error");
+    } finally {
+      renderBody();
+    }
+  }
+
+  async function runSymbolBrowserQuery() {
+    if (!ui.draft || ui.symbolBrowser.loading) return;
+    const modName = String(ui.symbolBrowser.module || "").trim();
+    if (!modName) {
+      ui.symbolBrowser.error = "请输入模块名，如 networkx 或 numpy.linalg";
+      renderBody();
+      return;
+    }
+    const pc = (ui.draft.tools && ui.draft.tools.python_calc) || {};
+    ui.symbolBrowser.loading = true;
+    ui.symbolBrowser.error = "";
+    renderBody();
+    try {
+      const resp = await wb().api("POST", "/api/tools/python-calc/inspect-module", {
+        python_executable: pc.python_executable || "",
+        module: modName,
+        query: String(ui.symbolBrowser.query || "").trim(),
+        limit: 80,
+      });
+      ui.symbolBrowser.module = resp.module || modName;
+      ui.symbolBrowser.version = resp.version || "";
+      ui.symbolBrowser.total = Number(resp.total || 0);
+      ui.symbolBrowser.truncated = Boolean(resp.truncated);
+      ui.symbolBrowser.symbols = Array.isArray(resp.symbols) ? resp.symbols : [];
+    } catch (err) {
+      ui.symbolBrowser.symbols = [];
+      ui.symbolBrowser.version = "";
+      ui.symbolBrowser.total = 0;
+      ui.symbolBrowser.truncated = false;
+      ui.symbolBrowser.error = err.message;
+    } finally {
+      ui.symbolBrowser.loading = false;
+      renderBody();
+    }
+  }
+
   async function handleBodyClick(e) {
     if (!ui.draft) return;
     const btn = e.target.closest("button");
     if (!btn) return;
+
+    if (btn.id === "btn-pycalc-probe" || btn.id === "btn-inj-probe") {
+      await runPyCalcProbe();
+      return;
+    }
+
+    if (btn.dataset.pylibPreset) {
+      const preset = btn.dataset.pylibPreset;
+      const catalog = activePyLibCatalog();
+      const installedNames = catalog
+        .filter((item) => item && (Boolean(item.installed) || (ui.draft.tools.python_calc.python_executable && !ui.pyProbe.hasProbed)))
+        .map((item) => item.name);
+      let next = [];
+      if (preset === "stdlib") {
+        next = [];
+      } else if (preset === "core") {
+        const core = new Set(["numpy", "sympy", "mpmath"]);
+        next = installedNames.filter((n) => core.has(n));
+      } else if (preset === "all") {
+        next = installedNames;
+      }
+      setByPath(ui.draft, "tools.python_calc.libraries", next);
+      markDirty();
+      renderBody();
+      return;
+    }
+
+    if (btn.id === "btn-inj-add-module" || btn.id === "btn-inj-add-symbol") {
+      const pc = ui.draft.tools.python_calc;
+      if (!Array.isArray(pc.custom_injections)) pc.custom_injections = [];
+      pc.custom_injections.push({
+        kind: btn.id === "btn-inj-add-symbol" ? "symbol" : "module",
+        target: "",
+        alias: "",
+        hint: "",
+      });
+      markDirty();
+      renderBody();
+      return;
+    }
+
+    if (btn.dataset.injDel !== undefined) {
+      const idx = parseInt(btn.dataset.injDel, 10);
+      const pc = ui.draft.tools.python_calc;
+      if (Array.isArray(pc.custom_injections) && idx >= 0 && idx < pc.custom_injections.length) {
+        pc.custom_injections.splice(idx, 1);
+        ui.pyProbe.custom_results = [];
+        markDirty();
+        renderBody();
+      }
+      return;
+    }
+
+    if (btn.id === "btn-sb-toggle") {
+      ui.symbolBrowser.open = !ui.symbolBrowser.open;
+      renderBody();
+      if (ui.symbolBrowser.open && !ui.symbolBrowser.symbols.length && !ui.symbolBrowser.error) {
+        await runSymbolBrowserQuery();
+      }
+      return;
+    }
+    if (btn.id === "btn-sb-close") {
+      ui.symbolBrowser.open = false;
+      renderBody();
+      return;
+    }
+    if (btn.dataset.sbMod) {
+      ui.symbolBrowser.module = btn.dataset.sbMod;
+      ui.symbolBrowser.query = "";
+      await runSymbolBrowserQuery();
+      return;
+    }
+    if (btn.id === "btn-sb-query") {
+      await runSymbolBrowserQuery();
+      return;
+    }
+    if (btn.dataset.sbInject) {
+      const symName = btn.dataset.sbInject;
+      const sig = btn.dataset.sbSig || "";
+      const modName = String(ui.symbolBrowser.module || "").trim();
+      const target = `${modName}.${symName}`;
+      const pc = ui.draft.tools.python_calc;
+      if (!Array.isArray(pc.custom_injections)) pc.custom_injections = [];
+      if (!pc.custom_injections.some((it) => it && it.kind === "symbol" && it.target === target)) {
+        pc.custom_injections.push({
+          kind: "symbol",
+          target,
+          alias: symName,
+          hint: sig ? `${symName}${sig}` : "",
+        });
+        markDirty();
+        setStatus(`已添加函数注入: ${symName} (${target})`, "dirty");
+        renderBody();
+      }
+      return;
+    }
 
     if (btn.id === "btn-prof-add-chat") {
       addProfile("chat");
@@ -902,6 +1431,12 @@
         }
       }
       delete pval.api_key_configured;
+    }
+
+    if (payload.tools && payload.tools.python_calc && Array.isArray(payload.tools.python_calc.custom_injections)) {
+      payload.tools.python_calc.custom_injections = payload.tools.python_calc.custom_injections.filter(
+        (it) => it && String(it.target || "").trim()
+      );
     }
 
     return {

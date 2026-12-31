@@ -12,24 +12,32 @@ from tome.ocr.preprocess import prepare_image
 from tome.tools.python_calc import resolve_enabled_libraries
 
 _LIBRARY_PROMPT_CAPABILITIES: dict[str, tuple[str, str]] = {
-    "numpy": ("np", "矩阵/线性代数、float16/float32 数值模拟与访存索引计算"),
-    "sympy": ("sp", "符号推导、解方程/方程组、微积分与逻辑真值表"),
-    "mpmath": ("mp", "任意精度浮点计算"),
-    "networkx": ("nx", "图论算法与控制流支配/后支配分析"),
-    "scipy": ("scipy", "线性规划/数值优化、概率分布与统计检验"),
+    "numpy": ("np", "矩阵/线性代数、float16/float32 数值模拟与访存索引计算（如 `np.array`/`np.linalg.solve`）"),
+    "sympy": ("sp", "符号推导、解方程/方程组、微积分与逻辑真值表（如 `sp.symbols`/`sp.solve`/`sp.diff`）"),
+    "mpmath": ("mp", "任意精度浮点计算（如 `mp.mp.dps`/`mp.findroot`）"),
+    "networkx": (
+        "nx",
+        "图论算法与控制流支配分析（如 `nx.DiGraph`/`nx.immediate_dominators(G, start)`/`nx.dominance_frontiers(G, start)`，无 `dominance_tree`）",
+    ),
+    "scipy": ("scipy", "线性规划/数值优化、概率分布与统计检验（如 `scipy.optimize`/`scipy.stats`）"),
 }
 
 
 def _build_python_calc_prompt_hint(
     kb_profile: KBProfile,
     python_calc_libraries: Sequence[str] | None,
+    python_calc_custom_injections: Sequence[dict[str, Any]] | None = None,
 ) -> str:
+    pc_cfg = kb_profile.tools.get("python_calc")
+    has_custom_exe = isinstance(pc_cfg, dict) and bool(str(pc_cfg.get("python_executable") or "").strip())
     if python_calc_libraries is not None:
-        active_libs = resolve_enabled_libraries(python_calc_libraries)
+        active_libs = resolve_enabled_libraries(python_calc_libraries, check_installed=not has_custom_exe)
     else:
-        pc_cfg = kb_profile.tools.get("python_calc")
         raw_libs = pc_cfg.get("libraries") if isinstance(pc_cfg, dict) else None
-        active_libs = resolve_enabled_libraries(raw_libs if isinstance(raw_libs, list) else None)
+        active_libs = resolve_enabled_libraries(
+            raw_libs if isinstance(raw_libs, list) else None,
+            check_installed=not has_custom_exe,
+        )
 
     lib_parts: list[str] = []
     for name in active_libs:
@@ -43,12 +51,33 @@ def _build_python_calc_prompt_hint(
     else:
         lib_clause = "（当前未启用第三方科学计算库，仅含标准库与内置 helper）"
 
+    raw_custom = (
+        python_calc_custom_injections
+        if python_calc_custom_injections is not None
+        else (pc_cfg.get("custom_injections") if isinstance(pc_cfg, dict) else None)
+    )
+    custom_parts: list[str] = []
+    if isinstance(raw_custom, Sequence) and not isinstance(raw_custom, (str, bytes)):
+        for item in raw_custom:
+            if not isinstance(item, dict) or not str(item.get("target") or "").strip():
+                continue
+            target = str(item["target"]).strip()
+            alias = str(item.get("alias") or "").strip() or target.rsplit(".", 1)[-1]
+            hint = str(item.get("hint") or "").strip()
+            label = f"`{alias}`←`{target}`" if alias != target else f"`{target}`"
+            if hint:
+                label = f"{label}（{hint}）"
+            custom_parts.append(label)
+    custom_clause = ("，以及自定义注入 " + "、".join(custom_parts)) if custom_parts else ""
+    direct_example = "G = nx.DiGraph()" if "networkx" in active_libs else "x = sqrt(2)"
+
     return (
         "涉及逐次 IEEE binary32 浮点舍入（`fadd_rn`/`fmul_rn`/`f32`/`ulp32`）、位掩码统计（`popc`/`ffs`）、"
         "循环/访存/warp 模拟、大数或多位小数单位换算以及多步数值推导时，可调用 `python_calc` 一次性编写简洁的标准 Python 3 脚本验证；"
-        "`python_calc` 严禁写 `import` / `from ... import`，所有模块与函数已预注入全局作用域（含 `math`/`Fraction`/`Decimal`/`struct` 等标准库、"
+        f"所有允许的模块与函数已预注入全局作用域，直接调用即可（例如 `{direct_example}`；含 `math`/`Fraction`/`Decimal`/`struct` 等标准库、"
         "`f32`/`popc`/`ffs` 等 helper"
-        f"{lib_clause}）；幂用 `**`、异或用 `^`，用 `print(...)` 或末尾表达式输出结果；"
+        f"{lib_clause}{custom_clause}）；仅允许白名单内预注入模块/符号的 `import`，其余外部/系统 `import` 会被拦截；"
+        "幂用 `**`、异或用 `^`，用 `print(...)` 或末尾表达式输出结果；"
         "简单口算（两位数四则运算、常见 2 的幂整除）不要调用 `python_calc`"
     )
 
@@ -60,6 +89,7 @@ def build_system_prompt(
     *,
     has_images: bool = False,
     python_calc_libraries: Sequence[str] | None = None,
+    python_calc_custom_injections: Sequence[dict[str, Any]] | None = None,
 ) -> str:
     domain = kb_profile.domain or kb_profile.name
     tool_hint = ""
@@ -68,7 +98,13 @@ def build_system_prompt(
         if "search_knowledge" in enabled_tools:
             parts.append("参考资料不足或需核对特定概念、公式、条款或选项细节时，可调用 `search_knowledge` 补充检索")
         if "python_calc" in enabled_tools:
-            parts.append(_build_python_calc_prompt_hint(kb_profile, python_calc_libraries))
+            parts.append(
+                _build_python_calc_prompt_hint(
+                    kb_profile,
+                    python_calc_libraries,
+                    python_calc_custom_injections,
+                )
+            )
         if parts:
             tool_hint = "；".join(parts) + "。"
     image_hint = (

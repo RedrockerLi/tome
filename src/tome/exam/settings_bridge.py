@@ -22,7 +22,14 @@ from tome.config import (
     update_yaml_sections,
 )
 
-from tome.tools.python_calc import SUPPORTED_LIBRARIES, get_library_catalog
+from tome.tools.python_calc import (
+    SUPPORTED_LIBRARIES,
+    discover_python_environments,
+    get_library_catalog,
+    normalize_custom_injections,
+    probe_python_environment,
+    validate_python_executable,
+)
 
 if TYPE_CHECKING:
     from .session import ExamSession
@@ -88,6 +95,30 @@ class SettingsBridge:
             gcfg = s.global_cfg
             kb = s.kb_profile
 
+            tools_out = self._serialize_tools(kb)
+            pc_out = tools_out["python_calc"]
+            configured_exe = str(pc_out.get("python_executable") or "").strip()
+            env_probe: dict[str, Any] | None = None
+            lib_catalog = [dict(item) for item in get_library_catalog()]
+            if configured_exe:
+                try:
+                    env_probe = probe_python_environment(
+                        python_executable=configured_exe,
+                        libraries=pc_out.get("libraries") or [],
+                        custom_injections=pc_out.get("custom_injections") or [],
+                        timeout_sec=8.0,
+                    )
+                    if isinstance(env_probe.get("library_catalog"), list):
+                        lib_catalog = env_probe["library_catalog"]
+                except Exception as exc:
+                    env_probe = {
+                        "error": str(exc),
+                        "python_executable": configured_exe,
+                        "python_version": "",
+                        "library_catalog": [],
+                        "custom_results": [],
+                    }
+
             out = {
                 "config_path": str(gcfg.config_path) if gcfg is not None else "",
                 "kb_profile_path": str(kb.profile_path),
@@ -106,8 +137,10 @@ class SettingsBridge:
                     "auto_switch_after_ocr": bool(s.exam_cfg.auto_switch_after_ocr),
                     "concurrency": int(s.exam_cfg.concurrency),
                 },
-                "tools": self._serialize_tools(kb),
-                "python_calc_library_catalog": [dict(item) for item in get_library_catalog()],
+                "tools": tools_out,
+                "python_calc_environments": discover_python_environments(),
+                "python_calc_library_catalog": lib_catalog,
+                "python_calc_env_probe": env_probe,
                 "agent": self._serialize_agent(kb),
                 "retrieval": self._serialize_retrieval(kb),
             }
@@ -226,6 +259,28 @@ class SettingsBridge:
             if isinstance(raw_libs, list)
             else default_libs
         )
+        raw_custom = pc_cfg.get("custom_injections")
+        custom_out: list[dict[str, str]] = []
+        if isinstance(raw_custom, list):
+            for entry in raw_custom:
+                if not isinstance(entry, dict):
+                    continue
+                target = str(entry.get("target") or "").strip()
+                if not target:
+                    continue
+                kind = str(entry.get("kind") or "module").strip().lower()
+                if kind not in ("module", "symbol"):
+                    kind = "module"
+                alias = str(entry.get("alias") or "").strip() or target.rsplit(".", 1)[-1]
+                hint = str(entry.get("hint") or "").strip()
+                custom_out.append(
+                    {
+                        "kind": kind,
+                        "target": target,
+                        "alias": alias,
+                        "hint": hint,
+                    }
+                )
         return {
             "search_knowledge": {
                 "enabled": normalize_tool_mode(sk_cfg.get("enabled", True)) != "off",
@@ -238,7 +293,9 @@ class SettingsBridge:
                 "timeout_sec": float(pc_cfg.get("timeout_sec", 5.0)),
                 "memory_limit_mb": int(pc_cfg.get("memory_limit_mb", 1024)),
                 "max_output_chars": int(pc_cfg.get("max_output_chars", 2000)),
+                "python_executable": str(pc_cfg.get("python_executable") or "").strip(),
                 "libraries": libs_out,
+                "custom_injections": custom_out,
                 "gate_extra_keywords": [
                     str(x) for x in (pc_cfg.get("gate_extra_keywords") or []) if str(x).strip()
                 ],
@@ -524,6 +581,8 @@ class SettingsBridge:
                 pc_patch["max_output_chars"] = _require_int_range(
                     pc["max_output_chars"], "python_calc.max_output_chars", min_val=200, max_val=8000
                 )
+            if "python_executable" in pc:
+                pc_patch["python_executable"] = validate_python_executable(pc["python_executable"])
             if "libraries" in pc:
                 raw_libs = pc["libraries"]
                 if not isinstance(raw_libs, list):
@@ -540,6 +599,8 @@ class SettingsBridge:
                         )
                     selected.add(name)
                 pc_patch["libraries"] = [lib.name for lib in SUPPORTED_LIBRARIES if lib.name in selected]
+            if "custom_injections" in pc:
+                pc_patch["custom_injections"] = normalize_custom_injections(pc["custom_injections"])
             if "gate_extra_keywords" in pc:
                 kws = pc["gate_extra_keywords"]
                 if isinstance(kws, str):

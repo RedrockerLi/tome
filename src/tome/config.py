@@ -48,7 +48,9 @@ DEFAULT_TOOLS: dict[str, Any] = {
         "timeout_sec": 5.0,
         "memory_limit_mb": 1024,
         "max_output_chars": 2000,
+        "python_executable": "",
         "libraries": ["numpy", "sympy", "mpmath", "networkx"],
+        "custom_injections": [],
         "gate_extra_keywords": [],
     },
 }

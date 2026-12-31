@@ -14,10 +14,15 @@ from tome.tools.knowledge import create_search_knowledge_tool
 from tome.tools.python_calc import (
     create_python_calc_tool,
     detect_available_libraries,
+    list_module_symbols,
+    normalize_custom_injections,
+    probe_python_environment,
     run_python_calc,
     should_enable_python_calc,
     validate_python_code,
+    validate_python_executable,
 )
+import sys
 from tome.tools.registry import ToolRegistry, ToolSpec
 
 
@@ -157,14 +162,14 @@ def test_python_calc_dynamic_tool_schema_and_prompt(tmp_path) -> None:
     q = parse_question("Compute 1+1.\nA. 2\nB. 3")
 
     tool_np = create_python_calc_tool(libraries=["numpy"])
-    assert "DISABLED" in tool_np.description
+    assert "whitelisted pre-injected modules/symbols are permitted" in tool_np.description
     assert "np/numpy" in tool_np.description
     assert "sp/sympy" not in tool_np.description
     assert "nx/networkx" not in tool_np.description
-    assert "NO import statements" in tool_np.parameters["properties"]["code"]["description"]
+    assert "non-whitelisted/system modules are blocked" in tool_np.parameters["properties"]["code"]["description"]
 
     prompt_np = build_system_prompt(profile, q, ["python_calc"], python_calc_libraries=["numpy"])
-    assert "严禁写 `import`" in prompt_np
+    assert "仅允许白名单内预注入模块/符号的 `import`" in prompt_np
     assert "`np`" in prompt_np
     assert "`sp`" not in prompt_np
     assert "`nx`" not in prompt_np
@@ -184,9 +189,13 @@ def test_python_calc_dynamic_tool_schema_and_prompt(tmp_path) -> None:
 @pytest.mark.parametrize(
     "bad_code",
     [
-        "import math",
         "import os",
-        "from math import sqrt",
+        "import sys",
+        "import subprocess",
+        "from os import path",
+        "from re import sys",
+        "from math import *",
+        "from . import something",
         "import numpy as np",
         "().__class__.__bases__[0].__subclasses__()",
         "(lambda: 0).__globals__",
@@ -204,20 +213,108 @@ def test_python_calc_dynamic_tool_schema_and_prompt(tmp_path) -> None:
 )
 def test_python_calc_blocks_imports_and_escapes(bad_code: str) -> None:
     with pytest.raises(ValueError):
-        validate_python_code(bad_code, enabled_libraries=["numpy", "networkx"])
+        validate_python_code(bad_code, enabled_libraries=["networkx"])
 
 
-def test_python_calc_import_error_lists_preinjected_globals() -> None:
+def test_python_calc_whitelist_imports_and_error_lists_globals() -> None:
+    # Whitelisted imports bind directly to pre-injected globals without exposing __import__.
+    assert run_python_calc("import math\nmath.sqrt(16)", libraries=[])["result"] == 4.0
+    assert run_python_calc("from math import sqrt as s\ns(25)", libraries=[])["result"] == 5.0
+    if "networkx" in detect_available_libraries():
+        res = run_python_calc(
+            "import networkx as nx\n"
+            "G = nx.DiGraph([('E', 'B1'), ('B1', 'B2'), ('B2', 'B3'), ('B2', 'B4'), ('B3', 'B2'), ('B4', 'B6')])\n"
+            "idom = nx.immediate_dominators(G, 'E')\n"
+            "idom['B6']",
+            libraries=["networkx"],
+        )
+        assert res["result"] == "B4"
+        res2 = run_python_calc(
+            "from networkx import immediate_dominators\n"
+            "G = nx.DiGraph([('E', 'B1'), ('B1', 'B2')])\n"
+            "immediate_dominators(G, 'E')['B2']",
+            libraries=["networkx"],
+        )
+        assert res2["result"] == "B1"
+
+    # Unenabled module import still fails and lists pre-injected globals.
     with pytest.raises(ValueError, match="Import statements are disabled") as exc_info:
-        validate_python_code("import numpy as np\nnp.array([1])", enabled_libraries=["numpy"])
+        validate_python_code("import numpy as np\nnp.array([1])", enabled_libraries=[])
     msg = str(exc_info.value)
-    assert "np/numpy" in msg
     assert "fadd_rn" in msg
+
+    # Sneaky submodule re-export of blocked stdlib module is blocked at runtime too.
+    with pytest.raises(ValueError):
+        run_python_calc("from json import os", libraries=[])
 
     # 1-arg type(x) works; 3-arg dynamic class creation is blocked at runtime.
     assert run_python_calc("type(42)", libraries=[])["result"] == "<class 'int'>"
     with pytest.raises(ValueError, match="Dynamic type creation is disabled"):
         run_python_calc("type('Evil', (), {})", libraries=[])
+
+
+def test_python_calc_custom_injections_probe_and_inspect() -> None:
+    custom = [
+        {"kind": "symbol", "target": "statistics.harmonic_mean", "alias": "hmean", "hint": "hmean(data)"},
+        {"kind": "module", "target": "colorsys", "alias": "cs", "hint": "RGB/HSV 转换"},
+    ]
+    norm = normalize_custom_injections(custom)
+    assert len(norm) == 2
+
+    res = run_python_calc(
+        "round(hmean([40, 60]), 2), round(cs.rgb_to_hsv(1, 0, 0)[0], 2)",
+        libraries=[],
+        custom_injections=norm,
+        python_executable=sys.executable,
+    )
+    assert res["result"] == [48.0, 0.0]
+
+    # Whitelisted `from` for explicitly injected custom symbol works.
+    res_from = run_python_calc(
+        "from statistics import harmonic_mean\nround(harmonic_mean([40, 60]), 2)",
+        libraries=[],
+        custom_injections=norm,
+    )
+    assert res_from["result"] == 48.0
+
+    # Blacklisted custom injections and invalid executable are rejected.
+    with pytest.raises(ValueError):
+        normalize_custom_injections([{"kind": "module", "target": "os"}])
+    with pytest.raises(ValueError):
+        normalize_custom_injections([{"kind": "symbol", "target": "subprocess.Popen"}])
+    with pytest.raises(ValueError):
+        normalize_custom_injections([{"kind": "symbol", "target": "pickle.loads"}])
+    with pytest.raises(ValueError):
+        normalize_custom_injections([{"kind": "symbol", "target": "math.__loader__"}])
+    with pytest.raises(ValueError):
+        validate_python_executable("/nonexistent/path/to/python")
+
+    # Tool description and system prompt include custom injections and key API hints.
+    tool = create_python_calc_tool(libraries=["networkx"], custom_injections=norm)
+    assert "hmean" in tool.description
+    assert "immediate_dominators" in tool.description
+    assert "dominance_tree" in tool.description
+
+    # Probe reports ok / missing_module / missing_symbol / blocked accurately.
+    probe = probe_python_environment(
+        python_executable=sys.executable,
+        libraries=["numpy"],
+        custom_injections=[
+            {"kind": "symbol", "target": "math.gcd", "alias": "g"},
+            {"kind": "module", "target": "definitely_no_such_pkg_xyz", "alias": "nope"},
+            {"kind": "symbol", "target": "math.no_such_fn_xyz", "alias": "badfn"},
+            {"kind": "module", "target": "os", "alias": "os_mod"},
+        ],
+    )
+    assert probe["python_version"]
+    statuses = [r["status"] for r in probe["custom_results"]]
+    assert statuses == ["ok", "missing_module", "missing_symbol", "blocked"]
+
+    # Module symbol browser returns public symbols and rejects blocked modules.
+    sym_res = list_module_symbols("math", python_executable=sys.executable, query="gcd", limit=20)
+    assert any(s["name"] == "gcd" for s in sym_res["symbols"])
+    with pytest.raises(ValueError):
+        list_module_symbols("os", python_executable=sys.executable)
 
 
 def test_python_calc_timeout_memory_and_truncation() -> None:
@@ -243,10 +340,10 @@ def test_python_calc_quota_separation() -> None:
     reg = ToolRegistry()
     reg.register(create_python_calc_tool(max_calls=2, libraries=[]))
 
-    # Validation / import / runtime failures must NOT exhaust success quota.
-    out_imp, ok_imp = reg.execute("python_calc", json.dumps({"code": "import math\nmath.sqrt(4)"}))
+    # Validation / unenabled import / runtime failures must NOT exhaust success quota.
+    out_imp, ok_imp = reg.execute("python_calc", json.dumps({"code": "import os\nos.listdir('.')"}))
     assert ok_imp is False
-    assert "Import statements are disabled" in json.loads(out_imp)["error"]
+    assert "disabled" in json.loads(out_imp)["error"]
 
     out_div, ok_div = reg.execute("python_calc", json.dumps({"code": "1 / 0"}))
     assert ok_div is False

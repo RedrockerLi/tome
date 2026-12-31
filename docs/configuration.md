@@ -224,7 +224,9 @@ tools:
     timeout_sec: 5.0
     memory_limit_mb: 1024
     max_output_chars: 2000
+    python_executable: ""
     libraries: [numpy, sympy, mpmath, networkx]
+    custom_injections: []
     gate_extra_keywords: []
 
 retrieval:
@@ -288,7 +290,9 @@ synonyms:
 | `tools.python_calc.timeout_sec` | float | `5.0` | 单次子进程执行硬超时秒数（`1.0`–`30.0`） |
 | `tools.python_calc.memory_limit_mb` | int | `1024` | 子进程 `RLIMIT_AS` 内存上限 MB（`256`–`4096`） |
 | `tools.python_calc.max_output_chars` | int | `2000` | 单次输出字符截断上限（`200`–`8000`） |
-| `tools.python_calc.libraries` | string[] | `["numpy", "sympy", "mpmath", "networkx"]` | 预注入的第三方计算库列表（支持 `numpy`/`sympy`/`mpmath`/`networkx`/`scipy`，仅注入已安装项） |
+| `tools.python_calc.python_executable` | string | `""` | 执行沙箱子进程的 Python 解释器路径；留空使用当前 `tome` 运行环境 |
+| `tools.python_calc.libraries` | string[] | `["numpy", "sympy", "mpmath", "networkx"]` | 预注入的第三方计算库列表（支持 `numpy`/`sympy`/`mpmath`/`networkx`/`scipy`） |
+| `tools.python_calc.custom_injections` | object[] | `[]` | 自定义预注入模块/函数列表，每项为 `{kind: "module"\|"symbol", target, alias, hint}`；保存与执行时均强制通过危险模块黑名单与标识符校验 |
 | `tools.python_calc.gate_extra_keywords` | string[] | `[]` | `auto` 门控模式下该学科的额外触发关键词 |
 
 #### `retrieval`
