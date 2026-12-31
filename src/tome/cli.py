@@ -522,7 +522,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=2.0,
         help="Base exponential backoff seconds before retrying retryable errors.",
     )
-    p_bench.add_argument("--resume", default=None, help="Resume an existing run directory.")
+    p_bench.add_argument(
+        "--resume",
+        default=None,
+        help="Resume an existing run directory, or create a new run in this directory if not present.",
+    )
     p_bench.add_argument("--dry-run", action="store_true")
     p_bench.add_argument(
         "--stream",
@@ -551,7 +555,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_exam.add_argument("--embedding", default=None, help="Embedding model profile name from config.yaml.")
     p_exam.add_argument("--host", default=None, help="Bind host (default from config.yaml, 127.0.0.1).")
     p_exam.add_argument("--port", type=int, default=None, help="Bind port (default from config.yaml, 8765).")
-    p_exam.add_argument("--resume", default=None, help="Resume an existing runs/exam_<...> session directory.")
+    p_exam.add_argument(
+        "--resume",
+        default=None,
+        help="Resume an existing session directory, or create a new session in this directory if not present.",
+    )
     p_exam.add_argument("--no-browser", action="store_true", help="Do not auto-open browser on startup.")
     p_exam.add_argument(
         "--stream",

@@ -46,7 +46,7 @@ tome exam --kb gpu_exam
 tome exam --kb gpu_exam --ocr cpu --llm qwen4-text --port 8765 --no-browser
 tome exam --kb gpu_exam --time-budget 180 --wrapup-reserve 35
 
-# 从历史会话目录断点续跑
+# 从指定会话目录恢复（若目录或 session.json 不存在则在此目录自动新建会话）
 tome exam --kb gpu_exam --resume runs/exam_gpu_exam_20261229_150000
 ```
 
@@ -67,10 +67,12 @@ runs/exam_gpu_exam_20261229_150000/
 └── logs/            # 各托管本地服务输出日志（service_<name>.log）
 ```
 
-通过 `--resume` 恢复会话时：
-- 所有已上传图片与 PDF 页面元数据、裁图、共享材料、编辑内容及已完成答案原样加载；
-- 上次中断时处于 `ocr_running` 的页面自动回退为 `queued_ocr`；
-- 处于 `solving` 的题目自动回退为 `queued`，启动推理后继续消费。
+通过 `--resume <dir>` 指定会话目录时：
+- 若 `<dir>/session.json` 不存在（目录未创建或尚无状态文件），自动创建目录并在该目录初始化新会话；
+- 若 `<dir>/session.json` 已存在，则恢复该会话：
+  - 所有已上传图片与 PDF 页面元数据、裁图、共享材料、编辑内容及已完成答案原样加载；
+  - 上次中断时处于 `ocr_running` 的页面自动回退为 `queued_ocr`；
+  - 处于 `solving` 的题目自动回退为 `queued`，启动推理后继续消费。
 
 ---
 

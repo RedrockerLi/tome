@@ -10,7 +10,7 @@ import pytest
 
 from tests.helpers import FakeServiceManager, make_kb_profile, make_png_bytes, wait_until
 from tome.benchmark.schema import load_benchmark
-from tome.config import ExamConfig
+from tome.config import ExamConfig, GlobalConfig
 from tome.exam import ExamSession, ExamStore
 from tome.models import ChatUsage, SolveResult
 from tome.ocr import DraftBlock, PageDraft, split_page_text
@@ -1763,3 +1763,63 @@ def test_reocr_rebuilds_full_and_protected_window_stream(tmp_path: Path) -> None
         )
     finally:
         session.close()
+
+
+def test_from_config_resume_creates_missing_or_empty_dir_and_resumes_existing(tmp_path: Path) -> None:
+    kb = _make_kb_profile(tmp_path)
+    gcfg = GlobalConfig(
+        root=tmp_path,
+        config_path=tmp_path / "config.yaml",
+        models={
+            "solver_text": "test_llm",
+            "vision": "test_llm",
+            "embedding": "",
+            "profiles": {
+                "test_llm": {
+                    "base_url": "http://127.0.0.1:9999/v1",
+                    "model": "test-model",
+                }
+            },
+        },
+        ocr={"default_backend": "cpu", "max_image_side": 2048, "cpu_engine": "rapidocr"},
+        kb_root=tmp_path / "kb",
+        runs_dir=tmp_path / "runs",
+    )
+
+    # Case 1: missing nested directory is auto-created as a new session.
+    target_dir = tmp_path / "runs" / "gpu_exam_with_kb"
+    assert not target_dir.exists()
+    s1 = ExamSession.from_config(global_cfg=gcfg, kb_profile=kb, resume_dir=target_dir)
+    try:
+        assert target_dir.is_dir()
+        assert (target_dir / "session.json").is_file()
+        events1 = [ev["event"] for ev in s1.get_event_log_tail(lines=50)]
+        assert "session_started" in events1
+        assert "session_resumed" not in events1
+        created = s1.create_item(text="1. Test?\nA. 1\nB. 2\nC. 3\nD. 4")
+        created_id = created["id"]
+    finally:
+        s1.close()
+
+    # Case 2: existing directory with session.json resumes persisted state.
+    s2 = ExamSession.from_config(global_cfg=gcfg, kb_profile=kb, resume_dir=target_dir)
+    try:
+        snap2 = s2.snapshot()
+        assert created_id in snap2["items"]
+        assert "Test?" in snap2["items"][created_id]["text"]
+        events2 = [ev["event"] for ev in s2.get_event_log_tail(lines=50)]
+        assert "session_resumed" in events2
+    finally:
+        s2.close()
+
+    # Case 3: existing empty directory without session.json initializes a new session.
+    empty_dir = tmp_path / "runs" / "empty_session"
+    empty_dir.mkdir(parents=True)
+    s3 = ExamSession.from_config(global_cfg=gcfg, kb_profile=kb, resume_dir=empty_dir)
+    try:
+        assert (empty_dir / "session.json").is_file()
+        events3 = [ev["event"] for ev in s3.get_event_log_tail(lines=50)]
+        assert "session_started" in events3
+        assert "session_resumed" not in events3
+    finally:
+        s3.close()

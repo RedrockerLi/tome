@@ -80,7 +80,7 @@ tome bench --kb gpu_exam \
 | `--concurrency` | 并发线程数 | `1` |
 | `--max-retries` | 仅对 `retryable_error` 自动重试的最大次数 | `2` |
 | `--retry-backoff` | 重试 `retryable_error` 前的指数退避基数（秒，上限 `30.0`） | `2.0` |
-| `--resume` | 指定已有运行目录断点续跑，跳过已完成项，自动重跑 `retryable_error` 并覆盖 `results.jsonl` 中对应的旧错误行 | 无 |
+| `--resume` | 指定运行目录断点续跑（若目录不存在则自动创建并按新任务启动）；跳过已完成项，自动重跑 `retryable_error` 并覆盖 `results.jsonl` 中对应的旧错误行 | 无 |
 | `--dry-run` | 仅校验环境与题库，不执行求解 | `false` |
 | `--stream` / `--no-stream` | 是否启用 SSE 流式响应 | `true` |
 | `--time-budget` | 覆盖 `agent.time_budget_sec`（单题软预算，单位秒，`0` 为关闭） | `profile.yaml` 配置 |

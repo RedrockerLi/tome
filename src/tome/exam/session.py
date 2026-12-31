@@ -169,14 +169,12 @@ class ExamSession:
         ocr_cfg = resolve_ocr_config(global_cfg, backend_override=ocr_backend_override)
         specs = resolve_service_specs(global_cfg)
 
-        resumed = resume_dir is not None
         session_dir = (
             Path(resume_dir).resolve()
             if resume_dir is not None
             else create_session_dir(global_cfg.runs_dir, kb_profile.name)
         )
-        if resumed and not (session_dir / "session.json").is_file():
-            raise FileNotFoundError(f"未找到可恢复的考场会话状态: {session_dir / 'session.json'}")
+        resumed = resume_dir is not None and (session_dir / "session.json").is_file()
 
         store = ExamStore(session_dir)
         session_ref: list[ExamSession] = []
