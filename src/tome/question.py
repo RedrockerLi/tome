@@ -12,13 +12,6 @@ from tome.models import ParsedOption, ParsedQuestion
 _LEADING_CHOICE_TAG = re.compile(
     r"^\s*[（(\[【]\s*(?:单选题?|多选题?|不定项(?:选择题?)?|单项选择|多项选择)\s*[）)\]】]\s*"
 )
-_NEGATIVE_RE = re.compile(
-    r"不正确|错误的|选错项|不准确|不适用|不对的是|不可能|不一致的是|有误的是|以外|"
-    r"哪一项为假|不包含|错误项|哪.{0,6}错误|不成立|不属于|不符合|不恰当|有误|"
-    r"不合适|不包括|不合理|有问题|哪.{0,4}不能|"
-    r"\b(?:false|incorrect|except|wrong|invalid|not\s+(?:(?:a|an)\s+)?(?:true|correct|valid|appropriate))\b",
-    re.IGNORECASE,
-)
 
 _OPT_TOKEN = r"(?:\(([A-Ha-h])\)|\[([A-Ha-h])\]|([A-Ha-h])[.、:：．)\]])[ \t]*"
 _OPT_ROWS = re.compile(r"^[ \t]*" + _OPT_TOKEN, re.MULTILINE)
@@ -135,7 +128,6 @@ def parse_question(raw_text: str) -> ParsedQuestion:
                 stem=stem,
                 options=options,
                 is_choice=True,
-                select_false=bool(_NEGATIVE_RE.search(stem)),
             )
 
     return ParsedQuestion(
@@ -143,7 +135,6 @@ def parse_question(raw_text: str) -> ParsedQuestion:
         stem=strip_choice_tag(text),
         options=[],
         is_choice=False,
-        select_false=False,
     )
 
 
@@ -335,11 +326,11 @@ def _extract_votes(text: str, labels: str) -> dict[str, bool | None]:
 def normalize_choice_answer(
     raw_text: str,
     labels: str,
-    select_false: bool = False,
 ) -> tuple[str, str, str]:
     """Normalize a choice response.
 
-    Prefers a trailing structured JSON block (`{"judgments": {...}, "answer": "..."}`),
+    Prefers a trailing structured JSON block (`{"judgments": {...}, "answer": "..."}`)
+    where `true` means the option should be selected regardless of positive/negative phrasing,
     falling back gracefully to legacy `最终答案 <字母>` parsing.
     Returns (formatted_answer, canonical_pick_letters, warning_or_error).
     """
@@ -348,15 +339,12 @@ def normalize_choice_answer(
         # Remove any redundant legacy `最终答案 ...` line directly above the JSON block.
         clean_body, _ = _split_final_answer(json_body)
         ans_letters, ans_valid, judgments = _parse_json_choice_payload(json_obj, labels)
-        wanted = "".join(ch for ch in labels if judgments.get(ch) == (not select_false))
+        wanted = "".join(ch for ch in labels if judgments.get(ch) is True)
         complete = len(judgments) == len(labels) and len(labels) > 0
 
         if ans_valid:
             warning = ""
-            if judgments and any(
-                (ch in ans_letters) != (val != select_false)
-                for ch, val in judgments.items()
-            ):
+            if judgments and any((ch in ans_letters) != val for ch, val in judgments.items()):
                 hint = wanted if complete else "不完整"
                 prose_votes = _extract_votes(clean_body, labels)
                 prose_complete = (
@@ -364,10 +352,9 @@ def normalize_choice_answer(
                     and len(labels) > 0
                     and None not in prose_votes.values()
                 )
-                prose_wanted = "".join(
-                    ch for ch in labels if prose_votes.get(ch) == (not select_false)
-                )
-                if prose_complete and prose_wanted == ans_letters:
+                prose_true = "".join(ch for ch in labels if prose_votes.get(ch) is True)
+                prose_false = "".join(ch for ch in labels if prose_votes.get(ch) is False)
+                if prose_complete and ans_letters in (prose_true, prose_false):
                     warning = (
                         f"JSON 中 answer({ans_letters}) 与逐项 judgments({hint}) 不一致"
                         "（正文逐项分析与 answer 一致），建议复核"
@@ -396,19 +383,16 @@ def normalize_choice_answer(
     if None in votes.values():
         return body, "", "同一选项出现相反判断"
 
-    wanted = "".join(ch for ch in labels if votes.get(ch) == (not select_false))
-    complete = len(votes) == len(labels) and len(labels) > 0
-    note = ""
-    if complete and wanted and wanted != letters:
-        note = "（末行与逐项判断不一致，已按完整逐项判断整理）"
-        letters = wanted
-
     if not letters or any(ch not in labels for ch in letters):
         return body, "", "未得到明确的有效选项"
 
     canonical = "".join(ch for ch in labels if ch in letters)
-    if any((ch in canonical) != (val != select_false) for ch, val in votes.items()):
-        return body, "", "选项与解释中的判断冲突"
+    complete = len(votes) == len(labels) and len(labels) > 0
+    if complete:
+        votes_true = "".join(ch for ch in labels if votes.get(ch) is True)
+        votes_false = "".join(ch for ch in labels if votes.get(ch) is False)
+        if canonical not in (votes_true, votes_false):
+            return body, "", "选项与解释中的判断冲突"
 
-    formatted = "\n".join(x for x in (body, note, f"最终答案 {canonical}") if x)
+    formatted = "\n".join(x for x in (body, f"最终答案 {canonical}") if x)
     return formatted, canonical, ""

@@ -110,7 +110,6 @@ class ParsedQuestion:
     stem: str
     options: list[ParsedOption] = field(default_factory=list)
     is_choice: bool = False
-    select_false: bool = False
 
     @property
     def labels(self) -> str:

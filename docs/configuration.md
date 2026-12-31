@@ -308,8 +308,8 @@ synonyms:
 | `agent.max_tool_rounds` | int | `4` | 允许工具调用的最大轮次；超限后发起 1 次无工具收尾调用 |
 | `agent.time_budget_sec` | float | `200.0` | 单题总时间预算（秒）；`<= 0` 或 `null` 时关闭预算控制 |
 | `agent.wrapup_reserve_sec` | float | `40.0` | 为收尾抢答预留的时间（秒）；Phase 1 软预算为 `max(0, time_budget_sec - wrapup_reserve_sec)`，进入 Phase 2 后不设硬截止 |
-| `agent.choice_system_prompt` | string | `""` | 自定义选择题系统提示词（留空使用内置模板） |
-| `agent.open_system_prompt` | string | `""` | 自定义非选择题系统提示词（留空使用内置模板） |
+| `agent.choice_system_prompt` | string | `""` | 附加到内置选择题系统提示词的学科补充要求（不覆盖核心数据边界、工具插槽与尾随 JSON 规范） |
+| `agent.open_system_prompt` | string | `""` | 附加到内置非选择题系统提示词的学科补充要求（不覆盖核心数据边界、工具插槽与作答规范） |
 | `synonyms` | list | `[]` | 可选同义词组列表，支持字符串数组或空格分隔字符串，仅用于查询扩展 |
 | `ocr_replacements` | list | `[]` | 可选学科 OCR 笔误替换表（每项为 `{from: "...", to: "..."}` 或二元列表），仅作用于该知识库的考场 OCR 输出 |
 

@@ -12,14 +12,13 @@
 ### 选择题识别规则
 - 自动剥离开头题型标记（如 `（单选题）`、`[多选]`、`(不定项)`）；
 - 识别末尾连续选项 `A`–`H`（支持 `A.`、`A、`、`A:`、`(A)`、`[A]` 等多行或行内格式）；
-- 自动检测反向题干（如「不正确」「错误的是」「不属于」「不符合」「false」「incorrect」「except」等）；
-- **所有选择题统一按不定项选择处理**（提示词不透露正确答案数量，要求逐项判断并选全）。
+- **所有选择题统一按不定项选择处理**，由模型自行识别正向/反向设问；末尾 JSON 中 `true` 始终表示应入选、`false` 表示不选，`answer` 与所有 `true` 项严格一致。
 
 ### 答案规范化
-选择题模型输出通过 `normalize_choice_answer()` 处理：
-1. 优先解析回答末尾的独立 JSON 代码块（`{"judgments": {"A": true, ...}, "answer": "AC"}`），校验 `answer` 合法性并与逐项 `judgments` 交叉核对；若 `answer` 缺失但 `judgments` 完整，按完整逐项判断推导出规范答案；若两者冲突，保留提取结果并写入人工复核提示；
-2. 未附带末尾 JSON 代码块时，回退至末行 `最终答案 <字母>`（兼容 `答案：`、`正确选项：` 与纯字母末行）及正文逐项判断正则提取；
-3. 若所有选项均给出唯一正文判断且与末行冲突，按完整逐项判断纠正并附提示；若同一选项自相矛盾、选项与正文判断冲突或未提取出有效字母，则清空 `pick` 并写入 `warning`（Benchmark 中记为 `unparsed_pick`）。
+选择题模型输出通过 `normalize_choice_answer(raw_text, labels)` 处理：
+1. 优先解析回答末尾的独立 JSON 代码块（`{"judgments": {"A": true, ...}, "answer": "AC"}`），其中 `true` 表示应入选；校验 `answer` 合法性并与逐项 `judgments` 交叉核对；若 `answer` 缺失但 `judgments` 完整，按值为 `true` 的项推导出规范答案；若两者冲突，保留提取结果并写入人工复核提示（同时交叉核对正文逐项判断是否与 `answer` 一致）；
+2. 未附带末尾 JSON 代码块时，回退至末行 `最终答案 <字母>`（兼容 `答案：`、`正确选项：` 与纯字母末行）；若正文逐项判断完整且既不匹配 `true` 集合也不匹配 `false` 集合，则清空 `pick` 并报冲突警告；
+3. 若同一选项自相矛盾或未提取出有效字母，则清空 `pick` 并写入 `warning`（Benchmark 中记为 `unparsed_pick`）。
 
 ---
 
@@ -71,7 +70,7 @@
   - **白名单 `import` 容错绑定**：AST 层仅允许引用当前已预注入模块/符号（常驻标准库、已启用基础库、自定义注入项）的 `import` / `from ... import ...`，并改写为对预加载对象字典的只读查找；不暴露 `__import__`，拒绝相对导入、通配符导入以及任意未授权/系统模块导入。
   - **始终预注入标准库与别名**：`math`、`cmath`、`fractions`、`decimal`、`statistics`、`itertools`、`functools`、`collections`、`heapq`、`bisect`、`operator`、`struct`、`re`、`json`，以及 `pi`、`e`、`ceil`、`floor`、`sqrt`、`log`、`log2`、`log10`、`gcd`、`lcm`、`comb`、`perm`、`Fraction`、`Decimal`、`Counter` 等直出名称。
   - **始终预注入领域 helper**：IEEE binary32 舍入（`f32`、`fadd_rn`、`fsub_rn`、`fmul_rn`、`fdiv_rn`、`fma_rn`、`ulp32`）与位运算（`popc`、`ffs`、`bit_and`、`bit_or`、`bit_xor`、`shl`、`shr`）。
-  - **按设置预注入第三方库与自定义项**：仅预注入 `tools.python_calc.libraries` 中启用的库（`numpy` → `np`/`numpy`，`sympy` → `sp`/`sympy`，`mpmath` → `mp`/`mpmath`，`networkx` → `nx`/`networkx`，`scipy` → `scipy` 及其常用子模块）与 `custom_injections` 中的模块/函数，并在工具描述与系统提示词中同步关键 API 提示（如 `nx.immediate_dominators`/`nx.dominance_frontiers`）与自定义别名提示。
+  - **按设置预注入第三方库与自定义项**：仅预注入 `tools.python_calc.libraries` 中启用的库（`numpy` → `np`/`numpy`，`sympy` → `sp`/`sympy`，`mpmath` → `mp`/`mpmath`，`networkx` → `nx`/`networkx`，`scipy` → `scipy` 及其常用子模块）与 `custom_injections` 中的模块/函数，并在工具描述与 `ToolSpec.prompt_hint` 中同步关键库/自定义别名提示（系统提示词仅从 `ToolRegistry.prompt_hints()` 动态汇总，不硬编码工具详情）。
   - **四层隔离**：危险模块硬黑名单、静态 AST 拦截 dunder 反射/危险内置/I/O 属性/非白名单导入、受限 `__builtins__`（禁 `open`/`exec`/`eval`/`getattr` 等）、加载预注入项后立即挂载 `sys.addaudithook` 阻断进程派生/网络/写入与越界读文件，配合 `RLIMIT_AS`/`RLIMIT_CPU`/`RLIMIT_FSIZE=0` 及进程组超时强杀；通过独立 POSIX 管道传回 JSON 结果（支持 `print(...)`、末尾表达式与 `result = ...`）。
 
 ---
@@ -96,11 +95,12 @@ registry.register(
             "required": ["arg"],
         },
         handler=lambda arg: {"output": arg},
+        prompt_hint="Optional short hint injected into the system prompt's tool section.",
     )
 )
 ```
 
-`registry.execute(name, arguments_json)` 捕获参数 JSON 错误与处理器异常，始终返回合法 JSON 字符串，不会中断推理循环。
+`ToolRegistry.prompt_hints()` 收集所有已注册工具的非空 `prompt_hint`，由 `build_system_prompt()` 动态插入 `【可用工具】` 段落；未设置 `prompt_hint` 的工具仍通过 OpenAI tool schema 和通用工具引导生效。`registry.execute(name, arguments_json)` 捕获参数 JSON 错误与处理器异常，始终返回合法 JSON 字符串，不会中断推理循环。
 
 ---
 

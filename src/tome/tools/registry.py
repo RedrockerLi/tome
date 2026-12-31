@@ -13,6 +13,7 @@ class ToolSpec:
     description: str
     parameters: dict[str, Any]
     handler: Callable[..., Any]
+    prompt_hint: str = ""
 
     def to_openai_dict(self) -> dict[str, Any]:
         return {
@@ -39,6 +40,9 @@ class ToolRegistry:
 
     def openai_tools(self) -> list[dict[str, Any]]:
         return [spec.to_openai_dict() for spec in self._tools.values()]
+
+    def prompt_hints(self) -> list[str]:
+        return [spec.prompt_hint.strip() for spec in self._tools.values() if spec.prompt_hint.strip()]
 
     def execute(self, name: str, arguments_json: str) -> tuple[str, bool]:
         """Execute a registered tool and return (json_string_result, ok_flag)."""

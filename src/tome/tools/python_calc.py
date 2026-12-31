@@ -41,7 +41,7 @@ SUPPORTED_LIBRARIES: tuple[LibrarySpec, ...] = (
     LibrarySpec(
         name="numpy",
         aliases=("np", "numpy"),
-        description="矩阵/线性代数、float16/float32 位宽模拟、广播、FFT、访存索引模拟",
+        description="矩阵/线性代数、数值数组、定宽浮点（float16/float32）与 FFT 计算",
         api_hint="np.array, np.linalg.det/inv/eig/solve, np.float16/np.float32, np.fft.fft",
     ),
     LibrarySpec(
@@ -59,9 +59,9 @@ SUPPORTED_LIBRARIES: tuple[LibrarySpec, ...] = (
     LibrarySpec(
         name="networkx",
         aliases=("nx", "networkx"),
-        description="最短路、最小生成树、拓扑排序、最大流、控制流支配/后支配分析",
+        description="有向/无向图建模、最短路、最小生成树、拓扑排序、最大流与支配关系分析",
         api_hint=(
-            "nx.DiGraph, nx.shortest_path, nx.minimum_spanning_tree, nx.topological_sort, "
+            "nx.DiGraph, nx.Graph, nx.shortest_path, nx.minimum_spanning_tree, nx.topological_sort, "
             "nx.maximum_flow, nx.immediate_dominators(G, start), nx.dominance_frontiers(G, start)（无 dominance_tree）"
         ),
     ),
@@ -911,7 +911,7 @@ def _build_tool_description(
     custom_section = (
         f"\n- Custom pre-injected modules/functions: {custom_str}." if custom_str else ""
     )
-    example = "G = nx.DiGraph(); ..." if "networkx" in active_libs else "x = sqrt(2); print(x)"
+    example = "x = sqrt(2); print(x)"
 
     return (
         "Execute standard Python 3 code in an isolated, controlled computation sandbox "
@@ -928,6 +928,47 @@ def _build_tool_description(
         "Use `print(...)`, end with an expression, or assign `result = ...` to return output. "
         "Combine checks into one concise script when possible; trivial one-step arithmetic does not need a call. "
         "Failed validation/runtime calls do not consume the successful call quota."
+    )
+
+
+def _build_prompt_hint(
+    active_libs: Sequence[str],
+    custom_injections: Sequence[dict[str, Any]] | None = None,
+) -> str:
+    lib_aliases: list[str] = []
+    for name in active_libs:
+        spec = _LIBRARY_BY_NAME.get(name)
+        if spec and spec.aliases:
+            lib_aliases.append(f"`{spec.aliases[0]}`")
+    custom_aliases: list[str] = []
+    for item in custom_injections or ():
+        if not isinstance(item, dict):
+            continue
+        alias = str(item.get("alias") or "").strip()
+        if not alias:
+            target = str(item.get("target") or "").strip()
+            if target:
+                alias = target.rsplit(".", 1)[-1]
+        if alias:
+            custom_aliases.append(f"`{alias}`")
+
+    extra_parts: list[str] = []
+    if lib_aliases:
+        extra_parts.append("第三方库 " + "/".join(lib_aliases))
+    if custom_aliases:
+        extra_parts.append("自定义注入 " + "、".join(custom_aliases))
+
+    if extra_parts:
+        extras = "与".join(extra_parts)
+        return (
+            "涉及数值计算、符号推导、方程求解、图论分析或代码执行验证时，"
+            "优先调用 `python_calc` 编写简洁 Python 3 脚本验证结果"
+            f"（已预注入常用标准库、内置辅助函数及{extras}，直接调用且仅允许白名单 import，详见工具说明）。"
+        )
+    return (
+        "涉及数值计算、符号推导、方程求解、图论分析或代码执行验证时，"
+        "优先调用 `python_calc` 编写简洁 Python 3 脚本验证结果"
+        "（已预注入常用标准库与内置辅助函数，当前未启用第三方科学计算库；直接调用且仅允许白名单 import，详见工具说明）。"
     )
 
 
@@ -1021,4 +1062,5 @@ def create_python_calc_tool(
             "required": ["code"],
         },
         handler=_handler,
+        prompt_hint=_build_prompt_hint(active_libs, norm_injections),
     )

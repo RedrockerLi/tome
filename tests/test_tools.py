@@ -163,29 +163,79 @@ def test_python_calc_dynamic_tool_schema_and_prompt(tmp_path) -> None:
     tool_np = create_python_calc_tool(libraries=["numpy"])
     assert "whitelisted pre-injected modules/symbols are permitted" in tool_np.description
     assert "np/numpy" in tool_np.description
+    assert "访存索引" not in tool_np.description
+    assert "控制流支配" not in tool_np.description
     assert "sp/sympy" not in tool_np.description
     assert "nx/networkx" not in tool_np.description
     assert "non-whitelisted/system modules are blocked" in tool_np.parameters["properties"]["code"]["description"]
     assert "trivial one-step arithmetic" in tool_np.description
+    assert "第三方库 `np`" in tool_np.prompt_hint
+    assert "`sp`" not in tool_np.prompt_hint
+    assert "`nx`" not in tool_np.prompt_hint
 
-    prompt_np = build_system_prompt(profile, q, ["python_calc"], python_calc_libraries=["numpy"])
-    assert "仅允许白名单内预注入模块/符号的 `import`" in prompt_np
+    reg_np = ToolRegistry()
+    reg_np.register(tool_np)
+    prompt_np = build_system_prompt(profile, q, reg_np.prompt_hints(), has_tools=True)
+    assert "【可用工具】" in prompt_np
+    assert "仅允许白名单 import" in prompt_np
     assert "优先调用 `python_calc`" in prompt_np
     assert "简单口算" not in prompt_np
     assert "`np`" in prompt_np
     assert "`sp`" not in prompt_np
     assert "`nx`" not in prompt_np
 
+    # Custom injections appear dynamically in prompt_hint and system prompt.
+    tool_custom = create_python_calc_tool(
+        libraries=["numpy"],
+        custom_injections=[{"kind": "symbol", "target": "statistics.harmonic_mean", "alias": "hmean"}],
+    )
+    assert "自定义注入 `hmean`" in tool_custom.prompt_hint
+    assert "第三方库 `np`" in tool_custom.prompt_hint
+
     # When user disables all third-party libraries, neither schema nor prompt mentions them.
     tool_none = create_python_calc_tool(libraries=[])
     assert "none enabled" in tool_none.description
     assert "np/numpy" not in tool_none.description
     assert "sp/sympy" not in tool_none.description
+    assert "当前未启用第三方科学计算库" in tool_none.prompt_hint
 
-    prompt_none = build_system_prompt(profile, q, ["python_calc"], python_calc_libraries=[])
+    reg_none = ToolRegistry()
+    reg_none.register(tool_none)
+    prompt_none = build_system_prompt(profile, q, reg_none.prompt_hints(), has_tools=True)
     assert "当前未启用第三方科学计算库" in prompt_none
     assert "`np`" not in prompt_none
     assert "`sp`" not in prompt_none
+
+    # Custom ToolSpec with/without prompt_hint plugs directly into build_system_prompt.
+    reg_hint = ToolRegistry()
+    reg_hint.register(
+        ToolSpec(
+            name="custom_probe",
+            description="Inspect custom state.",
+            parameters={"type": "object", "properties": {}},
+            handler=lambda: {"ok": True},
+            prompt_hint="需要查看自定义状态时调用 `custom_probe`。",
+        )
+    )
+    prompt_hint = build_system_prompt(profile, q, reg_hint.prompt_hints(), has_tools=True)
+    assert "需要查看自定义状态时调用 `custom_probe`。" in prompt_hint
+
+    reg_no_hint = ToolRegistry()
+    reg_no_hint.register(
+        ToolSpec(
+            name="silent_tool",
+            description="No prompt hint.",
+            parameters={"type": "object", "properties": {}},
+            handler=lambda: {"ok": True},
+        )
+    )
+    assert reg_no_hint.prompt_hints() == []
+    prompt_no_hint = build_system_prompt(profile, q, reg_no_hint.prompt_hints(), has_tools=True)
+    assert "【可用工具】" in prompt_no_hint
+    assert "具体用法与限制见各工具定义" in prompt_no_hint
+
+    prompt_disabled = build_system_prompt(profile, q, (), has_tools=False)
+    assert "【可用工具】" not in prompt_disabled
 
 
 @pytest.mark.parametrize(

@@ -29,11 +29,11 @@ from tome.tools import (
 )
 
 from .prompts import (
-    build_budget_wrapup_prompt,
     build_interrupted_assistant_draft,
     build_system_prompt,
     build_user_message_content,
     build_user_prompt,
+    build_wrapup_prompt,
 )
 
 
@@ -137,7 +137,7 @@ class TomeSolver:
         tool_sources: list[dict[str, Any]],
         *,
         seen_chunk_ids: set[str] | None = None,
-    ) -> tuple[ToolRegistry, bool, list[str], list[dict[str, str]]]:
+    ) -> tuple[ToolRegistry, bool]:
         registry = ToolRegistry()
         if self._tool_enabled("search_knowledge"):
             registry.register(
@@ -180,7 +180,7 @@ class TomeSolver:
                     python_executable=python_executable,
                 )
             )
-        return registry, python_calc_exposed, active_libs, custom_injections
+        return registry, python_calc_exposed
 
     def _execute_tool_calls(
         self,
@@ -350,11 +350,11 @@ class TomeSolver:
                 messages.append(
                     {
                         "role": "user",
-                        "content": build_budget_wrapup_prompt(parsed_q, has_draft=True),
+                        "content": build_wrapup_prompt(parsed_q, reason="time_budget", has_draft=True),
                     }
                 )
             else:
-                wrap_msg = build_budget_wrapup_prompt(parsed_q, has_draft=False)
+                wrap_msg = build_wrapup_prompt(parsed_q, reason="time_budget", has_draft=False)
                 if messages and messages[-1].get("role") == "user":
                     prev_content = messages[-1]["content"]
                     if isinstance(prev_content, list):
@@ -368,10 +368,7 @@ class TomeSolver:
                 else:
                     messages.append({"role": "user", "content": wrap_msg})
         else:
-            wrap_msg = (
-                "已达到工具调用轮次上限。请停止调用工具，直接基于已有信息完成最终作答；"
-                '如为选择题，最后附上独立 ```json 代码块：`{"judgments": {"A": true, ...}, "answer": "<字母>"}`。'
-            )
+            wrap_msg = build_wrapup_prompt(parsed_q, reason="max_tool_rounds", has_draft=False)
             messages.append({"role": "user", "content": wrap_msg})
 
         if active_tools:
@@ -415,7 +412,6 @@ class TomeSolver:
             answer_text, pick, warning = normalize_choice_answer(
                 raw_answer_text,
                 parsed_q.labels,
-                select_false=parsed_q.select_false,
             )
             if not pick:
                 answer_extraction_method = "empty"
@@ -495,10 +491,12 @@ class TomeSolver:
 
         tool_sources: list[dict[str, Any]] = []
         seen_chunk_ids = {str(s["chunk_id"]) for s in prefetch_sources if s.get("chunk_id")}
-        registry, python_calc_exposed, active_libs, custom_injections = self._build_registry(
+        registry, python_calc_exposed = self._build_registry(
             tool_sources, seen_chunk_ids=seen_chunk_ids
         )
+        max_rounds = max(0, int(self.profile.agent.get("max_tool_rounds", 4)))
         openai_tools = registry.openai_tools()
+        active_tools = openai_tools if (max_rounds > 0 and openai_tools) else None
         user_content = build_user_message_content(
             build_user_prompt(parsed_q, prefetch_context), image_paths
         )
@@ -508,17 +506,14 @@ class TomeSolver:
                 "content": build_system_prompt(
                     self.profile,
                     parsed_q,
-                    registry.names(),
+                    registry.prompt_hints() if active_tools else (),
+                    has_tools=bool(active_tools),
                     has_images=bool(image_paths),
-                    python_calc_libraries=active_libs,
-                    python_calc_custom_injections=custom_injections,
                 ),
             },
             {"role": "user", "content": user_content},
         ]
 
-        max_rounds = max(0, int(self.profile.agent.get("max_tool_rounds", 4)))
-        active_tools = openai_tools if (max_rounds > 0 and openai_tools) else None
         delta_cb = (
             (lambda delta: emit({"event": "delta", **delta}))
             if (stream and on_event is not None)

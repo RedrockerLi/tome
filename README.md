@@ -108,7 +108,7 @@ tome kb-init gpu_exam --domain "GPU 架构与编程"
 `profile.yaml` 中工具、检索与 Agent 的主要配置项（按学科隔离）：
 - `tools`：`search_knowledge`（`enabled`、`default_top_k`、`max_top_k`）、`python_calc`（`enabled`、`max_calls`、`timeout_sec`、`memory_limit_mb`、`max_output_chars`、`libraries`）
 - `retrieval`：`prefetch_enabled`、`per_option_prefetch`、`prefetch_top_k`、`prefetch_char_budget`、`per_snippet_chars`、`rrf_k`、`dense_weight`、`lexical_weight`
-- `agent`：`max_tool_rounds`（默认 `4`）、`choice_system_prompt`、`open_system_prompt`
+- `agent`：`max_tool_rounds`（默认 `4`）、`choice_system_prompt` / `open_system_prompt`（附加到内置系统提示词的学科补充要求）
 - `synonyms`：可选同义词组列表，仅用于查询扩展
 
 ### 3. 构建与增量更新索引

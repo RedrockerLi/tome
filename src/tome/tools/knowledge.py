@@ -162,4 +162,8 @@ def create_search_knowledge_tool(
             "required": ["query"],
         },
         handler=_handler,
+        prompt_hint=(
+            "当题面或已有参考资料不足，或需核对具体概念、定义、公式、条款或选项细节时，"
+            "可调用 `search_knowledge` 补充检索。"
+        ),
     )

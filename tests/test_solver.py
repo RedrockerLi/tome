@@ -534,3 +534,17 @@ def test_solver_multimodal_images_and_budget_wrapup_on_list_content(tmp_path: Pa
         assert "思考时间预算已到" in wrap_user[-1]["text"]
     finally:
         store.close()
+
+
+def test_solver_zero_max_tool_rounds_omits_tools_prompt_section(tmp_path: Path) -> None:
+    gcfg, profile, store, retriever = _setup_kb(tmp_path, calc_enabled=True, max_rounds=0)
+    try:
+        llm = FakeLLM([ChatResponse(content="A 正确，B 错误。\n最终答案 A")])
+        solver = TomeSolver(profile, retriever, llm, tools_cfg=profile.tools)  # type: ignore[arg-type]
+        res = solver.solve("1+1=?\nA. 2\nB. 3")
+        assert res.pick == "A"
+        assert llm.calls[0]["tools"] is None
+        sys_msg = llm.calls[0]["messages"][0]["content"]
+        assert "【可用工具】" not in sys_msg
+    finally:
+        store.close()
