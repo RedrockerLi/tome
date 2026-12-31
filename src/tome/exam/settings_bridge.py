@@ -286,6 +286,15 @@ class SettingsBridge:
                 "enabled": normalize_tool_enabled(sk_cfg.get("enabled", True)),
                 "default_top_k": int(sk_cfg.get("default_top_k", 5)),
                 "max_top_k": int(sk_cfg.get("max_top_k", 12)),
+                "max_output_chars": int(
+                    sk_cfg.get(
+                        "max_output_chars",
+                        sk_cfg.get(
+                            "tool_char_budget",
+                            DEFAULT_TOOLS["search_knowledge"]["max_output_chars"],
+                        ),
+                    )
+                ),
             },
             "python_calc": {
                 "enabled": pc_enabled,
@@ -317,7 +326,6 @@ class SettingsBridge:
             "per_option_prefetch": bool(ret.get("per_option_prefetch", DEFAULT_RETRIEVAL["per_option_prefetch"])),
             "prefetch_top_k": int(ret.get("prefetch_top_k", DEFAULT_RETRIEVAL["prefetch_top_k"])),
             "prefetch_char_budget": int(ret.get("prefetch_char_budget", DEFAULT_RETRIEVAL["prefetch_char_budget"])),
-            "tool_char_budget": int(ret.get("tool_char_budget", DEFAULT_RETRIEVAL["tool_char_budget"])),
             "per_snippet_chars": int(ret.get("per_snippet_chars", DEFAULT_RETRIEVAL["per_snippet_chars"])),
             "rrf_k": int(ret.get("rrf_k", DEFAULT_RETRIEVAL["rrf_k"])),
             "dense_weight": float(ret.get("dense_weight", DEFAULT_RETRIEVAL["dense_weight"])),
@@ -534,15 +542,25 @@ class SettingsBridge:
         return exam_patch, next_exam_cfg, restart_server
 
     @staticmethod
-    def _validate_tools(raw_tools: Any) -> dict[str, Any]:
+    def _validate_tools(
+        raw_tools: Any,
+        existing_tools: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(raw_tools, dict):
             raise ValueError("tools 配置必须为对象。")
+        existing_sk = (
+            existing_tools.get("search_knowledge")
+            if isinstance(existing_tools, dict)
+            and isinstance(existing_tools.get("search_knowledge"), dict)
+            else {}
+        )
+        default_sk = DEFAULT_TOOLS["search_knowledge"]
         tools_patch: dict[str, Any] = {}
         if isinstance(raw_tools.get("search_knowledge"), dict):
             sk = raw_tools["search_knowledge"]
             sk_patch: dict[str, Any] = {}
             if "enabled" in sk:
-                sk_patch["enabled"] = bool(sk["enabled"])
+                sk_patch["enabled"] = normalize_tool_enabled(sk["enabled"])
             if "default_top_k" in sk:
                 sk_patch["default_top_k"] = _require_int_range(
                     sk["default_top_k"], "search_knowledge.default_top_k", min_val=1, max_val=50
@@ -551,9 +569,28 @@ class SettingsBridge:
                 sk_patch["max_top_k"] = _require_int_range(
                     sk["max_top_k"], "search_knowledge.max_top_k", min_val=1, max_val=50
                 )
-            if "default_top_k" in sk_patch and "max_top_k" in sk_patch:
-                if sk_patch["max_top_k"] < sk_patch["default_top_k"]:
+            if "default_top_k" in sk_patch or "max_top_k" in sk_patch:
+                eff_default = int(
+                    sk_patch.get(
+                        "default_top_k",
+                        existing_sk.get("default_top_k", default_sk["default_top_k"]),
+                    )
+                )
+                eff_max = int(
+                    sk_patch.get(
+                        "max_top_k",
+                        existing_sk.get("max_top_k", default_sk["max_top_k"]),
+                    )
+                )
+                if eff_max < eff_default:
                     raise ValueError("search_knowledge.max_top_k 不能小于 default_top_k。")
+            if "max_output_chars" in sk:
+                sk_patch["max_output_chars"] = _require_int_range(
+                    sk["max_output_chars"],
+                    "search_knowledge.max_output_chars",
+                    min_val=200,
+                    max_val=32000,
+                )
             if sk_patch:
                 tools_patch["search_knowledge"] = sk_patch
         if isinstance(raw_tools.get("python_calc"), dict):
@@ -635,7 +672,6 @@ class SettingsBridge:
         for ik, lo in (
             ("prefetch_top_k", 1),
             ("prefetch_char_budget", 200),
-            ("tool_char_budget", 200),
             ("per_snippet_chars", 100),
             ("rrf_k", 1),
         ):
@@ -707,8 +743,12 @@ class SettingsBridge:
                 global_updates["exam"] = exam_patch
 
         # 5. Tools, Agent & Retrieval (per-KB profile.yaml)
+        if "tools" in payload:
+            patch = self._validate_tools(payload["tools"], existing_tools=s.kb_profile.tools)
+            if patch:
+                kb_updates["tools"] = patch
+                need_solver_reload = True
         for section, validator in (
-            ("tools", self._validate_tools),
             ("agent", self._validate_agent),
             ("retrieval", self._validate_retrieval),
         ):
@@ -765,19 +805,34 @@ class SettingsBridge:
         persisted_kb = False
         kb_updates = plan["kb_updates"]
         if kb_updates:
+            write_updates = copy.deepcopy(kb_updates)
+            replace_kb_keys: set[str] = set()
             if "tools" in kb_updates:
                 for tname, tpatch in kb_updates["tools"].items():
                     cur_t = s.kb_profile.tools.get(tname)
                     if isinstance(cur_t, dict) and isinstance(tpatch, dict):
                         cur_t.update(tpatch)
+                        if tname == "search_knowledge":
+                            cur_t.pop("tool_char_budget", None)
                     else:
                         s.kb_profile.tools[tname] = copy.deepcopy(tpatch)
             if "agent" in kb_updates:
                 s.kb_profile.agent.update(kb_updates["agent"])
             if "retrieval" in kb_updates:
                 s.kb_profile.retrieval.update(kb_updates["retrieval"])
+            if "retrieval" in kb_updates or (
+                isinstance(kb_updates.get("tools"), dict)
+                and "search_knowledge" in kb_updates["tools"]
+            ):
+                s.kb_profile.retrieval.pop("tool_char_budget", None)
+                write_updates["retrieval"] = copy.deepcopy(s.kb_profile.retrieval)
+                replace_kb_keys.add("retrieval")
             if s.kb_profile.profile_path.parent.is_dir():
-                update_yaml_sections(s.kb_profile.profile_path, kb_updates)
+                update_yaml_sections(
+                    s.kb_profile.profile_path,
+                    write_updates,
+                    replace_keys=replace_kb_keys,
+                )
                 persisted_kb = True
 
         return persisted_global, persisted_kb, changed_active_services

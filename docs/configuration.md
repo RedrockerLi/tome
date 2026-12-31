@@ -218,6 +218,7 @@ tools:
     enabled: true
     default_top_k: 5
     max_top_k: 12
+    max_output_chars: 4000
   python_calc:
     enabled: false
     max_calls: 2
@@ -284,6 +285,7 @@ synonyms:
 | `tools.search_knowledge.enabled` | bool | `true` | 是否向模型开放 `search_knowledge` 工具 |
 | `tools.search_knowledge.default_top_k` | int | `5` | 工具默认返回条数 |
 | `tools.search_knowledge.max_top_k` | int | `12` | 工具允许请求的最大返回条数 |
+| `tools.search_knowledge.max_output_chars` | int | `4000` | 单次 `search_knowledge` 返回正文的总字符上限（`200`–`32000`） |
 | `tools.python_calc.enabled` | bool | `false` | 是否向模型开放 `python_calc` 工具（兼容旧配置字符串 `"auto"` / `"always"`，视为 `true`） |
 | `tools.python_calc.max_calls` | int | `2` | 单题 `python_calc` 最大成功调用次数（`<= 0` 表示不限；失败调用不消耗成功配额） |
 | `tools.python_calc.timeout_sec` | float | `5.0` | 单次子进程执行硬超时秒数（`1.0`–`30.0`） |
@@ -301,7 +303,6 @@ synonyms:
 | `per_option_prefetch` | bool | `true` | 选择题预检索时是否为实质性选项构造子查询 |
 | `prefetch_top_k` | int | `8` | 预检索最终保留的最大片段数 |
 | `prefetch_char_budget` | int | `6000` | 预检索拼入提示词的总字符预算 |
-| `tool_char_budget` | int | `4000` | 单次 `search_knowledge` 工具调用返回正文的总字符预算（最小 `500`） |
 | `per_snippet_chars` | int | `1000` | 单个检索片段最大字符数（预检索与工具返回共用） |
 | `rrf_k` | float | `40` | RRF 平滑常数 `1 / (rrf_k + rank)` |
 | `dense_weight` | float | `1.15` | 向量检索分支权重 |

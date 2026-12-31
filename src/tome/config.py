@@ -29,7 +29,6 @@ DEFAULT_RETRIEVAL: dict[str, Any] = {
     "per_option_prefetch": True,
     "prefetch_top_k": 8,
     "prefetch_char_budget": 6000,
-    "tool_char_budget": 4000,
     "per_snippet_chars": 1000,
     "rrf_k": 40,
     "dense_weight": 1.15,
@@ -41,6 +40,7 @@ DEFAULT_TOOLS: dict[str, Any] = {
         "enabled": True,
         "default_top_k": 5,
         "max_top_k": 12,
+        "max_output_chars": 4000,
     },
     "python_calc": {
         "enabled": False,
@@ -630,8 +630,24 @@ def load_kb_profile(kb_name: str, root: Path | None = None, global_cfg: GlobalCo
                 description=str(cfg.get("description", "")),
             )
 
-    tools = _deep_merge(DEFAULT_TOOLS, raw.get("tools") or {})
-    retrieval = _deep_merge(DEFAULT_RETRIEVAL, raw.get("retrieval") or {})
+    raw_tools = raw.get("tools") if isinstance(raw.get("tools"), dict) else {}
+    raw_retrieval = raw.get("retrieval") if isinstance(raw.get("retrieval"), dict) else {}
+    tools = _deep_merge(DEFAULT_TOOLS, raw_tools)
+    retrieval = _deep_merge(DEFAULT_RETRIEVAL, raw_retrieval)
+
+    raw_sk = raw_tools.get("search_knowledge") if isinstance(raw_tools.get("search_knowledge"), dict) else {}
+    if "max_output_chars" not in raw_sk or raw_sk.get("max_output_chars") is None:
+        legacy_budget = (
+            raw_sk.get("tool_char_budget")
+            if raw_sk.get("tool_char_budget") is not None
+            else raw_retrieval.get("tool_char_budget")
+        )
+        if legacy_budget is not None:
+            tools["search_knowledge"]["max_output_chars"] = int(legacy_budget)
+    if isinstance(tools.get("search_knowledge"), dict):
+        tools["search_knowledge"].pop("tool_char_budget", None)
+    retrieval.pop("tool_char_budget", None)
+
     agent = _deep_merge(DEFAULT_AGENT, raw.get("agent") or {})
 
     synonyms: list[list[str]] = []

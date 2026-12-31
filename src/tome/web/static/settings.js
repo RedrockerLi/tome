@@ -651,7 +651,7 @@
               </select>
             </div>
           </div>
-          <div class="settings-grid">
+          <div class="settings-grid-3">
             <div class="settings-field">
               <label>检索默认返回条数 (default_top_k)</label>
               <input type="number" min="1" max="50" step="1" data-bind="tools.search_knowledge.default_top_k" data-type="int" value="${esc(sk.default_top_k ?? 5)}" />
@@ -659,6 +659,10 @@
             <div class="settings-field">
               <label>检索最大返回条数 (max_top_k)</label>
               <input type="number" min="1" max="50" step="1" data-bind="tools.search_knowledge.max_top_k" data-type="int" value="${esc(sk.max_top_k ?? 12)}" />
+            </div>
+            <div class="settings-field">
+              <label>单次输出字符上限 (max_output_chars)</label>
+              <input type="number" min="200" max="32000" step="200" data-bind="tools.search_knowledge.max_output_chars" data-type="int" value="${esc(sk.max_output_chars ?? 4000)}" />
             </div>
           </div>
         </div>
@@ -804,10 +808,6 @@
           <div class="settings-field">
             <label>预检字符预算</label>
             <input type="number" min="200" step="200" data-bind="retrieval.prefetch_char_budget" data-type="int" value="${esc(ret.prefetch_char_budget ?? 6000)}" />
-          </div>
-          <div class="settings-field">
-            <label>工具检索字符预算</label>
-            <input type="number" min="200" step="200" data-bind="retrieval.tool_char_budget" data-type="int" value="${esc(ret.tool_char_budget ?? 4000)}" />
           </div>
           <div class="settings-field">
             <label>单片段最大字符</label>

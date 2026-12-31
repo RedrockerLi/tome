@@ -78,6 +78,8 @@ def test_init_and_load_kb_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert (profile.kb_dir / "index").is_dir()
     assert (profile.kb_dir / "benchmarks").is_dir()
     assert profile.tool_enabled("search_knowledge") is True
+    assert profile.tools["search_knowledge"]["max_output_chars"] == 4000
+    assert "tool_char_budget" not in profile.retrieval
     assert profile.tool_enabled("python_calc") is False
     assert profile.agent["time_budget_sec"] == 200.0
     assert profile.agent["wrapup_reserve_sec"] == 40.0
@@ -137,3 +139,28 @@ def test_missing_config_raises_and_example_config_is_valid(tmp_path: Path) -> No
     assert resolve_llm_profile(gcfg, role="vision").name == "local-vision"
     assert resolve_embedding_profile(gcfg).name == "qwen3-embedding"
     assert {"solver_llm", "solver_vlm", "embedding_local"} <= set(gcfg.services)
+
+
+def test_load_kb_profile_migrates_legacy_tool_char_budget(tmp_path: Path) -> None:
+    write_minimal_config(tmp_path)
+    gcfg = load_global_config(root=tmp_path)
+    profile = init_kb("legacy_kb", domain="Legacy", global_cfg=gcfg)
+
+    # Simulate a legacy profile.yaml without tools.search_knowledge.max_output_chars.
+    import yaml
+
+    raw = yaml.safe_load(profile.profile_path.read_text(encoding="utf-8"))
+    raw["tools"]["search_knowledge"].pop("max_output_chars", None)
+    raw["retrieval"]["tool_char_budget"] = 2500
+    profile.profile_path.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+    migrated = load_kb_profile("legacy_kb", root=tmp_path, global_cfg=gcfg)
+    assert migrated.tools["search_knowledge"]["max_output_chars"] == 2500
+    assert "tool_char_budget" not in migrated.tools["search_knowledge"]
+    assert "tool_char_budget" not in migrated.retrieval
+
+    # Explicit tools.search_knowledge.max_output_chars takes precedence over legacy key.
+    set_yaml_value(profile.profile_path, "tools.search_knowledge.max_output_chars", 3200)
+    explicit = load_kb_profile("legacy_kb", root=tmp_path, global_cfg=gcfg)
+    assert explicit.tools["search_knowledge"]["max_output_chars"] == 3200
+    assert "tool_char_budget" not in explicit.retrieval

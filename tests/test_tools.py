@@ -442,7 +442,8 @@ def test_search_knowledge_deduplicates_across_calls_and_seen_ids(tmp_path) -> No
         kb_dir=tmp_path,
         profile_path=tmp_path / "profile.yaml",
         collections={"notes": CollectionConfig(name="notes")},
-        retrieval={"per_snippet_chars": 1000, "tool_char_budget": 4000},
+        tools={"search_knowledge": {"enabled": True, "default_top_k": 5, "max_top_k": 12, "max_output_chars": 4000}},
+        retrieval={"per_snippet_chars": 1000},
     )
     sources: list[dict[str, object]] = []
     seen = {"c1"}
@@ -478,7 +479,8 @@ def test_search_knowledge_enforces_tool_char_budget(tmp_path) -> None:
         kb_dir=tmp_path,
         profile_path=tmp_path / "profile.yaml",
         collections={"notes": CollectionConfig(name="notes")},
-        retrieval={"per_snippet_chars": 1000, "tool_char_budget": 600},
+        tools={"search_knowledge": {"enabled": True, "default_top_k": 5, "max_top_k": 12, "max_output_chars": 600}},
+        retrieval={"per_snippet_chars": 1000},
     )
     sources: list[dict[str, object]] = []
     tool = create_search_knowledge_tool(
@@ -503,3 +505,34 @@ def test_search_knowledge_enforces_tool_char_budget(tmp_path) -> None:
     assert len(big_res["results"]) == 1
     assert len(big_res["results"][0]["content"]) <= 600
     assert big_res["results"][0]["content"].endswith("…")
+
+    # tools_cfg override works down to 200 (not silently clamped to 500).
+    small_tool = create_search_knowledge_tool(
+        _FakeRetriever(big_hits),  # type: ignore[arg-type]
+        profile,
+        [],
+        tools_cfg={"search_knowledge": {"max_output_chars": 300}},
+    )
+    small_res = small_tool.handler(query="big", top_k=1, collection="all")
+    assert small_res["truncated_by_budget"] is True
+    assert len(small_res["results"][0]["content"]) <= 300
+    assert small_res["results"][0]["content"].endswith("…")
+
+    # Legacy retrieval.tool_char_budget fallback still works for directly constructed KBProfile.
+    legacy_profile = KBProfile(
+        name="legacy",
+        domain="Demo",
+        kb_dir=tmp_path,
+        profile_path=tmp_path / "profile.yaml",
+        collections={"notes": CollectionConfig(name="notes")},
+        tools={"search_knowledge": {"enabled": True, "default_top_k": 5, "max_top_k": 12}},
+        retrieval={"per_snippet_chars": 1000, "tool_char_budget": 600},
+    )
+    legacy_tool = create_search_knowledge_tool(
+        _FakeRetriever(hits),  # type: ignore[arg-type]
+        legacy_profile,
+        [],
+    )
+    legacy_res = legacy_tool.handler(query="chunks", top_k=3, collection="all")
+    assert legacy_res["truncated_by_budget"] is True
+    assert [r["chunk_id"] for r in legacy_res["results"]] == ["c1"]

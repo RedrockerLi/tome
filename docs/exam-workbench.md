@@ -150,13 +150,14 @@ runs/exam_gpu_exam_20261229_150000/
 
 ## 7. Web 设置界面与热刷新
 
-点击顶栏「⚙ 设置」可在工作台内维护全局配置与当前知识库配置，界面分为 4 个标签页：
+点击顶栏「⚙ 设置」可在工作台内维护全局配置与当前知识库配置，界面分为 5 个标签页：
 
 | 标签页 | 落盘文件 | 主要配置项 |
 | --- | --- | --- |
 | **模型配置** | `config.yaml` (`models`) | `solver_text` / `vision` / `embedding` 角色绑定、Chat 与 Embedding Profile 增删改、`base_url`、`model`、`api_key_env`（仅显示是否配置，不返回密钥明文）、绑定本地 `service`、`temperature`、`max_tokens`、`extra_body`、`batch_size` 等 |
 | **本地服务** | `config.yaml` (`services`) | 各本地服务 `start_command`、`stop_command`、`health_url`、启停超时、`exclusive_gpu`；提供在线「探测 / 启动 / 重启 / 停止 / 日志」操作 |
-| **解题与检索** | `kb/<name>/profile.yaml` (`tools`, `agent`, `retrieval`) | `search_knowledge` 与 `python_calc`（启停开关、配额、超时/内存/输出上限、预注入计算库列表）、`max_tool_rounds`、`time_budget_sec`、`wrapup_reserve_sec`、附加系统提示词、预检索开关/预算及 RRF 权重 |
+| **工具配置** | `kb/<name>/profile.yaml` (`tools`) | 以卡片模型管理 `search_knowledge`（启停开关、`default_top_k`、`max_top_k`、`max_output_chars`）与 `python_calc`（启停开关、配额、超时/内存/输出上限、Python 解释器环境、预注入计算库、自定义注入项与符号浏览器） |
+| **解题与检索** | `kb/<name>/profile.yaml` (`agent`, `retrieval`) | `max_tool_rounds`、`time_budget_sec`、`wrapup_reserve_sec`、附加系统提示词、预检索开关/预算及 RRF 权重 |
 | **常规** | `config.yaml` (`ocr`, `exam`) 与当前会话 | 默认批量 OCR 引擎、图片最大边长、并发答题数、OCR 后自动预热、SSE 流式开关、Web 监听 `host`/`port` |
 
 点击「保存并应用」（`PUT /api/settings`）后的生效机制：

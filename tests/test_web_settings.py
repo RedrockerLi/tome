@@ -108,6 +108,8 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
         assert "sk-super-secret-value" not in r_get.text
         assert body["models"]["profiles"]["qwen-text"]["api_key_configured"] is True
         assert body["models"]["profiles"]["qwen-emb"]["service"] == "embedding_local"
+        assert body["tools"]["search_knowledge"]["max_output_chars"] == 4000
+        assert "tool_char_budget" not in body["retrieval"]
         assert body["tools"]["python_calc"]["enabled"] is False
         assert "gate_extra_keywords" not in body["tools"]["python_calc"]
         assert body["tools"]["python_calc"]["python_executable"] == ""
@@ -148,6 +150,9 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
         next_svcs = dict(body["services"])
         next_svcs["solver_llm"] = {**next_svcs["solver_llm"], "start_command": "echo llm-v2"}
 
+        # Inject a legacy retrieval.tool_char_budget on disk and verify PUT cleans it up.
+        set_yaml_value(prof_path, "retrieval.tool_char_budget", 2222)
+
         res = client.put(
             "/api/settings",
             json={
@@ -156,13 +161,16 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
                 "services": next_svcs,
                 "exam": {"port": 8766, "auto_switch_after_ocr": False, "concurrency": 2},
                 "tools": {
+                    "search_knowledge": {
+                        "max_output_chars": 3600,
+                    },
                     "python_calc": {
                         "enabled": True,
                         "timeout_sec": 8.0,
                         "memory_limit_mb": 768,
                         "max_output_chars": 1500,
                         "libraries": ["numpy", "sympy"],
-                    }
+                    },
                 },
                 "agent": {"time_budget_sec": 150.0, "max_tool_rounds": 3},
                 "retrieval": {"prefetch_top_k": 10},
@@ -188,6 +196,9 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
 
         saved_prof = yaml.safe_load(prof_path.read_text(encoding="utf-8"))
         assert saved_prof["synonyms"] == [["warp", "线程束"]]
+        assert saved_prof["tools"]["search_knowledge"]["max_output_chars"] == 3600
+        assert "tool_char_budget" not in saved_prof["retrieval"]
+        assert saved_prof["retrieval"]["prefetch_top_k"] == 10
         assert saved_prof["tools"]["python_calc"]["enabled"] is True
         assert saved_prof["tools"]["python_calc"]["timeout_sec"] == 8.0
         assert saved_prof["tools"]["python_calc"]["memory_limit_mb"] == 768
@@ -313,6 +324,28 @@ def test_settings_validation_and_deferred_solver_reload_while_solving(tmp_path: 
             client.put("/api/settings", json={"tools": {"search_knowledge": {"default_top_k": 10, "max_top_k": 5}}}).status_code
             == 400
         )
+        # Single-field partial updates cannot bypass default_top_k <= max_top_k.
+        assert (
+            client.put("/api/settings", json={"tools": {"search_knowledge": {"default_top_k": 20}}}).status_code
+            == 400
+        )
+        assert (
+            client.put("/api/settings", json={"tools": {"search_knowledge": {"max_top_k": 2}}}).status_code
+            == 400
+        )
+        # search_knowledge.max_output_chars range checks.
+        assert (
+            client.put("/api/settings", json={"tools": {"search_knowledge": {"max_output_chars": 100}}}).status_code
+            == 400
+        )
+        assert (
+            client.put("/api/settings", json={"tools": {"search_knowledge": {"max_output_chars": 50000}}}).status_code
+            == 400
+        )
+        # String "false" normalizes to boolean False for search_knowledge.enabled.
+        r_str_off = client.put("/api/settings", json={"tools": {"search_knowledge": {"enabled": "false"}}})
+        assert r_str_off.status_code == 200
+        assert r_str_off.json()["settings"]["tools"]["search_knowledge"]["enabled"] is False
 
         q1 = client.post("/api/items", json={"text": "1. Q1?\nA. 1\nB. 2"}).json()["item"]
         q2 = client.post("/api/items", json={"text": "2. Q2?\nA. 1\nB. 2"}).json()["item"]

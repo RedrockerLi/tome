@@ -23,7 +23,15 @@ def create_search_knowledge_tool(
     default_top_k = int(tool_cfg.get("default_top_k", 5))
     max_top_k = int(tool_cfg.get("max_top_k", 12))
     snippet_limit = int(kb_profile.retrieval.get("per_snippet_chars", 1000))
-    tool_char_budget = max(500, int(kb_profile.retrieval.get("tool_char_budget", 4000)))
+    default_max_output_chars = int(DEFAULT_TOOLS["search_knowledge"]["max_output_chars"])
+    raw_max_output_chars = tool_cfg.get("max_output_chars")
+    if raw_max_output_chars is None:
+        raw_max_output_chars = tool_cfg.get("tool_char_budget")
+    if raw_max_output_chars is None:
+        raw_max_output_chars = kb_profile.retrieval.get("tool_char_budget")
+    if raw_max_output_chars is None:
+        raw_max_output_chars = default_max_output_chars
+    tool_char_budget = max(200, int(raw_max_output_chars))
 
     delivered_ids: set[str] = seen_chunk_ids if seen_chunk_ids is not None else set()
     for src in source_tracker:
