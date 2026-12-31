@@ -15,7 +15,6 @@ from .python_calc import (
     probe_python_environment,
     resolve_enabled_libraries,
     run_python_calc,
-    should_enable_python_calc,
     validate_python_code,
     validate_python_executable,
 )
@@ -38,7 +37,6 @@ __all__ = [
     "probe_python_environment",
     "resolve_enabled_libraries",
     "run_python_calc",
-    "should_enable_python_calc",
     "validate_python_code",
     "validate_python_executable",
 ]

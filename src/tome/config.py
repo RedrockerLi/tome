@@ -51,23 +51,17 @@ DEFAULT_TOOLS: dict[str, Any] = {
         "python_executable": "",
         "libraries": ["numpy", "sympy", "mpmath", "networkx"],
         "custom_injections": [],
-        "gate_extra_keywords": [],
     },
 }
 
 
-def normalize_tool_mode(raw: Any) -> str:
-    """Normalize a tool's `enabled` setting into 'off', 'always', or 'auto'."""
+def normalize_tool_enabled(raw: Any) -> bool:
+    """Normalize a tool's `enabled` setting into a boolean."""
     if isinstance(raw, bool):
-        return "always" if raw else "off"
+        return raw
     if isinstance(raw, str):
-        low = raw.strip().lower()
-        if low == "auto":
-            return "auto"
-        if low in ("true", "on", "yes", "always"):
-            return "always"
-        return "off"
-    return "always" if bool(raw) else "off"
+        return raw.strip().lower() in ("true", "on", "yes", "always", "auto")
+    return bool(raw)
 
 
 DEFAULT_AGENT: dict[str, Any] = {
@@ -231,14 +225,11 @@ class KBProfile:
             return self.collections[name]
         return CollectionConfig(name=name)
 
-    def tool_mode(self, tool_name: str) -> str:
+    def tool_enabled(self, tool_name: str) -> bool:
         cfg = self.tools.get(tool_name)
         if not isinstance(cfg, dict):
-            return "off"
-        return normalize_tool_mode(cfg.get("enabled", False))
-
-    def tool_enabled(self, tool_name: str) -> bool:
-        return self.tool_mode(tool_name) != "off"
+            return False
+        return normalize_tool_enabled(cfg.get("enabled", False))
 
 
 def find_project_root(start: Path | None = None) -> Path:

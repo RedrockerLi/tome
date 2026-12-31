@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from tome.agent.solver import TomeSolver
-from tome.config import DEFAULT_TOOLS, KBProfile, LLMProfileConfig, normalize_tool_mode
+from tome.config import DEFAULT_TOOLS, KBProfile, LLMProfileConfig, normalize_tool_enabled
 from tome.llm.client import RetryableAPIError
 from tome.models import BenchmarkItem, SolveResult
 
@@ -52,15 +52,11 @@ def _write_results_atomic(path: Path, records: Iterable[dict[str, Any]]) -> None
     os.replace(tmp_path, path)
 
 
-def _tool_mode(tools_cfg: dict[str, Any], tool_name: str) -> str:
+def _tool_enabled(tools_cfg: dict[str, Any], tool_name: str) -> bool:
     cfg = tools_cfg.get(tool_name)
     if not isinstance(cfg, dict):
-        return "off"
-    return normalize_tool_mode(cfg.get("enabled", False))
-
-
-def _tool_enabled(tools_cfg: dict[str, Any], tool_name: str) -> bool:
-    return _tool_mode(tools_cfg, tool_name) != "off"
+        return False
+    return normalize_tool_enabled(cfg.get("enabled", False))
 
 
 def _sanitize_meta(
@@ -91,7 +87,6 @@ def _sanitize_meta(
         "collections": dict(collections),
         "prefetch_enabled": bool(kb_profile.retrieval.get("prefetch_enabled", True)),
         "python_calc_enabled": _tool_enabled(tools_cfg, "python_calc"),
-        "python_calc_mode": _tool_mode(tools_cfg, "python_calc"),
         "python_calc_max_calls": int((tools_cfg.get("python_calc") or {}).get("max_calls", 2)),
         "python_calc_libraries": list((tools_cfg.get("python_calc") or {}).get("libraries", [])),
         "max_tool_rounds": int(kb_profile.agent.get("max_tool_rounds", 4)),
@@ -272,7 +267,7 @@ def run_benchmark(
         log(f"API Key Present : {bool(llm_profile and llm_profile.api_key)}")
         log(
             f"Tools           : search_knowledge={_tool_enabled(eff_tools, 'search_knowledge')}, "
-            f"python_calc={_tool_mode(eff_tools, 'python_calc')} (max_calls={meta['python_calc_max_calls']})"
+            f"python_calc={_tool_enabled(eff_tools, 'python_calc')} (max_calls={meta['python_calc_max_calls']})"
         )
         log(f"Dataset         : {dataset_path}")
         log(f"Items Loaded    : {len(items)} | Suites: {suite_counts}")

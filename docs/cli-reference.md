@@ -76,7 +76,7 @@ tome bench --kb <name> --dataset PATH [--llm PROFILE] [--embedding PROFILE] [--s
 ```text
 tome config show [--kb NAME] [--key DOTTED_KEY]
 tome config set <key> <value> [--kb NAME]
-tome config toggle-tool --kb NAME <tool_name> {on,off,true,false,auto}
+tome config toggle-tool --kb NAME <tool_name> {on,off,true,false}
 tome config use-llm <profile_name>
 tome config use-model {solver_text,vision,embedding} <profile_name>
 ```

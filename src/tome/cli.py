@@ -409,10 +409,10 @@ def _cmd_config(args: argparse.Namespace) -> int:
 
     if action == "toggle-tool":
         state = args.state.strip().lower()
-        if state not in ("on", "off", "true", "false", "auto"):
-            print("Error: state must be on|off|true|false|auto", file=sys.stderr)
+        if state not in ("on", "off", "true", "false"):
+            print("Error: state must be on|off|true|false", file=sys.stderr)
             return 2
-        val: bool | str = "auto" if state == "auto" else (state in ("on", "true"))
+        val = state in ("on", "true")
         target_path = load_kb_profile(args.kb, global_cfg=gcfg).profile_path
         set_yaml_value(target_path, f"tools.{args.tool_name}.enabled", val)
         print(f"Set tool '{args.tool_name}' enabled={val!r} in {target_path}")
@@ -620,7 +620,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tog = cfg_sub.add_parser("toggle-tool", help="Enable or disable a tool in a KB's profile.yaml.")
     p_tog.add_argument("--kb", required=True, help="Knowledge base name.")
     p_tog.add_argument("tool_name")
-    p_tog.add_argument("state", choices=["on", "off", "true", "false", "auto"])
+    p_tog.add_argument("state", choices=["on", "off", "true", "false"])
     p_tog.set_defaults(func=_cmd_config)
 
     p_use = cfg_sub.add_parser("use-llm", help="Switch models.solver_text in global config.yaml.")

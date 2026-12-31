@@ -13,6 +13,7 @@ from tome.config import (
     init_kb,
     load_global_config,
     load_kb_profile,
+    normalize_tool_enabled,
     parse_typed_value,
     resolve_embedding_profile,
     resolve_llm_profile,
@@ -106,11 +107,17 @@ def test_cli_config_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ca
     assert cli_main(["config", "show", "--kb", "bio_exam", "--key", "tools.python_calc.enabled"]) == 0
     out = capsys.readouterr().out
     assert "True" in out or "true" in out
-    assert cli_main(["config", "toggle-tool", "--kb", "bio_exam", "python_calc", "auto"]) == 0
-    reloaded_auto = load_kb_profile("bio_exam", root=tmp_path)
-    assert reloaded_auto.tool_mode("python_calc") == "auto"
-    assert reloaded_auto.tool_enabled("python_calc") is True
-    assert reloaded_auto.tools["python_calc"]["max_calls"] == 2
+    reloaded_on = load_kb_profile("bio_exam", root=tmp_path)
+    assert reloaded_on.tool_enabled("python_calc") is True
+    assert reloaded_on.tools["python_calc"]["max_calls"] == 2
+    assert cli_main(["config", "toggle-tool", "--kb", "bio_exam", "python_calc", "off"]) == 0
+    reloaded_off = load_kb_profile("bio_exam", root=tmp_path)
+    assert reloaded_off.tool_enabled("python_calc") is False
+    # Legacy string 'auto' still normalizes to True for existing profile.yaml files.
+    assert normalize_tool_enabled("auto") is True
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["config", "toggle-tool", "--kb", "bio_exam", "python_calc", "auto"])
+    assert exc_info.value.code != 0
     assert cli_main(["config", "use-llm", "b"]) == 0
     assert load_global_config(root=tmp_path).role_profile_name("solver_text") == "b"
     assert cli_main(["config", "use-model", "vision", "b"]) == 0

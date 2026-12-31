@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from tome.config import DEFAULT_TOOLS, KBProfile, normalize_tool_mode
+from tome.config import DEFAULT_TOOLS, KBProfile, normalize_tool_enabled
 from tome.kb.retriever import HybridRetriever
 from tome.llm.client import APIError, DeadlineExceededError, OpenAICompatClient
 from tome.models import (
@@ -26,7 +26,6 @@ from tome.tools import (
     create_search_knowledge_tool,
     normalize_custom_injections,
     resolve_enabled_libraries,
-    should_enable_python_calc,
 )
 
 from .prompts import (
@@ -103,14 +102,11 @@ class TomeSolver:
         )
         self._monotonic = monotonic_fn or time.monotonic
 
-    def _tool_mode(self, tool_name: str) -> str:
+    def _tool_enabled(self, tool_name: str) -> bool:
         cfg = self.tools_cfg.get(tool_name)
         if not isinstance(cfg, dict):
-            return "off"
-        return normalize_tool_mode(cfg.get("enabled", False))
-
-    def _tool_enabled(self, tool_name: str) -> bool:
-        return self._tool_mode(tool_name) != "off"
+            return False
+        return normalize_tool_enabled(cfg.get("enabled", False))
 
     def _resolve_soft_deadline(
         self,
@@ -138,7 +134,6 @@ class TomeSolver:
 
     def _build_registry(
         self,
-        parsed_q: ParsedQuestion,
         tool_sources: list[dict[str, Any]],
         *,
         seen_chunk_ids: set[str] | None = None,
@@ -154,17 +149,8 @@ class TomeSolver:
                     seen_chunk_ids=seen_chunk_ids,
                 )
             )
-        python_calc_exposed = False
-        pc_mode = self._tool_mode("python_calc")
+        python_calc_exposed = self._tool_enabled("python_calc")
         pc_cfg = self.tools_cfg.get("python_calc") or {}
-        if pc_mode == "always":
-            python_calc_exposed = True
-        elif pc_mode == "auto":
-            extra_kw = pc_cfg.get("gate_extra_keywords")
-            python_calc_exposed, _ = should_enable_python_calc(
-                parsed_q,
-                extra_keywords=extra_kw if isinstance(extra_kw, list) else None,
-            )
         python_executable = str(pc_cfg.get("python_executable") or "").strip()
         raw_libs = pc_cfg.get("libraries")
         active_libs = resolve_enabled_libraries(
@@ -509,7 +495,7 @@ class TomeSolver:
         tool_sources: list[dict[str, Any]] = []
         seen_chunk_ids = {str(s["chunk_id"]) for s in prefetch_sources if s.get("chunk_id")}
         registry, python_calc_exposed, active_libs, custom_injections = self._build_registry(
-            parsed_q, tool_sources, seen_chunk_ids=seen_chunk_ids
+            tool_sources, seen_chunk_ids=seen_chunk_ids
         )
         openai_tools = registry.openai_tools()
         user_content = build_user_message_content(

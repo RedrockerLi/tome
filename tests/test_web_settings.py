@@ -66,7 +66,7 @@ def _setup_workspace(tmp_path: Path) -> tuple[Path, Path]:
     )
     gcfg = load_global_config(root=tmp_path, config_file=cfg_path)
     kb = init_kb("demo_kb", domain="Demo", global_cfg=gcfg)
-    set_yaml_value(kb.profile_path, "tools.python_calc.enabled", "auto")
+    set_yaml_value(kb.profile_path, "tools.python_calc.enabled", False)
     set_yaml_value(kb.profile_path, "synonyms", [["warp", "线程束"]])
     return cfg_path, kb.profile_path
 
@@ -108,7 +108,8 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
         assert "sk-super-secret-value" not in r_get.text
         assert body["models"]["profiles"]["qwen-text"]["api_key_configured"] is True
         assert body["models"]["profiles"]["qwen-emb"]["service"] == "embedding_local"
-        assert body["tools"]["python_calc"]["enabled"] == "auto"
+        assert body["tools"]["python_calc"]["enabled"] is False
+        assert "gate_extra_keywords" not in body["tools"]["python_calc"]
         assert body["tools"]["python_calc"]["python_executable"] == ""
         assert body["tools"]["python_calc"]["custom_injections"] == []
         assert "python_calc_environments" in body
@@ -156,12 +157,11 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
                 "exam": {"port": 8766, "auto_switch_after_ocr": False, "concurrency": 2},
                 "tools": {
                     "python_calc": {
-                        "enabled": "always",
+                        "enabled": True,
                         "timeout_sec": 8.0,
                         "memory_limit_mb": 768,
                         "max_output_chars": 1500,
                         "libraries": ["numpy", "sympy"],
-                        "gate_extra_keywords": ["带宽", "FLOPS"],
                     }
                 },
                 "agent": {"time_budget_sec": 150.0, "max_tool_rounds": 3},
@@ -193,7 +193,7 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
         assert saved_prof["tools"]["python_calc"]["memory_limit_mb"] == 768
         assert saved_prof["tools"]["python_calc"]["max_output_chars"] == 1500
         assert saved_prof["tools"]["python_calc"]["libraries"] == ["numpy", "sympy"]
-        assert saved_prof["tools"]["python_calc"]["gate_extra_keywords"] == ["带宽", "FLOPS"]
+        assert "gate_extra_keywords" not in saved_prof["tools"]["python_calc"]
 
         # Reject invalid library name, blacklisted custom injection, and nonexistent interpreter.
         r_bad = client.put("/api/settings", json={"tools": {"python_calc": {"libraries": ["nonexistent_lib"]}}})

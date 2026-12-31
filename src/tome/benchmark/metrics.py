@@ -132,13 +132,12 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         f"- Embedding: `{meta.get('embedding_model', '')}`",
         f"- Concurrency: {meta.get('concurrency', 1)} | Max Retries: {meta.get('max_retries', 0)}"
         + (
-            f" | Python Calc: `{meta.get('python_calc_mode', 'off')}`"
-            + (
-                f" (max_calls={meta.get('python_calc_max_calls')})"
-                if meta.get("python_calc_mode") in ("auto", "always")
-                else ""
+            (
+                f" | Python Calc: `on` (max_calls={meta.get('python_calc_max_calls')})"
+                if meta.get("python_calc_enabled")
+                else " | Python Calc: `off`"
             )
-            if "python_calc_mode" in meta
+            if "python_calc_enabled" in meta
             else ""
         ),
         "",
@@ -153,7 +152,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         f"- Tool Calling: rate **{tools.get('tool_call_rate', 0.0) * 100:.1f}%** | avg {tools.get('avg_tool_calls', 0.0)} calls/item | total {tools.get('total_tool_calls', 0)}"
         + (
             f" | python_calc_exposed {tools.get('python_calc_exposed_items', 0)}/{ov.get('total', 0)} ({tools.get('python_calc_exposed_rate', 0.0) * 100:.1f}%)"
-            if meta.get("python_calc_mode") in ("auto", "always")
+            if meta.get("python_calc_enabled")
             else ""
         ),
         "",

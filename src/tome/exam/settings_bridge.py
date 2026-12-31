@@ -16,7 +16,7 @@ from tome.config import (
     GlobalConfig,
     check_api_key_configured,
     load_global_config,
-    normalize_tool_mode,
+    normalize_tool_enabled,
     resolve_llm_profile,
     resolve_service_specs,
     update_yaml_sections,
@@ -251,7 +251,7 @@ class SettingsBridge:
         raw_tools = copy.deepcopy(kb.tools if isinstance(kb.tools, dict) else DEFAULT_TOOLS)
         sk_cfg = raw_tools.get("search_knowledge") if isinstance(raw_tools.get("search_knowledge"), dict) else {}
         pc_cfg = raw_tools.get("python_calc") if isinstance(raw_tools.get("python_calc"), dict) else {}
-        pc_mode = normalize_tool_mode(pc_cfg.get("enabled", False))
+        pc_enabled = normalize_tool_enabled(pc_cfg.get("enabled", False))
         default_libs = list(DEFAULT_TOOLS["python_calc"]["libraries"])
         raw_libs = pc_cfg.get("libraries")
         libs_out = (
@@ -283,12 +283,12 @@ class SettingsBridge:
                 )
         return {
             "search_knowledge": {
-                "enabled": normalize_tool_mode(sk_cfg.get("enabled", True)) != "off",
+                "enabled": normalize_tool_enabled(sk_cfg.get("enabled", True)),
                 "default_top_k": int(sk_cfg.get("default_top_k", 5)),
                 "max_top_k": int(sk_cfg.get("max_top_k", 12)),
             },
             "python_calc": {
-                "enabled": pc_mode,
+                "enabled": pc_enabled,
                 "max_calls": int(pc_cfg.get("max_calls", 2)),
                 "timeout_sec": float(pc_cfg.get("timeout_sec", 5.0)),
                 "memory_limit_mb": int(pc_cfg.get("memory_limit_mb", 1024)),
@@ -296,9 +296,6 @@ class SettingsBridge:
                 "python_executable": str(pc_cfg.get("python_executable") or "").strip(),
                 "libraries": libs_out,
                 "custom_injections": custom_out,
-                "gate_extra_keywords": [
-                    str(x) for x in (pc_cfg.get("gate_extra_keywords") or []) if str(x).strip()
-                ],
             },
         }
 
@@ -563,8 +560,7 @@ class SettingsBridge:
             pc = raw_tools["python_calc"]
             pc_patch: dict[str, Any] = {}
             if "enabled" in pc:
-                mode = normalize_tool_mode(pc["enabled"])
-                pc_patch["enabled"] = "auto" if mode == "auto" else (mode == "always")
+                pc_patch["enabled"] = normalize_tool_enabled(pc["enabled"])
             if "max_calls" in pc:
                 pc_patch["max_calls"] = _require_int_range(
                     pc["max_calls"], "python_calc.max_calls", min_val=1, max_val=20
@@ -601,15 +597,6 @@ class SettingsBridge:
                 pc_patch["libraries"] = [lib.name for lib in SUPPORTED_LIBRARIES if lib.name in selected]
             if "custom_injections" in pc:
                 pc_patch["custom_injections"] = normalize_custom_injections(pc["custom_injections"])
-            if "gate_extra_keywords" in pc:
-                kws = pc["gate_extra_keywords"]
-                if isinstance(kws, str):
-                    kw_list = [x.strip() for x in re.split(r"[,，\n]+", kws) if x.strip()]
-                elif isinstance(kws, list):
-                    kw_list = [str(x).strip() for x in kws if str(x).strip()]
-                else:
-                    raise ValueError("python_calc.gate_extra_keywords 必须为列表或逗号分隔字符串。")
-                pc_patch["gate_extra_keywords"] = kw_list
             if pc_patch:
                 tools_patch["python_calc"] = pc_patch
         return tools_patch

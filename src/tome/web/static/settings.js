@@ -439,13 +439,7 @@
     const pc = tools.python_calc || {};
     if (!Array.isArray(pc.custom_injections)) pc.custom_injections = [];
     const skEnabled = Boolean(sk.enabled);
-    const pcMode = pc.enabled === "auto" || pc.enabled === "always" ? pc.enabled : "off";
-    const pcDotState = pcMode === "always" ? "running" : pcMode === "auto" ? "starting" : "stopped";
-    const pcBadgeText =
-      pcMode === "always" ? "始终暴露" : pcMode === "auto" ? "自动按需门控" : "已关闭";
-    const extraKwStr = Array.isArray(pc.gate_extra_keywords)
-      ? pc.gate_extra_keywords.join(", ")
-      : "";
+    const pcEnabled = Boolean(pc.enabled);
 
     const envs = Array.isArray(d.python_calc_environments) ? d.python_calc_environments : [];
     const curExe = String(pc.python_executable || "").trim();
@@ -672,15 +666,14 @@
         <div class="tool-card">
           <div class="service-card-head">
             <div class="service-card-title">
-              <span class="svc-dot ${pcDotState}"></span>
+              <span class="svc-dot ${pcEnabled ? "running" : "stopped"}"></span>
               <span>受控 Python 计算 (python_calc)</span>
-              <span class="badge ${pcMode === "off" ? "badge-neutral" : "badge-info"}">${esc(pcBadgeText)}</span>
+              <span class="badge ${pcEnabled ? "badge-success" : "badge-neutral"}">${pcEnabled ? "已启用" : "已关闭"}</span>
             </div>
             <div class="service-card-actions">
-              <select data-bind="tools.python_calc.enabled" aria-label="受控 Python 计算策略">
-                <option value="off" ${pcMode === "off" ? "selected" : ""}>关闭 (off)</option>
-                <option value="auto" ${pcMode === "auto" ? "selected" : ""}>自动按需门控 (auto，推荐)</option>
-                <option value="always" ${pcMode === "always" ? "selected" : ""}>始终暴露 (always)</option>
+              <select data-bind="tools.python_calc.enabled" data-type="bool" aria-label="受控 Python 计算策略">
+                <option value="true" ${pcEnabled ? "selected" : ""}>启用</option>
+                <option value="false" ${!pcEnabled ? "selected" : ""}>关闭</option>
               </select>
               <button type="button" class="btn btn-secondary btn-xs" id="btn-pycalc-probe" ${ui.pyProbe.loading ? "disabled" : ""}>${ui.pyProbe.loading ? "检验中…" : "检验环境与注入项"}</button>
             </div>
@@ -717,10 +710,6 @@
               <div class="settings-field">
                 <label>单次输出字符上限 (max_output_chars)</label>
                 <input type="number" min="200" max="8000" step="100" data-bind="tools.python_calc.max_output_chars" data-type="int" value="${esc(pc.max_output_chars ?? 2000)}" />
-              </div>
-              <div class="settings-field span-2">
-                <label>自动门控额外触发词（逗号分隔，可留空）</label>
-                <input type="text" data-bind-csv="tools.python_calc.gate_extra_keywords" value="${esc(extraKwStr)}" placeholder="例如: 带宽, 吞吐量, FLOPS" />
               </div>
             </div>
           </div>
@@ -1023,16 +1012,6 @@
       ) {
         renderBody();
       }
-      return;
-    }
-
-    if (target.dataset.bindCsv) {
-      const list = target.value
-        .split(/[,，\n]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      setByPath(ui.draft, target.dataset.bindCsv, list);
-      markDirty();
       return;
     }
 

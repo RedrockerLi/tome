@@ -19,7 +19,6 @@ import sys
 import tempfile
 from typing import Any, Sequence
 
-from tome.models import ParsedQuestion
 from tome.tools.registry import ToolSpec
 
 _WORKER_PATH = Path(__file__).with_name("_python_worker.py").resolve()
@@ -883,76 +882,6 @@ def list_module_symbols(
     return {k: v for k, v in payload.items() if k != "ok"}
 
 
-# --- Domain-agnostic auto-gating heuristic ---
-
-_RE_GATE_CODE = re.compile(
-    r"```|\bfor\s*\(|\bwhile\s*\(|\b(?:__global__|__fadd|__fmul|__fsub|__fdiv|__ballot|__popc|__ffs)\b|\+=|>>=|<<="
-)
-_RE_GATE_STRICT_FP_HEX = re.compile(
-    r"\b0x[0-9a-fA-F]+\b|"
-    r"\b\d+(?:\.\d+)?[eE][+-]?\d+\b|"
-    r"\b\d+\.\d+[fF]\b|"
-    r"\d+\s*(?:\^\s*\d+|[²³⁴⁵⁶⁷⁸⁹⁰¹]+)"
-)
-_RE_GATE_DECIMAL = re.compile(r"\b\d+\.\d+\b")
-_RE_GATE_VERSION_DECIMAL = re.compile(
-    r"(?:fig\.?|table|section|sec\.?|chapter|ch\.?|cuda|opencl|openmp|opengl|sm_|v|第)\s*\d+\.\d+",
-    re.IGNORECASE,
-)
-_RE_GATE_INT = re.compile(r"\b\d+\b")
-_RE_GATE_UNIT_OR_MATH = re.compile(
-    r"(?:\b(?:KiB|MiB|GiB|TiB|KB|MB|GB|TB|ms|us|ns|MHz|GHz|FLOP|FLOPS|GFLOP|TFLOP|ULP|ceil|floor|mod|gcd|lcm|log2)\b|"
-    r"(?<=\d)\s*(?:B|%|bit|bits|byte|bytes)\b|"
-    r"[×÷*/%=]|"
-    r"计算|带宽|吞吐|利用率|占用率|舍入|精度|误差|周期|拍数|字节|行距|偏移|线性号|多少|总计|求和|归约|平方|占比|比例|加速比|"
-    r"矩阵|行列式|特征值|方程|求导|积分|概率|方差|期望|最短路|拓扑排序|最大流|"
-    r"\b(?:throughput|bandwidth|utilization|occupancy|latency|bytes|cycles|round(?:ing)?|precision)\b)",
-    re.IGNORECASE,
-)
-
-
-def should_enable_python_calc(
-    parsed_q: ParsedQuestion,
-    *,
-    extra_keywords: list[str] | None = None,
-) -> tuple[bool, list[str]]:
-    """Domain-agnostic rule-based gate deciding whether to expose `python_calc` for a question."""
-    parts = [parsed_q.stem or parsed_q.raw_text]
-    if parsed_q.options:
-        parts.extend(opt.text for opt in parsed_q.options)
-    full = "\n".join(p for p in parts if p)
-    if not full:
-        return False, []
-
-    reasons: list[str] = []
-    if _RE_GATE_CODE.search(full):
-        reasons.append("code")
-    if _RE_GATE_STRICT_FP_HEX.search(full):
-        reasons.append("fp_sci_hex")
-
-    has_unit_math = bool(_RE_GATE_UNIT_OR_MATH.search(full))
-    if not reasons and has_unit_math:
-        cleaned = _RE_GATE_VERSION_DECIMAL.sub(" ", full)
-        if _RE_GATE_DECIMAL.search(cleaned):
-            reasons.append("decimal_math")
-
-    nums = [int(x) for x in _RE_GATE_INT.findall(full)]
-    if has_unit_math and len(nums) >= 4:
-        reasons.append("multi_num_math")
-    elif has_unit_math and len(nums) >= 2 and any(n >= 1000 for n in nums):
-        reasons.append("large_num_math")
-
-    if extra_keywords:
-        low = full.lower()
-        for kw in extra_keywords:
-            k = str(kw or "").strip().lower()
-            if k and k in low:
-                reasons.append(f"keyword:{k}")
-                break
-
-    return bool(reasons), reasons
-
-
 def _build_tool_description(
     active_libs: Sequence[str],
     *,
@@ -997,7 +926,7 @@ def _build_tool_description(
         f"- {third_party_section}{custom_section}\n"
         "File I/O, network, subprocesses, reflection dunders (`__*__`), and builtins like `open`/`exec`/`eval`/`getattr` are blocked. "
         "Use `print(...)`, end with an expression, or assign `result = ...` to return output. "
-        "Pack all sub-checks into one concise script; skip calling for trivial mental arithmetic. "
+        "Combine checks into one concise script when possible; trivial one-step arithmetic does not need a call. "
         "Failed validation/runtime calls do not consume the successful call quota."
     )
 

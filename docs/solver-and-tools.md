@@ -59,15 +59,13 @@
 - 特性：当前知识库的集合名称、条目数与 `profile.yaml` 中的 `description` 会自动注入工具描述；自动跳过预检索或前序工具调用中已返回过的 `chunk_id`（并在返回中附 `skipped_duplicates`、`skipped_titles` 与提示），按 `retrieval.tool_char_budget`（默认 `4000`）限制单次工具返回的正文总长度（超限置 `truncated_by_budget: true`）；所有新命中的来源都会追加到 `tool_sources`。
 
 ### `python_calc`
-- 开关：`tools.python_calc.enabled`（支持 `false` / `true` / `"auto"`，默认 `false`），单题成功配额 `tools.python_calc.max_calls`（默认 `2`，失败调用不计入成功配额并另设失败上限 `max(4, max_calls * 2)`），超时 `timeout_sec`（默认 `5.0`）、内存上限 `memory_limit_mb`（默认 `1024`）、输出上限 `max_output_chars`（默认 `2000`），可选执行环境 `python_executable`（留空使用当前运行时），预注入第三方计算库 `tools.python_calc.libraries`（默认 `["numpy", "sympy", "mpmath", "networkx"]`），以及自定义注入列表 `tools.python_calc.custom_injections`（支持模块与指定函数/符号）。
+- 开关：`tools.python_calc.enabled`（布尔值，默认 `false`；兼容旧配置 `"auto"` / `"always"`），单题成功配额 `tools.python_calc.max_calls`（默认 `2`，失败调用不计入成功配额并另设失败上限 `max(4, max_calls * 2)`），超时 `timeout_sec`（默认 `5.0`）、内存上限 `memory_limit_mb`（默认 `1024`）、输出上限 `max_output_chars`（默认 `2000`），可选执行环境 `python_executable`（留空使用当前运行时），预注入第三方计算库 `tools.python_calc.libraries`（默认 `["numpy", "sympy", "mpmath", "networkx"]`），以及自定义注入列表 `tools.python_calc.custom_injections`（支持模块与指定函数/符号）。
 - 在 Web 设置页独立的「工具配置」标签页中，各工具以与「本地服务」一致的卡片模型管理；`python_calc` 卡片内支持选择/探测 Python 执行环境、一键快速选择基础计算库、浏览模块导出符号并逐项检验自定义注入项是否可用或被安全拦截。
 - 通过命令行按学科一键切换（写入 `kb/<name>/profile.yaml`）：
   ```bash
   tome config toggle-tool --kb gpu_exam python_calc on
-  tome config toggle-tool --kb gpu_exam python_calc auto
   tome config toggle-tool --kb gpu_exam python_calc off
   ```
-- **自动门控（`auto`）**：根据题面与选项中的代码片段、浮点/科学计数/幂次/十六进制字面量、多数字量纲/矩阵/方程/概率/图论计算词及可选 `gate_extra_keywords` 决定单题是否注册 `python_calc`，纯概念题不暴露工具 schema。
 - **单题配额与 KV Cache 保持**：单题调用达到 `max_calls` 上限时，工具返回配额耗尽错误提示，请求前缀中的 `tools` 列表保持不变以复用 KV cache。
 - **受控预注入执行与白名单 `import` 绑定**：在独立子进程（`<python_executable> -E _python_worker.py`，启动时剔除脚本目录与空 CWD 项）中执行完整标准 Python 3 代码（`**` 为幂，`^` 为按位异或），唯一入参为 `code`：
   - **白名单 `import` 容错绑定**：AST 层仅允许引用当前已预注入模块/符号（常驻标准库、已启用基础库、自定义注入项）的 `import` / `from ... import ...`，并改写为对预加载对象字典的只读查找；不暴露 `__import__`，拒绝相对导入、通配符导入以及任意未授权/系统模块导入。

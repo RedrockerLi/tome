@@ -18,7 +18,6 @@ from tome.tools.python_calc import (
     normalize_custom_injections,
     probe_python_environment,
     run_python_calc,
-    should_enable_python_calc,
     validate_python_code,
     validate_python_executable,
 )
@@ -167,9 +166,12 @@ def test_python_calc_dynamic_tool_schema_and_prompt(tmp_path) -> None:
     assert "sp/sympy" not in tool_np.description
     assert "nx/networkx" not in tool_np.description
     assert "non-whitelisted/system modules are blocked" in tool_np.parameters["properties"]["code"]["description"]
+    assert "trivial one-step arithmetic" in tool_np.description
 
     prompt_np = build_system_prompt(profile, q, ["python_calc"], python_calc_libraries=["numpy"])
     assert "仅允许白名单内预注入模块/符号的 `import`" in prompt_np
+    assert "优先调用 `python_calc`" in prompt_np
+    assert "简单口算" not in prompt_np
     assert "`np`" in prompt_np
     assert "`sp`" not in prompt_np
     assert "`nx`" not in prompt_np
@@ -371,39 +373,6 @@ def test_python_calc_quota_separation() -> None:
     out_flim, ok_flim = reg2.execute("python_calc", json.dumps({"code": "1 + 1"}))
     assert ok_flim is False
     assert "failure limit (4) reached" in json.loads(out_flim)["error"]
-
-
-def test_should_enable_python_calc_gating() -> None:
-    concept_q = parse_question(
-        "Which memory space is read-only and cached in CUDA 12.0 (see Fig. 6.2)?\n"
-        "A. Constant memory\nB. Global memory\nC. Local memory\nD. Shared memory"
-    )
-    on_c, reasons_c = should_enable_python_calc(concept_q)
-    assert on_c is False
-    assert reasons_c == []
-
-    cfg_q = parse_question(
-        "控制流只有 S→A、S→B、A→J、B→J、J→E，E 为唯一出口。S 的直接后支配节点是哪一个？\n"
-        "A. A\nB. J\nC. E\nD. B"
-    )
-    assert should_enable_python_calc(cfg_q)[0] is False
-
-    fp_q = parse_question(
-        "```cpp\nfloat x = __fadd_rn(16777216.0f, 1.0f);\n```\n"
-        "已知 16777216 = 2²⁴，按 IEEE binary32 最近偶数舍入，结果是多少？\n"
-        "A. 11\nB. 8\nC. 9\nD. 10"
-    )
-    on_fp, reasons_fp = should_enable_python_calc(fp_q)
-    assert on_fp is True
-    assert "code" in reasons_fp
-
-    bw_q = parse_question(
-        "向量长度 12000000，每项读写 12 B，耗时 0.6 ms，有效带宽是多少？\n"
-        "A. 120 GB/s\nB. 240 GB/s"
-    )
-    assert should_enable_python_calc(bw_q)[0] is True
-
-    assert should_enable_python_calc(concept_q, extra_keywords=["constant memory"])[0] is True
 
 
 def test_tool_registry_execution_and_errors() -> None:

@@ -106,7 +106,7 @@ tome kb-init gpu_exam --domain "GPU 架构与编程"
 ```
 
 `profile.yaml` 中工具、检索与 Agent 的主要配置项（按学科隔离）：
-- `tools`：`search_knowledge`（`enabled`、`default_top_k`、`max_top_k`）、`python_calc`（`enabled: off|auto|always`、`max_calls`、`timeout_sec`、`memory_limit_mb`、`max_output_chars`、`libraries`、`gate_extra_keywords`）
+- `tools`：`search_knowledge`（`enabled`、`default_top_k`、`max_top_k`）、`python_calc`（`enabled`、`max_calls`、`timeout_sec`、`memory_limit_mb`、`max_output_chars`、`libraries`）
 - `retrieval`：`prefetch_enabled`、`per_option_prefetch`、`prefetch_top_k`、`prefetch_char_budget`、`per_snippet_chars`、`rrf_k`、`dense_weight`、`lexical_weight`
 - `agent`：`max_tool_rounds`（默认 `4`）、`choice_system_prompt`、`open_system_prompt`
 - `synonyms`：可选同义词组列表，仅用于查询扩展
@@ -161,7 +161,7 @@ tome config set retrieval.prefetch_top_k 10 --kb gpu_exam
 tome config set models.profiles.qwen4-text.model gpt-4o-mini
 
 # 开关工具（修改指定知识库的 kb/<name>/profile.yaml）
-tome config toggle-tool --kb gpu_exam python_calc auto
+tome config toggle-tool --kb gpu_exam python_calc on
 tome config toggle-tool --kb gpu_exam python_calc off
 
 # 切换角色绑定的模型 profile

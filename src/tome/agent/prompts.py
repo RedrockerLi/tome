@@ -72,13 +72,11 @@ def _build_python_calc_prompt_hint(
     direct_example = "G = nx.DiGraph()" if "networkx" in active_libs else "x = sqrt(2)"
 
     return (
-        "涉及逐次 IEEE binary32 浮点舍入（`fadd_rn`/`fmul_rn`/`f32`/`ulp32`）、位掩码统计（`popc`/`ffs`）、"
-        "循环/访存/warp 模拟、大数或多位小数单位换算以及多步数值推导时，可调用 `python_calc` 一次性编写简洁的标准 Python 3 脚本验证；"
+        "涉及数值计算、代码追踪/模拟、位运算、浮点舍入、符号推导或图论/控制流分析时，"
+        "优先调用 `python_calc` 编写简洁的 Python 3 脚本验证结果；"
         f"所有允许的模块与函数已预注入全局作用域，直接调用即可（例如 `{direct_example}`；含 `math`/`Fraction`/`Decimal`/`struct` 等标准库、"
         "`f32`/`popc`/`ffs` 等 helper"
-        f"{lib_clause}{custom_clause}）；仅允许白名单内预注入模块/符号的 `import`，其余外部/系统 `import` 会被拦截；"
-        "幂用 `**`、异或用 `^`，用 `print(...)` 或末尾表达式输出结果；"
-        "简单口算（两位数四则运算、常见 2 的幂整除）不要调用 `python_calc`"
+        f"{lib_clause}{custom_clause}）；仅允许白名单内预注入模块/符号的 `import`"
     )
 
 
