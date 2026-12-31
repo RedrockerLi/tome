@@ -24,23 +24,20 @@ _KB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 MODEL_ROLES = ("solver_text", "vision", "embedding")
 
-DEFAULT_RETRIEVAL: dict[str, Any] = {
-    "prefetch_enabled": True,
-    "per_option_prefetch": True,
-    "prefetch_top_k": 8,
-    "prefetch_char_budget": 6000,
-    "per_snippet_chars": 1000,
-    "rrf_k": 40,
-    "dense_weight": 1.15,
-    "lexical_weight": 1.0,
-}
-
 DEFAULT_TOOLS: dict[str, Any] = {
     "search_knowledge": {
         "enabled": True,
         "default_top_k": 5,
         "max_top_k": 12,
         "max_output_chars": 4000,
+        "prefetch_enabled": True,
+        "per_option_prefetch": True,
+        "prefetch_top_k": 8,
+        "prefetch_char_budget": 6000,
+        "per_snippet_chars": 1000,
+        "rrf_k": 40,
+        "dense_weight": 1.15,
+        "lexical_weight": 1.0,
     },
     "python_calc": {
         "enabled": False,
@@ -193,7 +190,6 @@ class KBProfile:
     query_instruction: str = ""
     collections: dict[str, CollectionConfig] = field(default_factory=dict)
     tools: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_TOOLS))
-    retrieval: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_RETRIEVAL))
     agent: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_AGENT))
     synonyms: list[list[str]] = field(default_factory=list)
     ocr_replacements: list[tuple[str, str]] = field(default_factory=list)
@@ -622,7 +618,6 @@ def load_kb_profile(kb_name: str, root: Path | None = None, global_cfg: GlobalCo
             )
 
     tools = _deep_merge(DEFAULT_TOOLS, raw.get("tools") or {})
-    retrieval = _deep_merge(DEFAULT_RETRIEVAL, raw.get("retrieval") or {})
     agent = _deep_merge(DEFAULT_AGENT, raw.get("agent") or {})
 
     synonyms: list[list[str]] = []
@@ -659,7 +654,6 @@ def load_kb_profile(kb_name: str, root: Path | None = None, global_cfg: GlobalCo
         query_instruction=str(raw.get("query_instruction") or ""),
         collections=collections,
         tools=tools,
-        retrieval=retrieval,
         agent=agent,
         synonyms=synonyms,
         ocr_replacements=ocr_replacements,
@@ -688,7 +682,6 @@ def init_kb(kb_name: str, domain: str, root: Path | None = None, global_cfg: Glo
         ),
         "collections": {},
         "tools": copy.deepcopy(DEFAULT_TOOLS),
-        "retrieval": copy.deepcopy(DEFAULT_RETRIEVAL),
         "agent": copy.deepcopy(DEFAULT_AGENT),
         "synonyms": [],
     }

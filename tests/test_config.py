@@ -78,7 +78,9 @@ def test_init_and_load_kb_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert (profile.kb_dir / "benchmarks").is_dir()
     assert profile.tool_enabled("search_knowledge") is True
     assert profile.tools["search_knowledge"]["max_output_chars"] == 4000
-    assert "tool_char_budget" not in profile.retrieval
+    assert profile.tools["search_knowledge"]["prefetch_enabled"] is True
+    assert profile.tools["search_knowledge"]["prefetch_top_k"] == 8
+    assert "retrieval" not in profile.raw
     assert profile.tool_enabled("python_calc") is False
     assert profile.agent["time_budget_sec"] == 200.0
     assert profile.agent["wrapup_reserve_sec"] == 40.0

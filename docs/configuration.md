@@ -219,6 +219,14 @@ tools:
     default_top_k: 5
     max_top_k: 12
     max_output_chars: 4000
+    prefetch_enabled: true
+    per_option_prefetch: true
+    prefetch_top_k: 8
+    prefetch_char_budget: 6000
+    per_snippet_chars: 1000
+    rrf_k: 40
+    dense_weight: 1.15
+    lexical_weight: 1.0
   python_calc:
     enabled: false
     max_calls: 2
@@ -228,16 +236,6 @@ tools:
     python_executable: ""
     libraries: [numpy, sympy, mpmath, networkx]
     custom_injections: []
-
-retrieval:
-  prefetch_enabled: true
-  per_option_prefetch: true
-  prefetch_top_k: 8
-  prefetch_char_budget: 6000
-  per_snippet_chars: 1000
-  rrf_k: 40
-  dense_weight: 1.15
-  lexical_weight: 1.0
 
 agent:
   max_tool_rounds: 4
@@ -286,6 +284,14 @@ synonyms:
 | `tools.search_knowledge.default_top_k` | int | `5` | 工具默认返回条数 |
 | `tools.search_knowledge.max_top_k` | int | `12` | 工具允许请求的最大返回条数 |
 | `tools.search_knowledge.max_output_chars` | int | `4000` | 单次 `search_knowledge` 返回正文的总字符上限（`200`–`32000`） |
+| `tools.search_knowledge.prefetch_enabled` | bool | `true` | 解题前是否执行默认预检索 |
+| `tools.search_knowledge.per_option_prefetch` | bool | `true` | 选择题预检索时是否为实质性选项构造子查询 |
+| `tools.search_knowledge.prefetch_top_k` | int | `8` | 预检索最终保留的最大片段数（`1`–`50`） |
+| `tools.search_knowledge.prefetch_char_budget` | int | `6000` | 预检索拼入提示词的总字符预算（最小 `200`） |
+| `tools.search_knowledge.per_snippet_chars` | int | `1000` | 单个检索片段最大字符数（预检索与主动调用共用，最小 `100`） |
+| `tools.search_knowledge.rrf_k` | int | `40` | RRF 平滑常数 `1 / (rrf_k + rank)`（最小 `1`） |
+| `tools.search_knowledge.dense_weight` | float | `1.15` | 向量检索分支权重（`>= 0`） |
+| `tools.search_knowledge.lexical_weight` | float | `1.0` | SQLite FTS5 BM25 词法分支权重（`>= 0`） |
 | `tools.python_calc.enabled` | bool | `false` | 是否向模型开放 `python_calc` 工具 |
 | `tools.python_calc.max_calls` | int | `2` | 单题 `python_calc` 最大成功调用次数（`<= 0` 表示不限；失败调用不消耗成功配额） |
 | `tools.python_calc.timeout_sec` | float | `5.0` | 单次子进程执行硬超时秒数（`1.0`–`30.0`） |
@@ -294,19 +300,6 @@ synonyms:
 | `tools.python_calc.python_executable` | string | `""` | 执行沙箱子进程的 Python 解释器路径；留空使用当前 `tome` 运行环境 |
 | `tools.python_calc.libraries` | string[] | `["numpy", "sympy", "mpmath", "networkx"]` | 预注入的第三方计算库列表（支持 `numpy`/`sympy`/`mpmath`/`networkx`/`scipy`） |
 | `tools.python_calc.custom_injections` | object[] | `[]` | 自定义预注入模块/函数列表，每项为 `{kind: "module"\|"symbol", target, alias, hint}`；保存与执行时均强制通过危险模块黑名单与标识符校验 |
-
-#### `retrieval`
-
-| 字段 | 类型 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `prefetch_enabled` | bool | `true` | 解题前是否执行默认预检索 |
-| `per_option_prefetch` | bool | `true` | 选择题预检索时是否为实质性选项构造子查询 |
-| `prefetch_top_k` | int | `8` | 预检索最终保留的最大片段数 |
-| `prefetch_char_budget` | int | `6000` | 预检索拼入提示词的总字符预算 |
-| `per_snippet_chars` | int | `1000` | 单个检索片段最大字符数（预检索与工具返回共用） |
-| `rrf_k` | float | `40` | RRF 平滑常数 `1 / (rrf_k + rank)` |
-| `dense_weight` | float | `1.15` | 向量检索分支权重 |
-| `lexical_weight` | float | `1.0` | SQLite FTS5 BM25 词法分支权重 |
 
 #### `agent` 与 `synonyms`
 
@@ -335,7 +328,7 @@ tome config show --kb gpu_exam --key tools
 
 # 设置点分键（不传 --kb 修改 config.yaml，传 --kb 修改对应 profile.yaml）
 tome config set models.profiles.qwen4-text.max_tokens 16384
-tome config set retrieval.prefetch_top_k 10 --kb gpu_exam
+tome config set tools.search_knowledge.prefetch_top_k 10 --kb gpu_exam
 tome config set tools.python_calc.enabled true --kb gpu_exam
 
 # 开关工具（修改指定学科 kb/<name>/profile.yaml 中的 tools.<tool_name>.enabled）

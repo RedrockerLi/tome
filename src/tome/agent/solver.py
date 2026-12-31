@@ -485,7 +485,8 @@ class TomeSolver:
         prefetch_context = ""
         prefetch_sources: list[dict[str, Any]] = []
         retrieval_attempted = False
-        if bool(self.profile.retrieval.get("prefetch_enabled", True)):
+        sk_cfg = self.tools_cfg.get("search_knowledge") or {}
+        if bool(sk_cfg.get("prefetch_enabled", True)):
             retrieval_attempted = True
             emit({"event": "stage", "stage": "prefetch"})
             prefetch_context, hits = self.retriever.prefetch(parsed_q)

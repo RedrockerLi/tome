@@ -442,8 +442,7 @@ def test_search_knowledge_deduplicates_across_calls_and_seen_ids(tmp_path) -> No
         kb_dir=tmp_path,
         profile_path=tmp_path / "profile.yaml",
         collections={"notes": CollectionConfig(name="notes")},
-        tools={"search_knowledge": {"enabled": True, "default_top_k": 5, "max_top_k": 12, "max_output_chars": 4000}},
-        retrieval={"per_snippet_chars": 1000},
+        tools={"search_knowledge": {"enabled": True, "default_top_k": 5, "max_top_k": 12, "max_output_chars": 4000, "per_snippet_chars": 1000}},
     )
     sources: list[dict[str, object]] = []
     seen = {"c1"}
@@ -479,8 +478,7 @@ def test_search_knowledge_enforces_max_output_chars(tmp_path) -> None:
         kb_dir=tmp_path,
         profile_path=tmp_path / "profile.yaml",
         collections={"notes": CollectionConfig(name="notes")},
-        tools={"search_knowledge": {"enabled": True, "default_top_k": 5, "max_top_k": 12, "max_output_chars": 600}},
-        retrieval={"per_snippet_chars": 1000},
+        tools={"search_knowledge": {"enabled": True, "default_top_k": 5, "max_top_k": 12, "max_output_chars": 600, "per_snippet_chars": 1000}},
     )
     sources: list[dict[str, object]] = []
     tool = create_search_knowledge_tool(

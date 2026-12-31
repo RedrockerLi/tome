@@ -85,7 +85,7 @@ def _sanitize_meta(
         "base_url": llm_profile.base_url if llm_profile else "",
         "embedding_model": embedding_model,
         "collections": dict(collections),
-        "prefetch_enabled": bool(kb_profile.retrieval.get("prefetch_enabled", True)),
+        "prefetch_enabled": bool((tools_cfg.get("search_knowledge") or {}).get("prefetch_enabled", True)),
         "python_calc_enabled": _tool_enabled(tools_cfg, "python_calc"),
         "python_calc_max_calls": int((tools_cfg.get("python_calc") or {}).get("max_calls", 2)),
         "python_calc_libraries": list((tools_cfg.get("python_calc") or {}).get("libraries", [])),

@@ -651,18 +651,72 @@
               </select>
             </div>
           </div>
-          <div class="settings-grid-3">
-            <div class="settings-field">
-              <label>检索默认返回条数 (default_top_k)</label>
-              <input type="number" min="1" max="50" step="1" data-bind="tools.search_knowledge.default_top_k" data-type="int" value="${esc(sk.default_top_k ?? 5)}" />
+          <div class="tool-subblock">
+            <div class="settings-toolbar-row">
+              <strong>主动调用配额（模型按需检索）</strong>
             </div>
-            <div class="settings-field">
-              <label>检索最大返回条数 (max_top_k)</label>
-              <input type="number" min="1" max="50" step="1" data-bind="tools.search_knowledge.max_top_k" data-type="int" value="${esc(sk.max_top_k ?? 12)}" />
+            <div class="settings-grid-3">
+              <div class="settings-field">
+                <label>检索默认返回条数 (default_top_k)</label>
+                <input type="number" min="1" max="50" step="1" data-bind="tools.search_knowledge.default_top_k" data-type="int" value="${esc(sk.default_top_k ?? 5)}" />
+              </div>
+              <div class="settings-field">
+                <label>检索最大返回条数 (max_top_k)</label>
+                <input type="number" min="1" max="50" step="1" data-bind="tools.search_knowledge.max_top_k" data-type="int" value="${esc(sk.max_top_k ?? 12)}" />
+              </div>
+              <div class="settings-field">
+                <label>单次输出字符上限 (max_output_chars)</label>
+                <input type="number" min="200" max="32000" step="200" data-bind="tools.search_knowledge.max_output_chars" data-type="int" value="${esc(sk.max_output_chars ?? 4000)}" />
+              </div>
             </div>
-            <div class="settings-field">
-              <label>单次输出字符上限 (max_output_chars)</label>
-              <input type="number" min="200" max="32000" step="200" data-bind="tools.search_knowledge.max_output_chars" data-type="int" value="${esc(sk.max_output_chars ?? 4000)}" />
+          </div>
+
+          <div class="tool-subblock">
+            <div class="settings-toolbar-row">
+              <strong>题前自动预检（Prefetch）</strong>
+            </div>
+            <div class="settings-grid">
+              <label class="settings-check">
+                <input type="checkbox" data-bind="tools.search_knowledge.prefetch_enabled" ${sk.prefetch_enabled ? "checked" : ""} />
+                <span>启用题前自动预检 (prefetch_enabled)</span>
+              </label>
+              <label class="settings-check">
+                <input type="checkbox" data-bind="tools.search_knowledge.per_option_prefetch" ${sk.per_option_prefetch ? "checked" : ""} />
+                <span>按选项独立预检 (per_option_prefetch)</span>
+              </label>
+            </div>
+            <div class="settings-grid">
+              <div class="settings-field">
+                <label>预检 Top-K (prefetch_top_k)</label>
+                <input type="number" min="1" max="50" step="1" data-bind="tools.search_knowledge.prefetch_top_k" data-type="int" value="${esc(sk.prefetch_top_k ?? 8)}" />
+              </div>
+              <div class="settings-field">
+                <label>预检字符预算 (prefetch_char_budget)</label>
+                <input type="number" min="200" step="200" data-bind="tools.search_knowledge.prefetch_char_budget" data-type="int" value="${esc(sk.prefetch_char_budget ?? 6000)}" />
+              </div>
+            </div>
+          </div>
+
+          <div class="tool-subblock">
+            <div class="settings-toolbar-row">
+              <strong>混合检索与片段参数（预检与主动调用共用）</strong>
+            </div>
+            <div class="settings-grid-3">
+              <div class="settings-field">
+                <label>单片段最大字符 (per_snippet_chars)</label>
+                <input type="number" min="100" step="100" data-bind="tools.search_knowledge.per_snippet_chars" data-type="int" value="${esc(sk.per_snippet_chars ?? 1000)}" />
+              </div>
+              <div class="settings-field">
+                <label>RRF K 值 (rrf_k)</label>
+                <input type="number" min="1" step="1" data-bind="tools.search_knowledge.rrf_k" data-type="int" value="${esc(sk.rrf_k ?? 40)}" />
+              </div>
+              <div class="settings-field">
+                <label>Dense / Lexical 权重</label>
+                <div style="display:flex; gap:6px;">
+                  <input type="number" min="0" step="0.05" data-bind="tools.search_knowledge.dense_weight" data-type="float" value="${esc(sk.dense_weight ?? 1.15)}" title="dense_weight" />
+                  <input type="number" min="0" step="0.05" data-bind="tools.search_knowledge.lexical_weight" data-type="float" value="${esc(sk.lexical_weight ?? 1.0)}" title="lexical_weight" />
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -683,7 +737,7 @@
             </div>
           </div>
 
-          <div class="pycalc-subblock">
+          <div class="tool-subblock">
             <div class="settings-toolbar-row">
               <strong>Python 执行环境与沙箱配额</strong>
               ${envStatusHtml}
@@ -718,7 +772,7 @@
             </div>
           </div>
 
-          <div class="pycalc-subblock">
+          <div class="tool-subblock">
             <div class="settings-toolbar-row">
               <strong>基础计算库（快速选择）</strong>
               <div class="pycalc-preset-bar">
@@ -731,7 +785,7 @@
             <div class="settings-hint">标准库（math/fractions/decimal/statistics/itertools/struct 等）与 IEEE binary32/位运算 helper 始终预注入；代码内仅允许白名单内预注入模块/符号的 import。</div>
           </div>
 
-          <div class="pycalc-subblock">
+          <div class="tool-subblock">
             <div class="settings-toolbar-row">
               <strong>自定义注入（模块 / 函数）</strong>
               <div class="settings-toolbar-group">
@@ -750,10 +804,9 @@
     `;
   }
 
-  function renderSolverKbTab() {
+  function renderSolverTab() {
     const d = ui.draft;
     const agent = d.agent || {};
-    const ret = d.retrieval || {};
 
     return `
       <div class="settings-section">
@@ -782,48 +835,6 @@
         <div class="settings-field">
           <label>简答题附加系统提示词 (open_system_prompt，可留空)</label>
           <textarea data-bind="agent.open_system_prompt" rows="2" placeholder="可选：补充开放题作答要求">${esc(agent.open_system_prompt || "")}</textarea>
-        </div>
-      </div>
-
-      <div class="settings-section">
-        <div class="settings-section-head">
-          <h3>RAG 混合检索参数（当前知识库: ${esc(d.kb_name)}）</h3>
-          <span class="muted">写入 kb/${esc(d.kb_name)}/profile.yaml</span>
-        </div>
-        <div class="settings-grid">
-          <label class="settings-check">
-            <input type="checkbox" data-bind="retrieval.prefetch_enabled" ${ret.prefetch_enabled ? "checked" : ""} />
-            <span>启用题前自动预检 (prefetch_enabled)</span>
-          </label>
-          <label class="settings-check">
-            <input type="checkbox" data-bind="retrieval.per_option_prefetch" ${ret.per_option_prefetch ? "checked" : ""} />
-            <span>按选项独立预检 (per_option_prefetch)</span>
-          </label>
-        </div>
-        <div class="settings-grid-3">
-          <div class="settings-field">
-            <label>预检 Top-K</label>
-            <input type="number" min="1" max="50" step="1" data-bind="retrieval.prefetch_top_k" data-type="int" value="${esc(ret.prefetch_top_k ?? 8)}" />
-          </div>
-          <div class="settings-field">
-            <label>预检字符预算</label>
-            <input type="number" min="200" step="200" data-bind="retrieval.prefetch_char_budget" data-type="int" value="${esc(ret.prefetch_char_budget ?? 6000)}" />
-          </div>
-          <div class="settings-field">
-            <label>单片段最大字符</label>
-            <input type="number" min="100" step="100" data-bind="retrieval.per_snippet_chars" data-type="int" value="${esc(ret.per_snippet_chars ?? 1000)}" />
-          </div>
-          <div class="settings-field">
-            <label>RRF K 值</label>
-            <input type="number" min="1" step="1" data-bind="retrieval.rrf_k" data-type="int" value="${esc(ret.rrf_k ?? 40)}" />
-          </div>
-          <div class="settings-field">
-            <label>Dense / Lexical 权重</label>
-            <div style="display:flex; gap:6px;">
-              <input type="number" min="0" step="0.05" data-bind="retrieval.dense_weight" data-type="float" value="${esc(ret.dense_weight ?? 1.15)}" title="dense_weight" />
-              <input type="number" min="0" step="0.05" data-bind="retrieval.lexical_weight" data-type="float" value="${esc(ret.lexical_weight ?? 1.0)}" title="lexical_weight" />
-            </div>
-          </div>
         </div>
       </div>
     `;
@@ -908,7 +919,7 @@
     if (ui.tab === "models") body.innerHTML = renderModelsTab();
     else if (ui.tab === "services") body.innerHTML = renderServicesTab();
     else if (ui.tab === "tools") body.innerHTML = renderToolsTab();
-    else if (ui.tab === "solver_kb") body.innerHTML = renderSolverKbTab();
+    else if (ui.tab === "solver") body.innerHTML = renderSolverTab();
     else if (ui.tab === "general") body.innerHTML = renderGeneralTab();
 
     const saveBtn = $("btn-settings-save");
@@ -1426,7 +1437,6 @@
       exam: payload.exam,
       tools: payload.tools,
       agent: payload.agent,
-      retrieval: payload.retrieval,
     };
   }
 

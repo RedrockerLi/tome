@@ -113,7 +113,7 @@ class HybridRetriever:
         if not q or top_k <= 0:
             return []
 
-        ret_cfg = self.profile.retrieval
+        ret_cfg = self.profile.tools.get("search_knowledge") or {}
         rrf_k = float(ret_cfg.get("rrf_k", 40))
         lex_w = float(ret_cfg.get("lexical_weight", 1.0))
         dense_w = float(ret_cfg.get("dense_weight", 1.15))
@@ -189,7 +189,7 @@ class HybridRetriever:
 
     def prefetch(self, parsed_q: ParsedQuestion) -> tuple[str, list[RetrievalHit]]:
         """Single batched prefetch combining main stem query and substantive option sub-queries."""
-        ret_cfg = self.profile.retrieval
+        ret_cfg = self.profile.tools.get("search_knowledge") or {}
         top_k = int(ret_cfg.get("prefetch_top_k", 8))
         char_budget = int(ret_cfg.get("prefetch_char_budget", 6000))
         per_snippet = int(ret_cfg.get("per_snippet_chars", 1000))

@@ -109,7 +109,8 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
         assert body["models"]["profiles"]["qwen-text"]["api_key_configured"] is True
         assert body["models"]["profiles"]["qwen-emb"]["service"] == "embedding_local"
         assert body["tools"]["search_knowledge"]["max_output_chars"] == 4000
-        assert "tool_char_budget" not in body["retrieval"]
+        assert body["tools"]["search_knowledge"]["prefetch_top_k"] == 8
+        assert "retrieval" not in body
         assert body["tools"]["python_calc"]["enabled"] is False
         assert "gate_extra_keywords" not in body["tools"]["python_calc"]
         assert body["tools"]["python_calc"]["python_executable"] == ""
@@ -130,6 +131,8 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
         assert r_js.status_code == 200
         assert "no-cache" in r_js.headers.get("cache-control", "").lower()
         assert "工具配置" in r_index.text
+        assert "解题配置" in r_index.text
+        assert "解题与检索" not in r_index.text
         assert "renderToolsTab" in r_js.text
 
         # 2. Warm up solver once, then PUT partial updates across global & KB settings.
@@ -160,6 +163,7 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
                 "tools": {
                     "search_knowledge": {
                         "max_output_chars": 3600,
+                        "prefetch_top_k": 10,
                     },
                     "python_calc": {
                         "enabled": True,
@@ -170,7 +174,6 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
                     },
                 },
                 "agent": {"time_budget_sec": 150.0, "max_tool_rounds": 3},
-                "retrieval": {"prefetch_top_k": 10},
             },
         ).json()
 
@@ -194,8 +197,8 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
         saved_prof = yaml.safe_load(prof_path.read_text(encoding="utf-8"))
         assert saved_prof["synonyms"] == [["warp", "线程束"]]
         assert saved_prof["tools"]["search_knowledge"]["max_output_chars"] == 3600
-        assert "tool_char_budget" not in saved_prof["retrieval"]
-        assert saved_prof["retrieval"]["prefetch_top_k"] == 10
+        assert saved_prof["tools"]["search_knowledge"]["prefetch_top_k"] == 10
+        assert "retrieval" not in saved_prof
         assert saved_prof["tools"]["python_calc"]["enabled"] is True
         assert saved_prof["tools"]["python_calc"]["timeout_sec"] == 8.0
         assert saved_prof["tools"]["python_calc"]["memory_limit_mb"] == 768
@@ -265,7 +268,7 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
         )
         assert r_insp_blk.status_code == 400
         assert saved_prof["agent"]["time_budget_sec"] == 150.0
-        assert saved_prof["retrieval"]["prefetch_top_k"] == 10
+        assert saved_prof["tools"]["search_knowledge"]["prefetch_top_k"] == 10
 
         # Service control REST actions.
         assert client.post("/api/services/embedding_local/start").status_code == 200

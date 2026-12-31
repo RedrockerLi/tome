@@ -22,7 +22,9 @@ def create_search_knowledge_tool(
     tool_cfg = effective_tools.get("search_knowledge") or {}
     default_top_k = int(tool_cfg.get("default_top_k", 5))
     max_top_k = int(tool_cfg.get("max_top_k", 12))
-    snippet_limit = int(kb_profile.retrieval.get("per_snippet_chars", 1000))
+    snippet_limit = int(
+        tool_cfg.get("per_snippet_chars", DEFAULT_TOOLS["search_knowledge"]["per_snippet_chars"])
+    )
     max_output_chars = max(
         200,
         int(tool_cfg.get("max_output_chars", DEFAULT_TOOLS["search_knowledge"]["max_output_chars"])),

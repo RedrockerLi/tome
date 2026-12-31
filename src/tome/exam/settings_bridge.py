@@ -11,7 +11,6 @@ from tome.config import (
     DEFAULT_AGENT,
     DEFAULT_MODELS,
     DEFAULT_OCR,
-    DEFAULT_RETRIEVAL,
     DEFAULT_TOOLS,
     GlobalConfig,
     check_api_key_configured,
@@ -141,7 +140,6 @@ class SettingsBridge:
                 "python_calc_library_catalog": lib_catalog,
                 "python_calc_env_probe": env_probe,
                 "agent": self._serialize_agent(kb),
-                "retrieval": self._serialize_retrieval(kb),
             }
         out["service_statuses"] = s.service_manager.all_statuses(probe=False)
         return out
@@ -280,14 +278,21 @@ class SettingsBridge:
                         "hint": hint,
                     }
                 )
+        default_sk = DEFAULT_TOOLS["search_knowledge"]
         return {
             "search_knowledge": {
                 "enabled": bool(sk_cfg.get("enabled", True)),
-                "default_top_k": int(sk_cfg.get("default_top_k", 5)),
-                "max_top_k": int(sk_cfg.get("max_top_k", 12)),
-                "max_output_chars": int(
-                    sk_cfg.get("max_output_chars", DEFAULT_TOOLS["search_knowledge"]["max_output_chars"])
-                ),
+                "default_top_k": int(sk_cfg.get("default_top_k", default_sk["default_top_k"])),
+                "max_top_k": int(sk_cfg.get("max_top_k", default_sk["max_top_k"])),
+                "max_output_chars": int(sk_cfg.get("max_output_chars", default_sk["max_output_chars"])),
+                "prefetch_enabled": bool(sk_cfg.get("prefetch_enabled", default_sk["prefetch_enabled"])),
+                "per_option_prefetch": bool(sk_cfg.get("per_option_prefetch", default_sk["per_option_prefetch"])),
+                "prefetch_top_k": int(sk_cfg.get("prefetch_top_k", default_sk["prefetch_top_k"])),
+                "prefetch_char_budget": int(sk_cfg.get("prefetch_char_budget", default_sk["prefetch_char_budget"])),
+                "per_snippet_chars": int(sk_cfg.get("per_snippet_chars", default_sk["per_snippet_chars"])),
+                "rrf_k": int(sk_cfg.get("rrf_k", default_sk["rrf_k"])),
+                "dense_weight": float(sk_cfg.get("dense_weight", default_sk["dense_weight"])),
+                "lexical_weight": float(sk_cfg.get("lexical_weight", default_sk["lexical_weight"])),
             },
             "python_calc": {
                 "enabled": pc_enabled,
@@ -309,20 +314,6 @@ class SettingsBridge:
             "wrapup_reserve_sec": float(kb.agent.get("wrapup_reserve_sec", DEFAULT_AGENT["wrapup_reserve_sec"])),
             "choice_system_prompt": str(kb.agent.get("choice_system_prompt") or ""),
             "open_system_prompt": str(kb.agent.get("open_system_prompt") or ""),
-        }
-
-    @staticmethod
-    def _serialize_retrieval(kb: Any) -> dict[str, Any]:
-        ret = kb.retrieval
-        return {
-            "prefetch_enabled": bool(ret.get("prefetch_enabled", DEFAULT_RETRIEVAL["prefetch_enabled"])),
-            "per_option_prefetch": bool(ret.get("per_option_prefetch", DEFAULT_RETRIEVAL["per_option_prefetch"])),
-            "prefetch_top_k": int(ret.get("prefetch_top_k", DEFAULT_RETRIEVAL["prefetch_top_k"])),
-            "prefetch_char_budget": int(ret.get("prefetch_char_budget", DEFAULT_RETRIEVAL["prefetch_char_budget"])),
-            "per_snippet_chars": int(ret.get("per_snippet_chars", DEFAULT_RETRIEVAL["per_snippet_chars"])),
-            "rrf_k": int(ret.get("rrf_k", DEFAULT_RETRIEVAL["rrf_k"])),
-            "dense_weight": float(ret.get("dense_weight", DEFAULT_RETRIEVAL["dense_weight"])),
-            "lexical_weight": float(ret.get("lexical_weight", DEFAULT_RETRIEVAL["lexical_weight"])),
         }
 
     # ------------------------------------------------------------------
@@ -584,6 +575,22 @@ class SettingsBridge:
                     min_val=200,
                     max_val=32000,
                 )
+            for bk in ("prefetch_enabled", "per_option_prefetch"):
+                if bk in sk:
+                    sk_patch[bk] = bool(sk[bk])
+            for ik, lo, hi in (
+                ("prefetch_top_k", 1, 50),
+                ("prefetch_char_budget", 200, None),
+                ("per_snippet_chars", 100, None),
+                ("rrf_k", 1, None),
+            ):
+                if ik in sk:
+                    sk_patch[ik] = _require_int_range(
+                        sk[ik], f"search_knowledge.{ik}", min_val=lo, max_val=hi
+                    )
+            for fk in ("dense_weight", "lexical_weight"):
+                if fk in sk:
+                    sk_patch[fk] = _require_non_negative_float(sk[fk], f"search_knowledge.{fk}")
             if sk_patch:
                 tools_patch["search_knowledge"] = sk_patch
         if isinstance(raw_tools.get("python_calc"), dict):
@@ -654,27 +661,6 @@ class SettingsBridge:
             agent_patch["open_system_prompt"] = str(raw_agent["open_system_prompt"] or "")
         return agent_patch
 
-    @staticmethod
-    def _validate_retrieval(raw_ret: Any) -> dict[str, Any]:
-        if not isinstance(raw_ret, dict):
-            raise ValueError("retrieval 配置必须为对象。")
-        ret_patch: dict[str, Any] = {}
-        for bk in ("prefetch_enabled", "per_option_prefetch"):
-            if bk in raw_ret:
-                ret_patch[bk] = bool(raw_ret[bk])
-        for ik, lo in (
-            ("prefetch_top_k", 1),
-            ("prefetch_char_budget", 200),
-            ("per_snippet_chars", 100),
-            ("rrf_k", 1),
-        ):
-            if ik in raw_ret:
-                ret_patch[ik] = _require_int_range(raw_ret[ik], f"retrieval.{ik}", min_val=lo)
-        for fk in ("dense_weight", "lexical_weight"):
-            if fk in raw_ret:
-                ret_patch[fk] = _require_non_negative_float(raw_ret[fk], f"retrieval.{fk}")
-        return ret_patch
-
     # ------------------------------------------------------------------
     # Update settings & hot-reload
     # ------------------------------------------------------------------
@@ -735,21 +721,17 @@ class SettingsBridge:
             if exam_patch:
                 global_updates["exam"] = exam_patch
 
-        # 5. Tools, Agent & Retrieval (per-KB profile.yaml)
+        # 5. Tools & Agent (per-KB profile.yaml)
         if "tools" in payload:
             patch = self._validate_tools(payload["tools"], existing_tools=s.kb_profile.tools)
             if patch:
                 kb_updates["tools"] = patch
                 need_solver_reload = True
-        for section, validator in (
-            ("agent", self._validate_agent),
-            ("retrieval", self._validate_retrieval),
-        ):
-            if section in payload:
-                patch = validator(payload[section])
-                if patch:
-                    kb_updates[section] = patch
-                    need_solver_reload = True
+        if "agent" in payload:
+            patch = self._validate_agent(payload["agent"])
+            if patch:
+                kb_updates["agent"] = patch
+                need_solver_reload = True
 
         return {
             "global_updates": global_updates,
@@ -807,8 +789,6 @@ class SettingsBridge:
                         s.kb_profile.tools[tname] = copy.deepcopy(tpatch)
             if "agent" in kb_updates:
                 s.kb_profile.agent.update(kb_updates["agent"])
-            if "retrieval" in kb_updates:
-                s.kb_profile.retrieval.update(kb_updates["retrieval"])
             if s.kb_profile.profile_path.parent.is_dir():
                 update_yaml_sections(s.kb_profile.profile_path, kb_updates)
                 persisted_kb = True

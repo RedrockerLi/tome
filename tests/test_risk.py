@@ -435,7 +435,7 @@ def test_solver_telemetry_empty_and_weak_retrieval(tmp_path: Path) -> None:
         assert [f.code for f in assessment.flags] == ["retrieval_empty"]
 
         # When prefetch is disabled and search_knowledge is not invoked -> retrieval_attempted=False
-        profile.retrieval["prefetch_enabled"] = False
+        profile.tools["search_knowledge"]["prefetch_enabled"] = False
         llm2 = FakeLLM(
             [
                 ChatResponse(

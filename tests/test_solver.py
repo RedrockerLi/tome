@@ -70,7 +70,7 @@ def _setup_kb(tmp_path: Path, *, calc_enabled: bool = True, max_rounds: int = 4)
         "## perm | Permutation Formula\n\nP(n, k) = n! / (n-k)! distinct arrangements.\n",
         encoding="utf-8",
     )
-    set_yaml_value(profile.profile_path, "retrieval.prefetch_top_k", 1)
+    set_yaml_value(profile.profile_path, "tools.search_knowledge.prefetch_top_k", 1)
     emb = HashEmbeddingBackend()
     build_kb("math_exam", gcfg, full=True, embedding_backend=emb)
     reloaded = load_kb_profile("math_exam", global_cfg=gcfg)

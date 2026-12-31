@@ -28,7 +28,7 @@
 ```text
 1. parse_question(question_text)
 2. 计算 Phase-1 软截止时间 soft_deadline（当 agent.time_budget_sec > 0 时为 t0 + max(0, time_budget_sec - wrapup_reserve_sec)）
-3. 若 retrieval.prefetch_enabled == true：
+3. 若 tools.search_knowledge.prefetch_enabled == true：
      执行 1 次 batched HybridRetriever.prefetch() -> 拼入用户消息
 4. 根据当前知识库 kb/<name>/profile.yaml 中的 tools 配置构建 ToolRegistry（按开关与门控规则动态注册工具）
 5. Phase 1（受 soft_deadline 约束）：
@@ -51,7 +51,7 @@
 ## 3. 内置工具
 
 ### `search_knowledge`
-- 开关：`tools.search_knowledge.enabled`（默认 `true`）
+- 开关与参数：统一收口于 `tools.search_knowledge`，涵盖主动调用（`enabled`、`default_top_k`、`max_top_k`、`max_output_chars`）、题前自动预检（`prefetch_enabled`、`per_option_prefetch`、`prefetch_top_k`、`prefetch_char_budget`）以及预检与主动调用共用的混合检索参数（`per_snippet_chars`、`rrf_k`、`dense_weight`、`lexical_weight`）。
 - 参数：
   - `query`（必填，string）：检索查询（概念、公式、API、条款或单个选项）
   - `top_k`（可选，integer）：返回条数，范围 `1..max_top_k`（默认 `default_top_k`）
