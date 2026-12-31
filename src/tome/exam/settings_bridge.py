@@ -16,7 +16,6 @@ from tome.config import (
     GlobalConfig,
     check_api_key_configured,
     load_global_config,
-    normalize_tool_enabled,
     resolve_llm_profile,
     resolve_service_specs,
     update_yaml_sections,
@@ -251,7 +250,7 @@ class SettingsBridge:
         raw_tools = copy.deepcopy(kb.tools if isinstance(kb.tools, dict) else DEFAULT_TOOLS)
         sk_cfg = raw_tools.get("search_knowledge") if isinstance(raw_tools.get("search_knowledge"), dict) else {}
         pc_cfg = raw_tools.get("python_calc") if isinstance(raw_tools.get("python_calc"), dict) else {}
-        pc_enabled = normalize_tool_enabled(pc_cfg.get("enabled", False))
+        pc_enabled = bool(pc_cfg.get("enabled", False))
         default_libs = list(DEFAULT_TOOLS["python_calc"]["libraries"])
         raw_libs = pc_cfg.get("libraries")
         libs_out = (
@@ -283,17 +282,11 @@ class SettingsBridge:
                 )
         return {
             "search_knowledge": {
-                "enabled": normalize_tool_enabled(sk_cfg.get("enabled", True)),
+                "enabled": bool(sk_cfg.get("enabled", True)),
                 "default_top_k": int(sk_cfg.get("default_top_k", 5)),
                 "max_top_k": int(sk_cfg.get("max_top_k", 12)),
                 "max_output_chars": int(
-                    sk_cfg.get(
-                        "max_output_chars",
-                        sk_cfg.get(
-                            "tool_char_budget",
-                            DEFAULT_TOOLS["search_knowledge"]["max_output_chars"],
-                        ),
-                    )
+                    sk_cfg.get("max_output_chars", DEFAULT_TOOLS["search_knowledge"]["max_output_chars"])
                 ),
             },
             "python_calc": {
@@ -560,7 +553,7 @@ class SettingsBridge:
             sk = raw_tools["search_knowledge"]
             sk_patch: dict[str, Any] = {}
             if "enabled" in sk:
-                sk_patch["enabled"] = normalize_tool_enabled(sk["enabled"])
+                sk_patch["enabled"] = bool(sk["enabled"])
             if "default_top_k" in sk:
                 sk_patch["default_top_k"] = _require_int_range(
                     sk["default_top_k"], "search_knowledge.default_top_k", min_val=1, max_val=50
@@ -597,7 +590,7 @@ class SettingsBridge:
             pc = raw_tools["python_calc"]
             pc_patch: dict[str, Any] = {}
             if "enabled" in pc:
-                pc_patch["enabled"] = normalize_tool_enabled(pc["enabled"])
+                pc_patch["enabled"] = bool(pc["enabled"])
             if "max_calls" in pc:
                 pc_patch["max_calls"] = _require_int_range(
                     pc["max_calls"], "python_calc.max_calls", min_val=1, max_val=20
@@ -805,34 +798,19 @@ class SettingsBridge:
         persisted_kb = False
         kb_updates = plan["kb_updates"]
         if kb_updates:
-            write_updates = copy.deepcopy(kb_updates)
-            replace_kb_keys: set[str] = set()
             if "tools" in kb_updates:
                 for tname, tpatch in kb_updates["tools"].items():
                     cur_t = s.kb_profile.tools.get(tname)
                     if isinstance(cur_t, dict) and isinstance(tpatch, dict):
                         cur_t.update(tpatch)
-                        if tname == "search_knowledge":
-                            cur_t.pop("tool_char_budget", None)
                     else:
                         s.kb_profile.tools[tname] = copy.deepcopy(tpatch)
             if "agent" in kb_updates:
                 s.kb_profile.agent.update(kb_updates["agent"])
             if "retrieval" in kb_updates:
                 s.kb_profile.retrieval.update(kb_updates["retrieval"])
-            if "retrieval" in kb_updates or (
-                isinstance(kb_updates.get("tools"), dict)
-                and "search_knowledge" in kb_updates["tools"]
-            ):
-                s.kb_profile.retrieval.pop("tool_char_budget", None)
-                write_updates["retrieval"] = copy.deepcopy(s.kb_profile.retrieval)
-                replace_kb_keys.add("retrieval")
             if s.kb_profile.profile_path.parent.is_dir():
-                update_yaml_sections(
-                    s.kb_profile.profile_path,
-                    write_updates,
-                    replace_keys=replace_kb_keys,
-                )
+                update_yaml_sections(s.kb_profile.profile_path, kb_updates)
                 persisted_kb = True
 
         return persisted_global, persisted_kb, changed_active_services

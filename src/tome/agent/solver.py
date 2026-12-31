@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from tome.config import DEFAULT_TOOLS, KBProfile, normalize_tool_enabled
+from tome.config import DEFAULT_TOOLS, KBProfile
 from tome.kb.retriever import HybridRetriever
 from tome.llm.client import APIError, DeadlineExceededError, OpenAICompatClient
 from tome.models import (
@@ -106,7 +106,7 @@ class TomeSolver:
         cfg = self.tools_cfg.get(tool_name)
         if not isinstance(cfg, dict):
             return False
-        return normalize_tool_enabled(cfg.get("enabled", False))
+        return bool(cfg.get("enabled", False))
 
     def _resolve_soft_deadline(
         self,

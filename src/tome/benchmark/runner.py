@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from tome.agent.solver import TomeSolver
-from tome.config import DEFAULT_TOOLS, KBProfile, LLMProfileConfig, normalize_tool_enabled
+from tome.config import DEFAULT_TOOLS, KBProfile, LLMProfileConfig
 from tome.llm.client import RetryableAPIError
 from tome.models import BenchmarkItem, SolveResult
 
@@ -56,7 +56,7 @@ def _tool_enabled(tools_cfg: dict[str, Any], tool_name: str) -> bool:
     cfg = tools_cfg.get(tool_name)
     if not isinstance(cfg, dict):
         return False
-    return normalize_tool_enabled(cfg.get("enabled", False))
+    return bool(cfg.get("enabled", False))
 
 
 def _sanitize_meta(

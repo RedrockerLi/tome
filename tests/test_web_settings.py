@@ -150,9 +150,6 @@ def test_settings_roundtrip_persistence_and_hot_reload(tmp_path: Path, monkeypat
         next_svcs = dict(body["services"])
         next_svcs["solver_llm"] = {**next_svcs["solver_llm"], "start_command": "echo llm-v2"}
 
-        # Inject a legacy retrieval.tool_char_budget on disk and verify PUT cleans it up.
-        set_yaml_value(prof_path, "retrieval.tool_char_budget", 2222)
-
         res = client.put(
             "/api/settings",
             json={
@@ -342,10 +339,6 @@ def test_settings_validation_and_deferred_solver_reload_while_solving(tmp_path: 
             client.put("/api/settings", json={"tools": {"search_knowledge": {"max_output_chars": 50000}}}).status_code
             == 400
         )
-        # String "false" normalizes to boolean False for search_knowledge.enabled.
-        r_str_off = client.put("/api/settings", json={"tools": {"search_knowledge": {"enabled": "false"}}})
-        assert r_str_off.status_code == 200
-        assert r_str_off.json()["settings"]["tools"]["search_knowledge"]["enabled"] is False
 
         q1 = client.post("/api/items", json={"text": "1. Q1?\nA. 1\nB. 2"}).json()["item"]
         q2 = client.post("/api/items", json={"text": "2. Q2?\nA. 1\nB. 2"}).json()["item"]

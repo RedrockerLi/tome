@@ -55,15 +55,6 @@ DEFAULT_TOOLS: dict[str, Any] = {
 }
 
 
-def normalize_tool_enabled(raw: Any) -> bool:
-    """Normalize a tool's `enabled` setting into a boolean."""
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, str):
-        return raw.strip().lower() in ("true", "on", "yes", "always", "auto")
-    return bool(raw)
-
-
 DEFAULT_AGENT: dict[str, Any] = {
     "max_tool_rounds": 4,
     "time_budget_sec": 200.0,
@@ -229,7 +220,7 @@ class KBProfile:
         cfg = self.tools.get(tool_name)
         if not isinstance(cfg, dict):
             return False
-        return normalize_tool_enabled(cfg.get("enabled", False))
+        return bool(cfg.get("enabled", False))
 
 
 def find_project_root(start: Path | None = None) -> Path:
@@ -630,24 +621,8 @@ def load_kb_profile(kb_name: str, root: Path | None = None, global_cfg: GlobalCo
                 description=str(cfg.get("description", "")),
             )
 
-    raw_tools = raw.get("tools") if isinstance(raw.get("tools"), dict) else {}
-    raw_retrieval = raw.get("retrieval") if isinstance(raw.get("retrieval"), dict) else {}
-    tools = _deep_merge(DEFAULT_TOOLS, raw_tools)
-    retrieval = _deep_merge(DEFAULT_RETRIEVAL, raw_retrieval)
-
-    raw_sk = raw_tools.get("search_knowledge") if isinstance(raw_tools.get("search_knowledge"), dict) else {}
-    if "max_output_chars" not in raw_sk or raw_sk.get("max_output_chars") is None:
-        legacy_budget = (
-            raw_sk.get("tool_char_budget")
-            if raw_sk.get("tool_char_budget") is not None
-            else raw_retrieval.get("tool_char_budget")
-        )
-        if legacy_budget is not None:
-            tools["search_knowledge"]["max_output_chars"] = int(legacy_budget)
-    if isinstance(tools.get("search_knowledge"), dict):
-        tools["search_knowledge"].pop("tool_char_budget", None)
-    retrieval.pop("tool_char_budget", None)
-
+    tools = _deep_merge(DEFAULT_TOOLS, raw.get("tools") or {})
+    retrieval = _deep_merge(DEFAULT_RETRIEVAL, raw.get("retrieval") or {})
     agent = _deep_merge(DEFAULT_AGENT, raw.get("agent") or {})
 
     synonyms: list[list[str]] = []

@@ -59,7 +59,7 @@
 - 特性：当前知识库的集合名称、条目数与 `profile.yaml` 中的 `description` 会自动注入工具描述；自动跳过预检索或前序工具调用中已返回过的 `chunk_id`（并在返回中附 `skipped_duplicates`、`skipped_titles` 与提示），按 `tools.search_knowledge.max_output_chars`（默认 `4000`，范围 `200`–`32000`）限制单次工具返回的正文总长度（超限置 `truncated_by_budget: true`）；所有新命中的来源都会追加到 `tool_sources`。
 
 ### `python_calc`
-- 开关：`tools.python_calc.enabled`（布尔值，默认 `false`；兼容旧配置 `"auto"` / `"always"`），单题成功配额 `tools.python_calc.max_calls`（默认 `2`，失败调用不计入成功配额并另设失败上限 `max(4, max_calls * 2)`），超时 `timeout_sec`（默认 `5.0`）、内存上限 `memory_limit_mb`（默认 `1024`）、输出上限 `max_output_chars`（默认 `2000`），可选执行环境 `python_executable`（留空使用当前运行时），预注入第三方计算库 `tools.python_calc.libraries`（默认 `["numpy", "sympy", "mpmath", "networkx"]`），以及自定义注入列表 `tools.python_calc.custom_injections`（支持模块与指定函数/符号）。
+- 开关：`tools.python_calc.enabled`（布尔值，默认 `false`），单题成功配额 `tools.python_calc.max_calls`（默认 `2`，失败调用不计入成功配额并另设失败上限 `max(4, max_calls * 2)`），超时 `timeout_sec`（默认 `5.0`）、内存上限 `memory_limit_mb`（默认 `1024`）、输出上限 `max_output_chars`（默认 `2000`），可选执行环境 `python_executable`（留空使用当前运行时），预注入第三方计算库 `tools.python_calc.libraries`（默认 `["numpy", "sympy", "mpmath", "networkx"]`），以及自定义注入列表 `tools.python_calc.custom_injections`（支持模块与指定函数/符号）。
 - 在 Web 设置页独立的「工具配置」标签页中，各工具以与「本地服务」一致的卡片模型管理；`python_calc` 卡片内支持选择/探测 Python 执行环境、一键快速选择基础计算库、浏览模块导出符号并逐项检验自定义注入项是否可用或被安全拦截。
 - 通过命令行按学科一键切换（写入 `kb/<name>/profile.yaml`）：
   ```bash

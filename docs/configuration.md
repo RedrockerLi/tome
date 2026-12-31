@@ -286,7 +286,7 @@ synonyms:
 | `tools.search_knowledge.default_top_k` | int | `5` | 工具默认返回条数 |
 | `tools.search_knowledge.max_top_k` | int | `12` | 工具允许请求的最大返回条数 |
 | `tools.search_knowledge.max_output_chars` | int | `4000` | 单次 `search_knowledge` 返回正文的总字符上限（`200`–`32000`） |
-| `tools.python_calc.enabled` | bool | `false` | 是否向模型开放 `python_calc` 工具（兼容旧配置字符串 `"auto"` / `"always"`，视为 `true`） |
+| `tools.python_calc.enabled` | bool | `false` | 是否向模型开放 `python_calc` 工具 |
 | `tools.python_calc.max_calls` | int | `2` | 单题 `python_calc` 最大成功调用次数（`<= 0` 表示不限；失败调用不消耗成功配额） |
 | `tools.python_calc.timeout_sec` | float | `5.0` | 单次子进程执行硬超时秒数（`1.0`–`30.0`） |
 | `tools.python_calc.memory_limit_mb` | int | `1024` | 子进程 `RLIMIT_AS` 内存上限 MB（`256`–`4096`） |

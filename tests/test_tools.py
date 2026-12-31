@@ -467,7 +467,7 @@ def test_search_knowledge_deduplicates_across_calls_and_seen_ids(tmp_path) -> No
     assert "note" in second
 
 
-def test_search_knowledge_enforces_tool_char_budget(tmp_path) -> None:
+def test_search_knowledge_enforces_max_output_chars(tmp_path) -> None:
     hits = [
         _make_hit("c1", "Chunk 1", "A" * 350),
         _make_hit("c2", "Chunk 2", "B" * 350),
@@ -517,22 +517,3 @@ def test_search_knowledge_enforces_tool_char_budget(tmp_path) -> None:
     assert small_res["truncated_by_budget"] is True
     assert len(small_res["results"][0]["content"]) <= 300
     assert small_res["results"][0]["content"].endswith("…")
-
-    # Legacy retrieval.tool_char_budget fallback still works for directly constructed KBProfile.
-    legacy_profile = KBProfile(
-        name="legacy",
-        domain="Demo",
-        kb_dir=tmp_path,
-        profile_path=tmp_path / "profile.yaml",
-        collections={"notes": CollectionConfig(name="notes")},
-        tools={"search_knowledge": {"enabled": True, "default_top_k": 5, "max_top_k": 12}},
-        retrieval={"per_snippet_chars": 1000, "tool_char_budget": 600},
-    )
-    legacy_tool = create_search_knowledge_tool(
-        _FakeRetriever(hits),  # type: ignore[arg-type]
-        legacy_profile,
-        [],
-    )
-    legacy_res = legacy_tool.handler(query="chunks", top_k=3, collection="all")
-    assert legacy_res["truncated_by_budget"] is True
-    assert [r["chunk_id"] for r in legacy_res["results"]] == ["c1"]
